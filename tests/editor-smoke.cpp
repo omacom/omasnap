@@ -3690,6 +3690,75 @@ bool runTextOutlineCheck(QString &error) {
   return true;
 }
 
+/// [editor] tool: parsing, the name mapping, and that a real editor enters
+/// Edit with the configured tool armed. The config lives in a private
+/// QTemporaryDir set as XDG_CONFIG_HOME, so parallel runs never share it.
+bool runEditorStartToolSmoke(QString &error) {
+  using Tool = CaptureEditor::Tool;
+  const QTemporaryDir config;
+  if (!config.isValid() ||
+      !QDir(config.path()).mkpath(QStringLiteral("omasnap"))) {
+    error = QStringLiteral("Could not isolate the start tool config");
+    return false;
+  }
+  const QString path = config.filePath(QStringLiteral("omasnap/omasnap.conf"));
+  {
+    QFile file(path);
+    const QByteArray body("[editor]\ntool =  Arrow \n");
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        file.write(body) != body.size()) {
+      error = QStringLiteral("Could not write %1").arg(path);
+      return false;
+    }
+  }
+  const QString arrowName = loadEditorStartTool(path);
+  const QString unsetName = loadEditorStartTool(
+      config.filePath(QStringLiteral("missing.conf")));
+  if (arrowName != QStringLiteral("arrow") || !unsetName.isEmpty() ||
+      CaptureEditor::toolFromConfigName(arrowName) != Tool::Arrow ||
+      CaptureEditor::toolFromConfigName(QStringLiteral("pen")) !=
+          Tool::Freehand ||
+      CaptureEditor::toolFromConfigName(unsetName) != Tool::Select ||
+      CaptureEditor::toolFromConfigName(QStringLiteral("ocr")) !=
+          Tool::Select) {
+    error = QStringLiteral("[editor] tool was not read as a start tool");
+    return false;
+  }
+
+  const QByteArray previousConfig = qgetenv("XDG_CONFIG_HOME");
+  const auto restore = qScopeGuard([&] {
+    if (previousConfig.isNull())
+      qunsetenv("XDG_CONFIG_HOME");
+    else
+      qputenv("XDG_CONFIG_HOME", previousConfig);
+  });
+  qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 400, 300};
+  capture.monitor.pixelSize = {400, 300};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(320, 200, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(Qt::white);
+  capture.previewSize = capture.source.size();
+  {
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+    editor.setSuppressSnapshots(true);
+    if (!editor.editingForTest() || editor.armedToolForTest() != Tool::Arrow) {
+      error = QStringLiteral("Editor did not start with the configured tool");
+      return false;
+    }
+  }
+  QFile::remove(path);
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.setSuppressSnapshots(true);
+  if (editor.armedToolForTest() != Tool::Select) {
+    error = QStringLiteral("Editor without [editor] tool did not start in Select");
+    return false;
+  }
+  return true;
+}
+
 /** The editor window mode config key and the windowed editor's sizing. */
 bool runEditorWindowConfigCheck(QString &error) {
   const QString path =
@@ -3727,35 +3796,6 @@ bool runEditorWindowConfigCheck(QString &error) {
       loadEditorWindowMode(QStringLiteral("/nonexistent/omasnap.conf"));
   if (!window || overlay || absent || missing) {
     error = QStringLiteral("[editor] mode was not read as window-or-default");
-    return false;
-  }
-
-  // Its own file: QSettings caches by path, size and mtime, so rewriting
-  // `path` within the same second could serve the later checks stale values.
-  using Tool = CaptureEditor::Tool;
-  const QString toolPath =
-      QDir(QDir::tempPath()).filePath(QStringLiteral("omasnap-editor-tool.conf"));
-  {
-    QFile file(toolPath);
-    const QByteArray body("[editor]\ntool =  Arrow \n");
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
-        file.write(body) != body.size()) {
-      error = QStringLiteral("Could not write %1").arg(toolPath);
-      return false;
-    }
-  }
-  const QString arrowName = loadEditorStartTool(toolPath);
-  QFile::remove(toolPath);
-  const QString unsetName =
-      loadEditorStartTool(QStringLiteral("/nonexistent/omasnap.conf"));
-  if (arrowName != QStringLiteral("arrow") || !unsetName.isEmpty() ||
-      CaptureEditor::toolFromConfigName(arrowName) != Tool::Arrow ||
-      CaptureEditor::toolFromConfigName(QStringLiteral("pen")) !=
-          Tool::Freehand ||
-      CaptureEditor::toolFromConfigName(unsetName) != Tool::Select ||
-      CaptureEditor::toolFromConfigName(QStringLiteral("ocr")) !=
-          Tool::Select) {
-    error = QStringLiteral("[editor] tool was not read as a start tool");
     return false;
   }
 
@@ -13024,6 +13064,10 @@ int main(int argc, char **argv) {
   if (!runEditorWindowConfigCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 4;
+  }
+  if (!runEditorStartToolSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 25;
   }
   if (!runPinEditorReturnChecks(application, snapshotError)) {
     qCritical().noquote() << snapshotError;
