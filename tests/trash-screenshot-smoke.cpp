@@ -52,6 +52,21 @@ bool runTrashScreenshotSmoke(QString &error) {
     error = QStringLiteral("Saved screenshot path did not survive the recent shelf");
     return false;
   }
+  // Starting another capture must forget the saved document's Trash target.
+  {
+    CaptureEditor next(capture, CaptureEditor::CaptureMode::Region,
+                       QuickOutputMode::None, restored);
+    next.setSuppressSnapshots(true);
+    next.returnToSelect();
+    next.confirmTrash();
+    next.trashScreenshot();
+    if (!next.outputPath_.isEmpty() || next.confirmingTrash_ || next.busy_ ||
+        !next.currentOperationLog().outputPath.isEmpty() ||
+        !QFile::exists(log.outputPath)) {
+      error = QStringLiteral("New capture retained an earlier screenshot's Trash target");
+      return false;
+    }
+  }
   CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
                        QuickOutputMode::None, restored);
   editor.setSuppressSnapshots(true);

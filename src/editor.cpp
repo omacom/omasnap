@@ -7027,6 +7027,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
 void CaptureEditor::returnToSelect() {
   pinDocument_.reset();
   editingRecent_.reset();
+  outputPath_.clear();
   recentId_ = QUuid::createUuid().toString(QUuid::Id128);
   if (textEditing()) {
     textEditor_->clear();
