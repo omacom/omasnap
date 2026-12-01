@@ -56,6 +56,7 @@
 #include <QFontInfo>
 #include <QFontMetricsF>
 #include <QInputMethod>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLockFile>
 #include <QPainter>
@@ -3854,6 +3855,70 @@ bool runInputMethodCaretCheck(QApplication &application, QString &error) {
                 .arg(box.y())
                 .arg(box.width())
                 .arg(box.height());
+    return false;
+  }
+  editor.close();
+  return true;
+}
+
+/** Synthetic Qt input method events on a real text draft, without an IME. */
+bool runTextCompositionCheck(QApplication &application, QString &error) {
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.monitor.pixelSize = {800, 600};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(300, 200, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(Qt::white);
+  capture.previewSize = capture.source.size();
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_T);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(80, 80)).toPoint());
+  auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+  if (!draft) {
+    error = QStringLiteral("Text draft did not open for the composition check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Note: "));
+  QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+  QApplication::sendEvent(draft, &preedit);
+  for (Qt::Key key : {Qt::Key_Return, Qt::Key_Enter, Qt::Key_Escape}) {
+    QTest::keyClick(draft, key);
+    if (!draft->hasFocus() || editor.annotationCountForTest() != 0 ||
+        draft->toPlainText() != QStringLiteral("Note: ")) {
+      error = QStringLiteral("Key %1 interrupted active text composition").arg(key);
+      return false;
+    }
+  }
+
+  editor.setFocus();
+  if (draft->hasFocus()) {
+    error = QStringLiteral("The draft did not lose focus during composition");
+    return false;
+  }
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("日本"));
+  QApplication::sendEvent(draft, &commit);
+  application.processEvents();
+  if (!draft->isVisible() || editor.annotationCountForTest() != 0 ||
+      draft->toPlainText() != QStringLiteral("Note: 日本")) {
+    error = QStringLiteral("Focus loss during composition finalized the draft");
+    return false;
+  }
+  draft->setFocus();
+  QApplication::sendEvent(draft, &preedit);
+  QInputMethodEvent cancel;
+  QApplication::sendEvent(draft, &cancel);
+  QTest::keyClick(draft, Qt::Key_Return);
+  const auto &annotations = editor.currentAnnotationsForTest();
+  if (draft->isVisible() || annotations.size() != 1 ||
+      annotations.first().text != QStringLiteral("Note: 日本")) {
+    error = QStringLiteral("Enter did not save exactly the committed text after composition");
     return false;
   }
   editor.close();
@@ -13019,6 +13084,10 @@ int main(int argc, char **argv) {
   if (!runInputMethodCaretCheck(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 236;
+  }
+  if (!runTextCompositionCheck(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
   }
   if (!runDraftViewLockCheck(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
