@@ -110,6 +110,11 @@ public:
     return value;
   }
 
+  [[nodiscard]] bool hasPreedit() const {
+    const QTextLayout *layout = textCursor().block().layout();
+    return layout && !layout->preeditAreaText().isEmpty();
+  }
+
   void setLogicalWrap(Annotation annotation, qreal canvasWidth) {
     logicalText_ = std::move(annotation);
     canvasWidth_ = canvasWidth;
@@ -1161,6 +1166,10 @@ bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
       return true;
     }
     if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+      // Leave candidate confirmation to the input method. A key it leaves
+      // unhandled must neither insert a newline nor finalize the draft.
+      if (textEditor_->hasPreedit())
+        return true;
       if (key->modifiers().testFlag(Qt::ControlModifier)) {
         acceptText();
         return true;
@@ -1182,13 +1191,17 @@ bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
       return true;
     }
     if (key->key() == Qt::Key_Escape) {
-      handleEscape();
+      if (!textEditor_->hasPreedit())
+        handleEscape();
       return true;
     }
   } else if (watched == textEditor_ && event->type() == QEvent::FocusOut &&
-             !saveAsActive_) {
+             !saveAsActive_ && !textEditor_->hasPreedit()) {
+    // A focus change during preedit can come from the input method itself.
+    // Check before queuing: the preedit may be gone by the time we run.
     QTimer::singleShot(0, this, [this] {
-      if (textEditing() && !textEditor_->hasFocus() && !saveAsActive_)
+      if (textEditing() && !textEditor_->hasFocus() && !saveAsActive_ &&
+          !textEditor_->hasPreedit())
         acceptText();
     });
   }
