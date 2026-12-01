@@ -4194,6 +4194,10 @@ void CaptureEditor::finish(OutputMode mode) {
   if (busy_ || dragging_ || configuredCustomDefaultPending_ ||
       selection_.isEmpty())
     return;
+  // Output shortcuts can reach the editor while a draft kept open through
+  // input-method focus loss still holds committed text.
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   busy_ = true;
   const bool snapshotsSuppressed = suppressSnapshots_;
