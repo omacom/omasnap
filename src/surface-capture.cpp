@@ -292,8 +292,13 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
 
 bool createShmBuffer(CaptureState &state, QString &error) {
   StartupTimingScope timing("allocate capture shm buffer");
-  constexpr uint32_t formats[]{WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
-                               WL_SHM_FORMAT_ABGR8888, WL_SHM_FORMAT_XBGR8888};
+  // Prefer native 8-bit buffers so the usual capture path needs no conversion.
+  constexpr uint32_t formats[]{
+      WL_SHM_FORMAT_ARGB8888,    WL_SHM_FORMAT_XRGB8888,
+      WL_SHM_FORMAT_ABGR8888,    WL_SHM_FORMAT_XBGR8888,
+      WL_SHM_FORMAT_ARGB2101010, WL_SHM_FORMAT_XRGB2101010,
+      WL_SHM_FORMAT_ABGR2101010, WL_SHM_FORMAT_XBGR2101010,
+  };
   const auto format = std::ranges::find_first_of(formats, state.shmFormats);
   if (format == std::end(formats)) {
     error = QStringLiteral(
@@ -410,8 +415,30 @@ QImage::Format capturedImageFormat(uint32_t format) {
     return QImage::Format_RGBA8888_Premultiplied;
   case WL_SHM_FORMAT_XBGR8888:
     return QImage::Format_RGBX8888;
+  case WL_SHM_FORMAT_ARGB2101010:
+    return QImage::Format_A2RGB30_Premultiplied;
+  case WL_SHM_FORMAT_XRGB2101010:
+    return QImage::Format_RGB30;
+  case WL_SHM_FORMAT_ABGR2101010:
+    return QImage::Format_A2BGR30_Premultiplied;
+  case WL_SHM_FORMAT_XBGR2101010:
+    return QImage::Format_BGR30;
   default:
     return QImage::Format_Invalid;
+  }
+}
+
+/** Keeps screenshots in the ordinary 8-bit formats used by the editor. */
+QImage::Format eightBitCaptureFormat(QImage::Format format) {
+  switch (format) {
+  case QImage::Format_A2RGB30_Premultiplied:
+  case QImage::Format_A2BGR30_Premultiplied:
+    return QImage::Format_ARGB32_Premultiplied;
+  case QImage::Format_RGB30:
+  case QImage::Format_BGR30:
+    return QImage::Format_RGB32;
+  default:
+    return format;
   }
 }
 
@@ -421,10 +448,12 @@ QImage copyCapturedImage(const CaptureState &state) {
   if (imageFormat == QImage::Format_Invalid)
     return {};
   const int stride = static_cast<int>(state.bufferWidth * 4);
-  return QImage(static_cast<uchar *>(state.memory),
-                static_cast<int>(state.bufferWidth),
-                static_cast<int>(state.bufferHeight), stride, imageFormat)
-      .copy();
+  const QImage image(static_cast<uchar *>(state.memory),
+                     static_cast<int>(state.bufferWidth),
+                     static_cast<int>(state.bufferHeight), stride, imageFormat);
+  const auto outputFormat = eightBitCaptureFormat(imageFormat);
+  return outputFormat == imageFormat ? image.copy()
+                                     : image.convertToFormat(outputFormat);
 }
 
 struct CapturedMapping {
@@ -442,8 +471,8 @@ void unmapCapturedImage(void *context) {
 /** Transfers a one-shot capture's mmap into QImage instead of copying the
  * entire output. Persistent OutputCapture sessions use copyCapturedImage()
  * because their Wayland buffer is reused for later frames. For an untransformed
- * output the mapping remains the image's storage until its last shallow copy is
- * dropped; transformed outputs detach while normalizing and unmap it sooner. */
+ * 8-bit output the mapping remains the image's storage until its last shallow
+ * copy is dropped. Transforming or converting the image unmaps it sooner. */
 QImage takeCapturedImage(CaptureState &state) {
   StartupTimingScope timing("take captured pixel buffer");
   const QImage::Format imageFormat = capturedImageFormat(state.bufferFormat);
@@ -471,6 +500,9 @@ QImage takeCapturedImage(CaptureState &state) {
                unmapCapturedImage, mapping);
   state.memory = MAP_FAILED;
   state.memorySize = 0;
+  if (const auto outputFormat = eightBitCaptureFormat(imageFormat);
+      outputFormat != imageFormat)
+    return image.convertToFormat(outputFormat);
   return image;
 }
 } // namespace capture_detail
