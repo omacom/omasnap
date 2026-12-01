@@ -42,6 +42,8 @@ bool runTransformSmoke(QString &error) {
         QStringLiteral("Wayland capture objects were not released in order");
     return false;
   }
+  if (!runWaylandPackedCaptureChecks(error))
+    return false;
   QTemporaryDir fakeCommands;
   if (!fakeCommands.isValid()) {
     error = QStringLiteral("Could not create transform-test directory");
