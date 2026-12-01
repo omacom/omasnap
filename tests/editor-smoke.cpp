@@ -3026,11 +3026,20 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       error = QStringLiteral("Saving from the editor did not return the correct unpinned preview");
       return false;
     }
-    if (composed && (expected == bare || metadata.ops.isEmpty() ||
-                     metadata.ops.constLast().annotations.size() != 1 ||
-                     metadata.ops.constLast().annotations.constFirst().text != committed)) {
-      omittedDrafts.push_back(key == Qt::Key_S ? QStringLiteral("Ctrl+S")
-                                              : QStringLiteral("Return"));
+    if (composed) {
+      // The preview is flattened; the Recent entry holds the editable layers.
+      const auto recent = findRecentSnap(metadata.recentId);
+      OperationLog document;
+      if (!recent || !loadOperationLog(recent->logPath, document, error)) {
+        error = QStringLiteral("Could not reopen the saved annotation from Recents");
+        return false;
+      }
+      if (expected == bare || document.ops.isEmpty() ||
+          document.ops.constLast().annotations.size() != 1 ||
+          document.ops.constLast().annotations.constFirst().text != committed) {
+        omittedDrafts.push_back(key == Qt::Key_S ? QStringLiteral("Ctrl+S")
+                                                : QStringLiteral("Return"));
+      }
     }
   }
   if (!omittedDrafts.isEmpty()) {
