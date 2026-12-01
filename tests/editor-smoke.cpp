@@ -2956,7 +2956,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
 
   // Explicit editor Save and Copy + Save close into an unpinned preview that
   // points Reveal at the saved PNG. Only Copy + Save changes the clipboard.
-  for (const auto key : {Qt::Key_S, Qt::Key_Return}) {
+  QStringList omittedDrafts;
+  for (const auto &[key, composed] :
+       {std::pair{Qt::Key_S, false}, std::pair{Qt::Key_Return, false},
+        std::pair{Qt::Key_S, true}, std::pair{Qt::Key_Return, true}}) {
     const QTemporaryDir savedDirectory;
     const QByteArray oldOutputDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
     const auto restoreOutput = qScopeGuard([&] {
@@ -2981,9 +2984,37 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       return true;
     });
     editor.show();
-    const QImage expected = editor.renderCurrentOutput();
+    const QImage bare = editor.renderCurrentOutput();
+    const QString committed = QStringLiteral("Note: 日本");
+    if (composed) {
+      QApplication::processEvents();
+      QTest::keyClick(&editor, Qt::Key_T);
+      QTest::mouseClick(
+          &editor, Qt::LeftButton, Qt::NoModifier,
+          editor.toScreenPointForTest(QPointF(80, 80)).toPoint());
+      auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+      if (!draft) {
+        error = QStringLiteral("Text draft did not open for the keyboard save check");
+        return false;
+      }
+      QTest::keyClicks(draft, QStringLiteral("Note: "));
+      QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+      QApplication::sendEvent(draft, &preedit);
+      editor.setFocus();
+      QInputMethodEvent commit;
+      commit.setCommitString(QStringLiteral("日本"));
+      QApplication::sendEvent(draft, &commit);
+      QApplication::processEvents();
+      if (!editor.hasFocus() || !draft->isVisible() ||
+          editor.annotationCountForTest() != 0 ||
+          draft->toPlainText() != committed) {
+        error = QStringLiteral("Committed text did not remain in the unfocused draft");
+        return false;
+      }
+    }
     QTest::keyClick(&editor, key, key == Qt::Key_S ? Qt::ControlModifier : Qt::NoModifier);
     editor.waitForExport();
+    const QImage expected = editor.renderCurrentOutput();
     OperationLog metadata;
     const QImage expectedClipboard = key == Qt::Key_S ? previousClipboard : expected;
     if (editor.isVisible() || !launchedOnWorker || preview.isEmpty() ||
@@ -2995,6 +3026,17 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       error = QStringLiteral("Saving from the editor did not return the correct unpinned preview");
       return false;
     }
+    if (composed && (expected == bare || metadata.ops.isEmpty() ||
+                     metadata.ops.constLast().annotations.size() != 1 ||
+                     metadata.ops.constLast().annotations.constFirst().text != committed)) {
+      omittedDrafts.push_back(key == Qt::Key_S ? QStringLiteral("Ctrl+S")
+                                              : QStringLiteral("Return"));
+    }
+  }
+  if (!omittedDrafts.isEmpty()) {
+    error = QStringLiteral("Keyboard output omitted the composed draft: %1")
+                .arg(omittedDrafts.join(QStringLiteral(", ")));
+    return false;
   }
 
   // A flattened pin includes the backdrop and any canvas growth. Reopen it
