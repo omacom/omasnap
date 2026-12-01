@@ -2783,11 +2783,12 @@ bool notifySavedCaptures() {
 namespace {
 
 // The --notify toast's wording lives in Omarchy's catalog under these keys.
-constexpr std::array<std::pair<const char *, const char *>, 4> kOmarchyText{{
+constexpr std::array<std::pair<const char *, const char *>, 5> kOmarchyText{{
     {"Screenshot saved", "capture.screenshotSaved"},
     {"Screenshot saved and copied", "capture.screenshotSavedCopied"},
     {"Open", "capture.screenshotOpen"},
     {"Edit", "capture.screenshotEdit"},
+    {"Pin", "capture.screenshotPin"},
 }};
 
 /// Looks up the toast's wording with omarchy-i18n, all at once. English
@@ -2863,8 +2864,9 @@ QStringList captureNotificationArguments(
   // shelf has dropped it.
   if (!recentId.isEmpty())
     arguments << QStringLiteral("--recent") << recentId;
-  arguments << QStringLiteral("--with")
-            << imagePath;
+  arguments << QStringLiteral("--action") << word(QStringLiteral("Pin"))
+            << omasnap << QStringLiteral("--pin")
+            << QStringLiteral("--with") << imagePath;
   return arguments;
 }
 
