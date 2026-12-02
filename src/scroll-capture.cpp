@@ -862,9 +862,7 @@ void ScrollCapturePanel::returnToModeChoice() {
   phase_ = Phase::Selected;
   applyInputRegion();
   setKeyboardGrab(false);
-  setStatus(QStringLiteral("The page inside is live · scroll it into position, "
-                           "then choose a mode"));
-  update();
+  setStatus({});
 }
 
 void ScrollCapturePanel::cancel() {
@@ -1296,9 +1294,7 @@ void ScrollCapturePanel::enterSelected() {
   applyInputRegion();
   setCursor(Qt::ArrowCursor); // the grips take it from here
   setKeyboardGrab(false);
-  setStatus(QStringLiteral("The page inside is live · scroll it into position, "
-                           "then choose a mode"));
-  update();
+  setStatus({});
 }
 
 void ScrollCapturePanel::keyPressEvent(QKeyEvent *event) {

@@ -6,6 +6,10 @@
 #include <QFutureWatcher>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QWindow>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -56,6 +60,76 @@ bool runScrollStartupSmoke(QString &error) {
   MonitorInfo monitor;
   monitor.geometry = QRect(0, 0, 800, 600);
   monitor.scale = 1;
+  const auto verifyModeChoices = [&] {
+    // The button presses should attempt output capture without contacting
+    // the developer's compositor, even when bin/test runs from Wayland.
+    const QTemporaryDir display;
+    if (!display.isValid()) {
+      error = QStringLiteral("Could not isolate the scroll mode choice fixture");
+      return false;
+    }
+    const QByteArray previousDisplay = qgetenv("WAYLAND_DISPLAY");
+    const QByteArray previousSocket = qgetenv("WAYLAND_SOCKET");
+    const auto restoreDisplay = qScopeGuard([&] {
+      if (previousDisplay.isNull())
+        qunsetenv("WAYLAND_DISPLAY");
+      else
+        qputenv("WAYLAND_DISPLAY", previousDisplay);
+      if (!previousSocket.isNull())
+        qputenv("WAYLAND_SOCKET", previousSocket);
+    });
+    qputenv("WAYLAND_DISPLAY",
+            QFile::encodeName(display.filePath(QStringLiteral("missing"))));
+    qunsetenv("WAYLAND_SOCKET");
+
+    // At bottom 530 the row just fits below the region, at the same height
+    // as the old hint. At 531 it flips above the region.
+    for (const int bottom : {399, 531, 530}) {
+      const QRect page(QPoint(250, 100), QPoint(749, bottom));
+      bool covered = false;
+      for (int index = 0; index < 2; ++index) {
+        ScrollCapturePanel choices(monitor, nullptr, nullptr);
+        choices.resize(monitor.geometry.size());
+        choices.show();
+        choices.begin(page);
+        if (index == 0) {
+          const QImage displayed = choices.grab().toImage();
+          const QString status = choices.status_;
+          choices.setStatus({});
+          const QImage withoutStatus = choices.grab().toImage();
+          choices.setStatus(status);
+          for (const QRect &button : choices.chromeRects())
+            covered |= displayed.copy(button) != withoutStatus.copy(button);
+        }
+        const QPoint target = choices.modeButtonRect(index).center();
+        const QRegion input = choices.windowHandle()->mask();
+        if (!input.contains(target) ||
+            input.contains(page.topLeft() + QPoint(30, 30))) {
+          error = QStringLiteral(
+              "Scroll controls or live page have the wrong input region");
+          return false;
+        }
+        QTest::mouseClick(&choices, Qt::LeftButton, Qt::NoModifier, target);
+        const auto mode = index == 0 ? ScrollCapturePanel::Mode::Manual
+                                     : ScrollCapturePanel::Mode::Auto;
+        if (choices.mode_ != mode || !choices.statusWarning_ ||
+            !choices.status_.startsWith(
+                QStringLiteral("Output capture failed:"))) {
+          error = QStringLiteral("Mouse click did not start scroll mode %1")
+                      .arg(index);
+          return false;
+        }
+      }
+      if (covered) {
+        error = QStringLiteral("Status covers scroll controls at region bottom %1")
+                    .arg(bottom);
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!verifyModeChoices())
+    return false;
   const auto state = std::make_shared<SetupState>();
   const auto cleanup = qScopeGuard([state] { state->unblock = true; });
   auto panel = std::make_unique<ScrollCapturePanel>(monitor, nullptr, nullptr);
@@ -71,9 +145,14 @@ bool runScrollStartupSmoke(QString &error) {
   });
   notices.waitForFinished();
   panel->autoStalled_ = true;
+  panel->setStatus(QStringLiteral("old capture warning"), true);
   panel->returnToModeChoice();
   if (panel->autoStalled_) {
     error = QStringLiteral("Back retained the old capture's Continue state");
+    return false;
+  }
+  if (!panel->status_.isEmpty() || panel->statusWarning_) {
+    error = QStringLiteral("Back did not clear the scroll capture status");
     return false;
   }
   panel->phase_ = ScrollCapturePanel::Phase::Capturing;
