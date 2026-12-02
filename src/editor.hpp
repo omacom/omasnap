@@ -778,8 +778,8 @@ private:
   QFutureWatcher<QVector<RecentSnap>> recentsWatcher_;
   bool recentsLoading_ = false;
   bool recentsOpen_ = false;
-  /// Space folds the shelf away, remembered across captures.
-  bool recentsHidden_ = false;
+  /// The shelf is opt-in: Space shows or hides it, remembered across captures.
+  bool recentsHidden_ = true;
   int hoveredRecent_ = -1;
   /// 0 = stacked, 1 = fanned; eased between the two by recentsAnimTimer_.
   qreal recentsFan_ = 0.0;
