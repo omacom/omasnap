@@ -10,8 +10,8 @@ From `CMakeLists.txt`, this is the entire list:
 
 | Dependency | What it's for |
 |---|---|
-| **Qt6** (Concurrent, Core, Gui, Test, Widgets) 6.8+ | Everything: windowing, painting, the editor UI, the worker-pool threading model ([threading.md](threading.md)), the test harness |
-| **LayerShellQt** | Layer-shell surfaces (the capture overlay and editor) |
+| **Qt6** (Concurrent, Core, Gui, Test, Widgets) 6.10+ | Everything: windowing, painting, the editor UI, the worker-pool threading model ([threading.md](threading.md)), the test harness |
+| **LayerShellQt** 6.6+ | Layer-shell surfaces (the capture overlay and editor); 6.6 adds `Window::setScreen` and requires Qt 6.10 |
 | **wayland-client** (pkg-config) | Raw protocol client code (`ext-image-copy-capture`, `zwlr_virtual_pointer_v1`) that LayerShellQt/QtWayland don't expose |
 | **libdeflate** (pkg-config) | Fast lossless PNG compression and CRCs for 8-bit screenshots; avoids seconds of Qt/zlib encoding before a 6K preview can appear |
 | **wayland-scanner** + protocol XML | Generates the C bindings for the above at build time; not a runtime dependency |

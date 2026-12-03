@@ -29,8 +29,9 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
-find_package(Qt6 6.8 REQUIRED COMPONENTS Concurrent Core Gui Test Widgets)
-find_package(LayerShellQt REQUIRED)
+# Window::setScreen requires LayerShellQt 6.6, which requires Qt 6.10.
+find_package(Qt6 6.10 REQUIRED COMPONENTS Concurrent Core Gui Test Widgets)
+find_package(LayerShellQt 6.6 REQUIRED)
 pkg_check_modules(WaylandClient REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(Libdeflate REQUIRED IMPORTED_TARGET libdeflate)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
