@@ -186,9 +186,10 @@ Scroll capture stitches a region that is taller (or wider) than the screen:
 omasnap --scroll
 ```
 
-Drag a region, then pick a direction: **Scroll ↓ / →** scrolls the page
-yourself while omasnap captures each step, and **Auto ↓ / →** scrolls it for
-you, one acknowledged notch at a time, stopping when the page stops moving.
+Drag a region and scroll the live page into position before picking a mode and
+direction. In **Manual ↓ / →**, you scroll while Omasnap captures each step.
+**Auto ↓ / →** scrolls for you, one acknowledged notch at a time, stopping when
+the page stops moving.
 The frames are aligned and stitched into one image, copied, and shown in a timed
 preview. Keep it with the pin button, `Ctrl+P`, or `T` while hovered, or open its
 editor to annotate it; `Ctrl`+wheel zooms and the wheel scrolls it.
