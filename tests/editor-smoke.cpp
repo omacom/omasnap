@@ -5985,6 +5985,121 @@ bool runAsyncCaptureRegionSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+/** Checks window picking from compositor metadata through the rendered crop. */
+bool runWindowVisibilitySmoke(QString &error) {
+  QTemporaryDir commands;
+  if (!commands.isValid()) {
+    error = QStringLiteral("Could not create window visibility fixture");
+    return false;
+  }
+  const QDir dir(commands.path());
+  QFile hyprctl(dir.filePath(QStringLiteral("hyprctl")));
+  const QByteArray script = R"SH(#!/bin/bash
+case "$1 $2" in
+  'monitors -j') printf '%s\n' '[{"focused":true,"scale":1,"width":800,"height":600,"name":"TEST","x":0,"y":0,"activeWorkspace":{"id":7}}]' ;;
+  'clients -j') cat "${0%/*}/clients.json" ;;
+  *) exit 1 ;;
+esac
+)SH";
+  if (!hyprctl.open(QIODevice::WriteOnly) ||
+      hyprctl.write(script) != script.size() ||
+      !hyprctl.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                              QFileDevice::ExeOwner)) {
+    error = QStringLiteral("Could not write window visibility commands");
+    return false;
+  }
+  hyprctl.close();
+
+  QImage source(800, 600, QImage::Format_RGB32);
+  for (int y = 0; y < source.height(); ++y)
+    for (int x = 0; x < source.width(); ++x)
+      source.setPixel(x, y, qRgb(x % 255, y % 255, 0x67));
+  const QString sourcePath = dir.filePath(QStringLiteral("source.png"));
+  if (!source.save(sourcePath, "PNG")) {
+    error = QStringLiteral("Could not write window visibility source image");
+    return false;
+  }
+  const QByteArray oldPath = qgetenv("PATH");
+  const QByteArray oldCapture = qgetenv("OMASNAP_TEST_CAPTURE");
+  const auto restore = qScopeGuard([&] {
+    qputenv("PATH", oldPath);
+    if (oldCapture.isNull())
+      qunsetenv("OMASNAP_TEST_CAPTURE");
+    else
+      qputenv("OMASNAP_TEST_CAPTURE", oldCapture);
+  });
+  qputenv("PATH", commands.path().toUtf8() + ':' + oldPath);
+  qputenv("OMASNAP_TEST_CAPTURE", sourcePath.toUtf8());
+
+  const QByteArray front = R"({"workspace":{"id":7},"at":[24,24],"size":[752,552],"title":"Front","visible":true,"fullscreen":1})";
+  const QByteArray covered = R"({"workspace":{"id":7},"at":[420,90],"size":[320,260],"title":"Covered","mapped":true,"hidden":false,"visible":false})";
+  const QByteArray floating = R"({"workspace":{"id":7},"at":[540,100],"size":[160,180],"title":"Floating","floating":true,"visible":true})";
+  const QByteArray unknown = R"({"workspace":{"id":7},"at":[540,100],"size":[160,180],"title":"Unspecified","floating":true})";
+  const QRect frontRect(24, 24, 752, 552);
+  const QRect floatRect(540, 100, 160, 180);
+  const struct {
+    QString name;
+    QByteArray clients;
+    QPoint click;
+    QRect expected;
+  } cases[] = {
+      {QStringLiteral("covered last"), front + ',' + covered, {480, 160},
+       frontRect},
+      {QStringLiteral("covered first"), covered + ',' + front, {480, 160},
+       frontRect},
+      {QStringLiteral("visible float"), front + ',' + floating, {600, 160},
+       floatRect},
+      {QStringLiteral("missing visibility"), front + ',' + unknown, {600, 160},
+       floatRect},
+  };
+  QStringList failures;
+  for (const auto &test : cases) {
+    QSaveFile clients(dir.filePath(QStringLiteral("clients.json")));
+    const QByteArray json = '[' + test.clients + ']';
+    if (!clients.open(QIODevice::WriteOnly) || clients.write(json) != json.size() ||
+        !clients.commit()) {
+      error = QStringLiteral("Could not write window visibility metadata");
+      return false;
+    }
+    CaptureData capture;
+    if (!captureFocusedMonitor(capture, true, error))
+      return false;
+    const QImage expected = source.copy(test.expected);
+    using Mode = CaptureEditor::CaptureMode;
+    for (const Mode mode : {Mode::Smart, Mode::Window}) {
+      for (const bool keyboard : {false, true}) {
+        CaptureEditor editor(capture, mode);
+        editor.resize(source.size());
+        editor.show();
+        QApplication::processEvents();
+        if (keyboard) {
+          QTest::mouseMove(&editor, QPoint(100, 200));
+          QTest::keyClick(&editor, Qt::Key_Right, Qt::MetaModifier);
+          QTest::keyClick(&editor, Qt::Key_Return);
+        } else {
+          QTest::mouseMove(&editor, test.click);
+          QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, test.click);
+        }
+        QApplication::processEvents();
+        const QImage actual =
+            editor.renderCurrentOutput().convertToFormat(QImage::Format_RGB32);
+        if (editor.currentSelection() != QRectF(test.expected) ||
+            actual != expected)
+          failures.append(
+              QStringLiteral("%1 / %2 / %3: crop %4x%5, expected %6x%7")
+                  .arg(test.name, mode == Mode::Smart ? QStringLiteral("Smart")
+                                                     : QStringLiteral("Window"),
+                       keyboard ? QStringLiteral("keyboard")
+                                : QStringLiteral("pointer"))
+                  .arg(actual.width()).arg(actual.height())
+                  .arg(expected.width()).arg(expected.height()));
+      }
+    }
+  }
+  error = failures.join(u'\n');
+  return failures.isEmpty();
+}
+
 /** Checks that the wheel retargets the spotlight under the cursor. */
 bool runSpotlightWheelSmoke(QApplication &application, QString &error) {
   CaptureData capture;
@@ -12806,6 +12921,10 @@ int main(int argc, char **argv) {
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 136;
+  }
+  if (!runWindowVisibilitySmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
   }
   if (!runPointerDamageRegionCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
