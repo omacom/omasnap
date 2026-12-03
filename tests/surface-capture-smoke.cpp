@@ -1,4 +1,4 @@
-/** @fileoverview Exercises native Wayland capture cleanup with fake proxies. */
+/** @fileoverview Exercises native Wayland capture with synthetic state. */
 #include "surface-capture-smoke.hpp"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
@@ -220,4 +220,73 @@ bool runWaylandCleanupChecks() {
     return false;
   sessionStopped(&state, nullptr);
   return state.stopped && state.constraintsDone;
+}
+
+bool runWaylandPackedCaptureChecks(QString &error) {
+  CaptureState constraints;
+  constraints.shmFormats = {WL_SHM_FORMAT_XBGR2101010, WL_SHM_FORMAT_XRGB8888};
+  // Leave the size invalid so selection is exercised without a Wayland pool.
+  QString allocationError;
+  if (createShmBuffer(constraints, allocationError) ||
+      constraints.format != WL_SHM_FORMAT_XRGB8888) {
+    error = QStringLiteral("Wayland capture no longer prefers 8-bit buffers");
+    return false;
+  }
+
+  struct PackedFrame {
+    uint32_t format;
+    // Red, green, blue and mixed, packed according to the wl_shm format.
+    std::array<uint32_t, 4> pixels;
+    QColor mixed;
+    QImage::Format outputFormat;
+  };
+  const std::array frames{
+      PackedFrame{WL_SHM_FORMAT_XBGR2101010,
+                  {0x000003ff, 0x000ffc00, 0x3ff00000, 0x000803ff},
+                  QColor(255, 128, 0), QImage::Format_RGB32},
+      PackedFrame{WL_SHM_FORMAT_XRGB2101010,
+                  {0x3ff00000, 0x000ffc00, 0x000003ff, 0x3ff80000},
+                  QColor(255, 128, 0), QImage::Format_RGB32},
+      PackedFrame{WL_SHM_FORMAT_ABGR2101010,
+                  {0xc00003ff, 0xc00ffc00, 0xfff00000, 0x40000155},
+                  QColor(255, 0, 0, 85), QImage::Format_ARGB32_Premultiplied},
+      PackedFrame{WL_SHM_FORMAT_ARGB2101010,
+                  {0xfff00000, 0xc00ffc00, 0xc00003ff, 0x55500000},
+                  QColor(255, 0, 0, 85), QImage::Format_ARGB32_Premultiplied},
+  };
+  for (const auto &frame : frames) {
+    CaptureState state;
+    state.shmFormats = {WL_SHM_FORMAT_RGB565, frame.format};
+    if (createShmBuffer(state, allocationError) || state.format != frame.format) {
+      error = QStringLiteral("Wayland capture rejected packed 10-bit format %1")
+                  .arg(frame.format);
+      return false;
+    }
+
+    state.bufferFormat = state.format;
+    state.bufferWidth = 2;
+    state.bufferHeight = 2;
+    state.memorySize = sizeof(frame.pixels);
+    state.memory = mmap(nullptr, state.memorySize, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (state.memory == MAP_FAILED) {
+      error = QStringLiteral("Could not map synthetic packed pixels");
+      return false;
+    }
+    std::memcpy(state.memory, frame.pixels.data(), state.memorySize);
+    const QImage copied = copyCapturedImage(state);
+    const QImage taken = takeCapturedImage(state);
+    for (const QImage *image : {&copied, &taken}) {
+      if (image->format() != frame.outputFormat || image->size() != QSize(2, 2) ||
+          image->pixelColor(0, 0) != QColor(Qt::red) ||
+          image->pixelColor(1, 0) != QColor(Qt::green) ||
+          image->pixelColor(0, 1) != QColor(Qt::blue) ||
+          image->pixelColor(1, 1) != frame.mixed) {
+        error = QStringLiteral("Incorrect pixels for packed capture format %1")
+                    .arg(frame.format);
+        return false;
+      }
+    }
+  }
+  return true;
 }

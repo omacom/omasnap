@@ -100,6 +100,8 @@ monitor/window discovery currently calls `hyprctl`. The focused output is captur
 in-process through `ext-image-copy-capture` before the layer maps. Selection displays
 that captured frame, while the annotation editor uses
 a translucent layer scrim over the live desktop and draws only the selected capture.
+If Hyprland only offers packed 10-bit capture buffers, Omasnap converts them to
+8-bit screenshot pixels. It does not preserve HDR metadata.
 Another Wayland compositor could support the application after supplying equivalent
 monitor and window discovery; generic Wayland support is not claimed by 1.0.
 
