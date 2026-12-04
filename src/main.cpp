@@ -149,17 +149,18 @@ int main(int argc, char **argv) {
   // RSS) for hand-painted chrome and Qt's own file chooser.
   // Qt's built-in generic theme is all it needs, so select it by name
   // (an empty value would let Qt pick a theme from XDG_CURRENT_DESKTOP
-  // instead). The chrome font is pinned in chromeFont() rather than taken
-  // from the theme. `-platformtheme gtk3` on the command line still
+  // instead). Chrome uses the `monospace` fontconfig alias, which follows
+  // Omarchy's user-selected system font without loading the GTK theme plugin.
+  // `-platformtheme gtk3` on the command line still
   // overrides this for debugging.
   qputenv("QT_QPA_PLATFORMTHEME", "generic");
   QGuiApplication::setDesktopFileName(QStringLiteral("omasnap"));
   QApplication application(argc, argv);
   startupTimingMark("QApplication constructed");
   // With the external desktop theme bypassed, Qt's default font would be
-  // generic "Sans Serif 9"; pin what the theme used to install before any
-  // widget is created, so painter/widget default-font text keeps its size and
-  // face.
+  // generic "Sans Serif 9". Apply Omarchy's selected font before any widget
+  // is created so painter/widget default-font text follows the same system
+  // font as the rest of the desktop.
   QApplication::setFont(chromeDefaultFont());
 
   // A stitched scroll capture (or any tall pinned image) exceeds Qt's default

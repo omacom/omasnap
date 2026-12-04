@@ -13,16 +13,13 @@ class QFont;
 class QPainter;
 
 /// The typeface for overlay chrome text (toolbar labels, hotkey legend,
-/// tooltips): pinned in code, never the platform theme's system font, so
-/// startup does not depend on a theme plugin and the look is the same on
-/// every install. Adwaita Sans is the stock Omarchy UI font; Noto Sans is
-/// the bundled fallback.
+/// tooltips): resolved through Omarchy's `monospace` fontconfig alias without
+/// loading a desktop-theme plugin.
 [[nodiscard]] QFont chromeFont(int pixelSize, bool bold = false);
 /// The application-wide default font, installed by main() before any widget
-/// exists: the same face and 11 pt size the gtk3 platform theme used to
-/// supply, so text drawn with a painter's or widget's default font (such as
-/// scroll-panel buttons) does not shrink or change family now that
-/// the external desktop theme is bypassed.
+/// exists: Omarchy's selected system face at 11 pt, so text drawn with a
+/// painter's or widget's default font (such as scroll-panel buttons) follows
+/// the same font after the external desktop theme is bypassed.
 [[nodiscard]] QFont chromeDefaultFont();
 /// Monospace counterpart for numeric readouts: fontconfig's `monospace`
 /// alias, which is what the fixed-font lookup resolved to under every theme
