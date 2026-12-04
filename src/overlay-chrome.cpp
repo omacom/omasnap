@@ -12,8 +12,7 @@
 QFont chromeFont(int pixelSize, bool bold) {
   static const QFont base = [] {
     QFont font;
-    font.setFamilies({QStringLiteral("Adwaita Sans"),
-                      QStringLiteral("Noto Sans")});
+    font.setFamilies({QStringLiteral("monospace")});
     return font;
   }();
   QFont font = base;
@@ -24,8 +23,7 @@ QFont chromeFont(int pixelSize, bool bold) {
 
 QFont chromeDefaultFont() {
   QFont font;
-  font.setFamilies({QStringLiteral("Adwaita Sans"),
-                    QStringLiteral("Noto Sans")});
+  font.setFamilies({QStringLiteral("monospace")});
   font.setPointSize(11);
   return font;
 }

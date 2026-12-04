@@ -72,12 +72,13 @@ change that touches the principle, not just this summary.
   `OMASNAP_OCR_LANGS`/`OMARCHY_OCR_LANGS` fallback for OCR languages,
   minimal vector-drawn icons (no icon-theme dependency), the bundled Neucha
   font. Chrome text uses `chromeFont()`/`chromeMonoFont()`
-  (`src/overlay-chrome.cpp`), pinned in code, and `main()` installs
-  `chromeDefaultFont()` as the application font; external desktop platform
+  (`src/overlay-chrome.cpp`), resolved through Omarchy's `monospace`
+  fontconfig alias, and `main()` installs `chromeDefaultFont()` as the
+  application font; external desktop platform
   themes are deliberately bypassed at startup in favour of Qt's built-in
   `generic` theme (see [docs/dependencies.md](docs/dependencies.md)). Chrome
-  must use the pinned fonts and explicit colours; do not derive chrome from
-  `QFontDatabase::systemFont`, `QStyle`, or `palette()`.
+  must follow Omarchy's selected system font and explicit theme colours; do
+  not derive chrome styling from `QStyle` or `palette()`.
 
 ## Repository layout
 
