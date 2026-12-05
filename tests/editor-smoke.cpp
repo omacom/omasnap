@@ -7912,6 +7912,47 @@ bool runSelectOutsideCanvasSmoke(QApplication &application, QString &error) {
     return false;
   }
 
+  // J tears the finished picture; it is a document edit like Shift+B.
+  QTest::keyClick(&editor, Qt::Key_J);
+  application.processEvents();
+  const QImage tornOutput = currentOutput();
+  if (editor.operationLog().constLast().type != Operation::Type::TornEdge ||
+      tornOutput.size().width() <= slateOutput.width() ||
+      tornOutput.pixelColor(0, 0).alpha() > 128 || tornOutput != currentOutput() ||
+      !editor.waitForSnapshot()) {
+    error = QStringLiteral("J did not tear the output deterministically");
+    return false;
+  }
+  CaptureEditor tornRestored(capture);
+  QString tornError;
+  if (!tornRestored.restoreOperationLog(editor.workingLogPath(), tornError) ||
+      tornRestored.renderCurrentOutput() != tornOutput ||
+      !tornRestored.waitForSnapshot()) {
+    error = QStringLiteral("Restoring the torn edge changed output: %1")
+                .arg(tornError);
+    return false;
+  }
+  tornRestored.close();
+  const QPoint dragPoint = widgetPoint({50, 50});
+  QTest::keyClick(&editor, Qt::Key_A);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, dragPoint);
+  const auto operationsBeforeDrag = editor.operationLog().size();
+  QTest::keyClick(&editor, Qt::Key_J);
+  const bool toreMidDrag =
+      editor.operationLog().size() != operationsBeforeDrag;
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, dragPoint);
+  if (toreMidDrag) {
+    error = QStringLiteral("J during a drag changed the torn edge");
+    return false;
+  }
+  editor.grab().save(qEnvironmentVariable("TORN_PREVIEW", "/dev/null"), "PNG");
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  if (currentOutput() != slateOutput) {
+    error = QStringLiteral("Undo did not remove the torn edge");
+    return false;
+  }
+
   // Automatic growth starts on an implicit shadowed-gray mat but remains in
   // fullscreen mode: B runs through every shadowed color, then shadowed gray,
   // flat gray, and explicit Off before wrapping back to blue.
