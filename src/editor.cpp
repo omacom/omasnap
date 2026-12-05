@@ -5095,6 +5095,9 @@ QRegion CaptureEditor::liveCanvasDamage(const LiveCanvas &before,
                                         const LiveCanvas &after) const {
   if (before == after)
     return {};
+  // A tear and its shadow re-jag all round the canvas and reach past its edge.
+  if (tornEdge_ != TornEdge::Off)
+    return QRegion(rect());
   // The mat is laid out against the live canvas, so a canvas that grows or
   // shrinks repaints all of it, not only the strip a carried layer happens to
   // cover. A spotlight's dimming spans the whole live canvas too: it arrives
