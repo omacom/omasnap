@@ -12,6 +12,7 @@
 #include <QPainterPath>
 #include <QColor>
 #include <QImage>
+#include <QPolygonF>
 #include <QPointF>
 #include <QRect>
 #include <QRectF>
@@ -113,6 +114,13 @@ struct Annotation {
   bool operator==(const Annotation &) const = default;
 };
 
+/** Which edges of the finished picture are torn off. */
+enum class TornEdge { Off, All, Bottom, TopBottom };
+
+/** Outline of a torn picture of `size` logical pixels, clockwise. The jag is a
+ *  fixed function of its inputs, so preview, export and undo agree. */
+[[nodiscard]] QPolygonF tornOutline(const QSizeF &size, TornEdge edge);
+
 struct Operation {
   enum class Type {
     Crop,
@@ -121,13 +129,15 @@ struct Operation {
     Annotate,
     Patch,
     Delete,
-    Cut
+    Cut,
+    TornEdge
   };
 
   Type type = Type::Annotate;
   QRectF crop;
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
+  ::TornEdge tornEdge = ::TornEdge::Off;
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
   QVector<Annotation> annotations;
   QVector<quint64> ids;
@@ -296,7 +306,8 @@ void describeFileCapture(CaptureData &capture, QImage image,
                                    bool imageShadow = true,
                                    CanvasBoundaryMode boundaryMode =
                                        CanvasBoundaryMode::Framed,
-                                   const QImage &customBackdrop = {});
+                                   const QImage &customBackdrop = {},
+                                   TornEdge tornEdge = TornEdge::Off);
 /** Logical size of a flattened render, including backdrop and canvas growth,
  *  using the same pixel scale as renderCapture. */
 [[nodiscard]] QSize renderedCaptureLogicalSize(const CaptureData &capture,

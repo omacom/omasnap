@@ -1448,7 +1448,7 @@ bool captureFocusedMonitor(CaptureData &capture, bool includeWindows,
   return captureMonitorPixels(capture.monitor, capture, includeWindows, error);
 }
 
-QImage renderCapture(const CaptureData &capture, const QRectF &selection,
+static QImage renderUntorn(const CaptureData &capture, const QRectF &selection,
                      const QVector<Annotation> &annotations,
                      BackgroundStyle backgroundStyle, bool imageShadow,
                      CanvasBoundaryMode boundaryMode,
@@ -1631,6 +1631,79 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   paintDefaultLayer(painter, cropped, QRectF(QPointF(), selection.size()),
                     annotations);
   painter.restore();
+  painter.end();
+  setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
+  return output;
+}
+
+QPolygonF tornOutline(const QSizeF &size, TornEdge edge) {
+  constexpr qreal kDepth = 8.0;
+  constexpr qreal kStep = 9.0;
+  const qreal w = size.width();
+  const qreal h = size.height();
+  const qreal depth = std::min({kDepth, w / 8.0, h / 8.0});
+  const std::array<QPointF, 4> corners{QPointF(0, 0), QPointF(w, 0),
+                                       QPointF(w, h), QPointF(0, h)};
+  const std::array<QPointF, 4> inward{QPointF(0, 1), QPointF(-1, 0),
+                                      QPointF(0, -1), QPointF(1, 0)};
+  QRandomGenerator random(0x7ea2);
+  QPolygonF outline;
+  for (std::size_t side = 0; side < 4; ++side) {
+    // Sides run clockwise from the top: even ones are top and bottom.
+    const bool torn = edge == TornEdge::All ||
+                      (edge == TornEdge::Bottom && side == 2) ||
+                      (edge == TornEdge::TopBottom && side % 2 == 0);
+    const QPointF from = corners.at(side);
+    const QPointF along = corners.at((side + 1) % 4) - from;
+    const int steps =
+        torn ? std::max(1, qRound((side % 2 == 0 ? w : h) / kStep)) : 1;
+    for (int step = 0; step < steps; ++step) {
+      const qreal bite = torn ? random.generateDouble() * depth : 0.0;
+      outline << from + along * (static_cast<qreal>(step) / steps) +
+                     inward.at(side) * bite;
+    }
+  }
+  return outline;
+}
+
+QImage renderCapture(const CaptureData &capture, const QRectF &selection,
+                     const QVector<Annotation> &annotations,
+                     BackgroundStyle backgroundStyle, bool imageShadow,
+                     CanvasBoundaryMode boundaryMode,
+                     const QImage &customBackdrop, TornEdge tornEdge) {
+  const QImage flat =
+      renderUntorn(capture, selection, annotations, backgroundStyle,
+                   imageShadow, boundaryMode, customBackdrop);
+  if (tornEdge == TornEdge::Off || flat.isNull())
+    return flat;
+  const QSizeF scale = captureOutputScale(capture);
+  const qreal s = std::max(scale.width(), scale.height());
+  // Room for the shadow that keeps a tear visible on a white page.
+  const int margin = imageShadow ? qCeil(8 * s) : 0;
+  QImage output(flat.size() + QSize(2 * margin, 2 * margin),
+                QImage::Format_ARGB32_Premultiplied);
+  output.fill(Qt::transparent);
+  const QPolygonF outline = QTransform::fromScale(s, s).map(
+      tornOutline(QSizeF(flat.size()) / s, tornEdge));
+  QPainterPath shape;
+  shape.addPolygon(outline.translated(margin, margin));
+  shape.closeSubpath();
+  QPainter painter(&output);
+  painter.setRenderHints(QPainter::Antialiasing |
+                         QPainter::SmoothPixmapTransform);
+  if (imageShadow) {
+    for (int layer = 5; layer > 0; --layer)
+      painter.strokePath(shape.translated(0, 2 * s),
+                         QPen(QColor(0, 0, 0, 14), layer * 2 * s, Qt::SolidLine,
+                              Qt::RoundCap, Qt::RoundJoin));
+    painter.setCompositionMode(QPainter::CompositionMode_Clear);
+    painter.fillPath(shape, Qt::black);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+  }
+  // A textured brush gets antialiased edges; a clip path would not.
+  QBrush picture(flat);
+  picture.setTransform(QTransform::fromTranslate(margin, margin));
+  painter.fillPath(shape, picture);
   painter.end();
   setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
   return output;
@@ -2480,6 +2553,11 @@ QJsonObject operationToJson(const Operation &operation) {
                   backgroundStyleName(operation.background));
     object.insert(QStringLiteral("shadow"), operation.imageShadow);
     break;
+  case Operation::Type::TornEdge:
+    object.insert(QStringLiteral("type"), QStringLiteral("torn-edge"));
+    object.insert(QStringLiteral("edge"),
+                  static_cast<int>(operation.tornEdge));
+    break;
   case Operation::Type::CanvasBoundary:
     object.insert(QStringLiteral("type"), QStringLiteral("canvas-boundary"));
     object.insert(QStringLiteral("mode"),
@@ -2540,6 +2618,16 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
       return false;
     }
     operation.imageShadow = object.value(QStringLiteral("shadow")).toBool(true);
+    return true;
+  }
+  if (type == QStringLiteral("torn-edge")) {
+    operation.type = Operation::Type::TornEdge;
+    const int edge = object.value(QStringLiteral("edge")).toInt(-1);
+    if (edge < 0 || edge > static_cast<int>(TornEdge::TopBottom)) {
+      error = QStringLiteral("Operation log has an unknown torn edge");
+      return false;
+    }
+    operation.tornEdge = static_cast<TornEdge>(edge);
     return true;
   }
   if (type == QStringLiteral("canvas-boundary")) {
