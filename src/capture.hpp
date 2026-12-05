@@ -121,6 +121,9 @@ enum class TornEdge { Off, All, Bottom, TopBottom };
  *  fixed function of its inputs, so preview, export and undo agree. */
 [[nodiscard]] QPolygonF tornOutline(const QSizeF &size, TornEdge edge);
 
+/** Shadow around a torn outline, shared by export and editor preview. */
+void paintTornShadow(QPainter &painter, const QPainterPath &shape, qreal scale);
+
 struct Operation {
   enum class Type {
     Crop,

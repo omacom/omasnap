@@ -1666,6 +1666,14 @@ QPolygonF tornOutline(const QSizeF &size, TornEdge edge) {
   return outline;
 }
 
+void paintTornShadow(QPainter &painter, const QPainterPath &shape,
+                     qreal scale) {
+  for (int layer = 5; layer > 0; --layer)
+    painter.strokePath(shape.translated(0, 2 * scale),
+                       QPen(QColor(0, 0, 0, 14), layer * 2 * scale,
+                            Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+}
+
 QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      const QVector<Annotation> &annotations,
                      BackgroundStyle backgroundStyle, bool imageShadow,
@@ -1692,10 +1700,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   painter.setRenderHints(QPainter::Antialiasing |
                          QPainter::SmoothPixmapTransform);
   if (imageShadow) {
-    for (int layer = 5; layer > 0; --layer)
-      painter.strokePath(shape.translated(0, 2 * s),
-                         QPen(QColor(0, 0, 0, 14), layer * 2 * s, Qt::SolidLine,
-                              Qt::RoundCap, Qt::RoundJoin));
+    paintTornShadow(painter, shape, s);
     painter.setCompositionMode(QPainter::CompositionMode_Clear);
     painter.fillPath(shape, Qt::black);
     painter.setCompositionMode(QPainter::CompositionMode_SourceOver);

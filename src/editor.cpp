@@ -3050,6 +3050,9 @@ void CaptureEditor::commitBackground(BackgroundStyle style, bool imageShadow) {
 }
 
 void CaptureEditor::cycleTornEdge() {
+  // Committing replays the log, which would drop a move or resize in progress.
+  if (dragging_)
+    return;
   Operation op;
   op.type = Operation::Type::TornEdge;
   op.tornEdge = static_cast<TornEdge>((static_cast<int>(tornEdge_) + 1) % 4);
@@ -7697,9 +7700,21 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     kept.addPolygon(
         tornOutline(frame.size(), tornEdge_).translated(frame.topLeft()));
     kept.closeSubpath();
+    // Source mode puts the surround itself back, translucent scrim included.
+    painter.save();
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.fillPath(bitten.subtracted(kept),
                      opaqueBackdrop ? chromeTheme().canvasSurface
-                                    : QColor(20, 20, 20));
+                                    : chromeAlpha(chromeTheme().scrim, 160));
+    painter.restore();
+    if (imageShadow_) {
+      QPainterPath outside;
+      outside.addRect(frame.adjusted(-8, -8, 8, 8));
+      painter.save();
+      painter.setClipPath(outside.subtracted(kept), Qt::IntersectClip);
+      paintTornShadow(painter, kept, 1.0);
+      painter.restore();
+    }
   }
   if (highlighterPreview_) {
     const qreal height =

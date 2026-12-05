@@ -7933,6 +7933,19 @@ bool runSelectOutsideCanvasSmoke(QApplication &application, QString &error) {
     return false;
   }
   tornRestored.close();
+  const QPoint dragPoint = widgetPoint({50, 50});
+  QTest::keyClick(&editor, Qt::Key_A);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, dragPoint);
+  const auto operationsBeforeDrag = editor.operationLog().size();
+  QTest::keyClick(&editor, Qt::Key_J);
+  const bool toreMidDrag =
+      editor.operationLog().size() != operationsBeforeDrag;
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, dragPoint);
+  if (toreMidDrag) {
+    error = QStringLiteral("J during a drag changed the torn edge");
+    return false;
+  }
+  editor.grab().save(qEnvironmentVariable("TORN_PREVIEW", "/dev/null"), "PNG");
   QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
   application.processEvents();
   if (currentOutput() != slateOutput) {
