@@ -52,6 +52,7 @@
 #include <QTextDocument>
 #include <QThread>
 #include <QTimer>
+#include <QTransform>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -162,16 +163,14 @@ private:
 namespace {
 constexpr std::array<qreal, 3> kTextSizes{2.0, 5.0, 9.0};
 constexpr std::array<const char *, 3> kTextSizeNames{"S", "M", "L"};
-constexpr qreal kToolbarWidth = 840;
+constexpr qreal kToolbarWidth = 878.5;
+constexpr qreal kToolbarHeightReferenceWidth = 840.0;
 // Toolbar row to the top of the image below it.
 constexpr qreal kToolbarImageGap = 18.0;
 // Preserve the editor's established top inset without capture-mode chrome.
 constexpr qreal kToolbarTop = 39.0;
-/// Extra spacing between toolbar groups (history / style / tools / actions),
-/// so the row reads as clusters rather than one flat strip. Ordinary gaps are
-/// tightened from 4px to 2.5px; across the 20 gaps that exactly pays for these
-/// three 10px additions, keeping the existing 840px toolbar envelope and,
-/// crucially, the canvas fit geometry derived from its scale.
+/// Extra spacing between history, style, tools and actions, on top of the
+/// ordinary 2.5px gaps.
 constexpr qreal kToolbarGroupGap = 10;
 constexpr qreal kMinimumRedactionExtent = 5.0;
 constexpr int kBackdropDim = 143;
@@ -301,11 +300,16 @@ constexpr qreal kRecentCardHeight = 84.0;
 constexpr qreal kRecentCardGap = 10.0;
 constexpr qreal kRecentEdgeMargin = 18.0;
 
-qreal toolbarScale(qreal availableWidth) {
+qreal toolbarScale(qreal availableWidth, qreal referenceWidth) {
   constexpr qreal sideMargins = 16.0;
   return std::min<qreal>(
       1.0,
-      std::max<qreal>(0.1, (availableWidth - sideMargins) / kToolbarWidth));
+      std::max<qreal>(0.1, (availableWidth - sideMargins) / referenceWidth));
+}
+
+qreal toolbarHeight(qreal availableWidth) {
+  // Keep the canvas fit and pointer geometry steady as buttons are added.
+  return 36.0 * toolbarScale(availableWidth, kToolbarHeightReferenceWidth);
 }
 // A spotlight at 1x is not a failed zoom, it is a plain highlight: the dimming
 // still isolates the region. Name that state so it reads as somewhere to stop
@@ -798,6 +802,52 @@ QPointF centeredCreationStart(CaptureEditor::Tool tool, const QPointF &center,
 }
 
 namespace {
+constexpr qsizetype kMaximumUndoSteps = 100;
+constexpr QLatin1StringView kRotateAction("rotate-clockwise");
+
+bool isRotation(const Operation &op) {
+  return op.type == Operation::Type::RotateClockwise;
+}
+
+int rotationTurns(const QVector<Operation> &ops, int index) {
+  const auto end = ops.cbegin() + std::min<qsizetype>(index, ops.size());
+  return static_cast<int>(std::count_if(ops.cbegin(), end, isRotation) % 4);
+}
+
+QRectF rotatedRect(const QRectF &rect, QSize size, int turns) {
+  switch (turns) {
+  case 1:
+    return {size.height() - rect.bottom(), rect.left(), rect.height(), rect.width()};
+  case 2:
+    return {size.width() - rect.right(), size.height() - rect.bottom(),
+            rect.width(), rect.height()};
+  case 3:
+    return {rect.top(), size.width() - rect.right(), rect.height(), rect.width()};
+  default:
+    return rect;
+  }
+}
+
+void limitHistory(QVector<Operation> &ops, int &undoFloor) {
+  if (ops.size() <= kMaximumUndoSteps)
+    return;
+  if (undoFloor > 0 || std::ranges::any_of(ops, isRotation)) {
+    // Keep the coordinate space of the retained edits, including on branches
+    // that replace an undone rotation. Moving the cursor cannot undo this base.
+    undoFloor = std::max(undoFloor,
+                         static_cast<int>(ops.size() - kMaximumUndoSteps));
+    return;
+  }
+  while (ops.size() > kMaximumUndoSteps) {
+    // The first Crop is the initial region/window. Dropping it leaves
+    // annotations in cropped space.
+    if (ops.constFirst().type == Operation::Type::Crop)
+      ops.removeAt(1);
+    else
+      ops.removeFirst();
+  }
+}
+
 // Called only from output workers. History is independent of clipboard/save
 // success and never takes ownership of the live preview or working snapshot.
 bool rememberCapture(RecentSnapWriter &writer, const QImage &source,
@@ -832,6 +882,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   connect(&highlighterProbeWatcher_,
           &QFutureWatcher<HighlighterProbeResult>::finished, this,
           [this] { completeHighlighterProbe(); });
+  connect(&rotationWatcher_, &QFutureWatcher<RotationRaster>::finished, this,
+          [this] { completeRotationRaster(); });
   if (!backgroundConfig_.imagePath.isEmpty()) {
     const QString backdropPath = backgroundConfig_.imagePath;
     backdropWatcher_.setFuture(QtConcurrent::run([backdropPath] {
@@ -843,6 +895,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   if (!log.ops.isEmpty()) {
     ops_ = std::move(log.ops);
     opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
+    undoFloor_ = std::clamp(log.undoFloor, 0, opIndex_);
     nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
     nextMarker_ = std::max(log.nextMarker, 1);
   } else {
@@ -962,7 +1015,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
                        QFile::exists(snapshotPath_);
     // Let the cut finish before chaining another snapshot so persistence sees
     // its final committed operation rather than an intermediate interaction.
-    if (snapshotDirty_ && !cutDragActive_)
+    if (snapshotDirty_ && !cutDragActive_ && !rotationLoading_)
       startSnapshotRender();
   });
 
@@ -1043,7 +1096,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     if (ops_.isEmpty())
       selection_ = QRectF(QPointF(), capture_.previewSize);
     else
-      replayLog();
+      replayLoadedHistory();
     // A very long capture edits and saves here exactly as usual, so say what
     // actually differs: other software may refuse to open the file. Said once,
     // on opening, where it is useful, not as an alarm during capture.
@@ -2175,13 +2228,13 @@ qreal CaptureEditor::toolbarTop() const {
 }
 
 qreal CaptureEditor::imageTopMargin() const {
-  // The toolbar's own height (it scales with width, see toolbarScale) plus
+  // The toolbar's own height (it scales with window width) plus
   // the gap below it: the real, current height of everything stacked above
   // the image, not a guessed constant. The image shrinks to fit under it on
   // any window size, small ones included. Rounded to a whole pixel: a
   // fractional margin puts the image at a fractional offset even at scale 1,
   // which is needless sub-pixel blur for no visual benefit.
-  return std::round(toolbarTop() + 36.0 * toolbarScale(width()) +
+  return std::round(toolbarTop() + toolbarHeight(width()) +
                     kToolbarImageGap);
 }
 
@@ -2469,6 +2522,8 @@ bool CaptureEditor::selectedLayerAcceptsPoint(const QPointF &point) const {
 QRectF CaptureEditor::sourceRect(const QRectF &logicalRect) const {
   if (capture_.source.isNull() || capture_.previewSize.isEmpty())
     return {};
+  if (capture_.rotatedCrop && capture_.rotatedCrop->selection == logicalRect)
+    return QRectF(capture_.rotatedCrop->pixels);
   const qreal scaleX =
       capture_.source.width() / static_cast<qreal>(capture_.previewSize.width());
   const qreal scaleY =
@@ -2665,8 +2720,8 @@ QVector<CaptureEditor::ToolbarButton>
 CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
                               bool includeSubmenus) const {
   QVector<ToolbarButton> buttons;
-  const qreal scale = toolbarScale(width());
-  const qreal height = 36 * scale;
+  const qreal scale = toolbarScale(width(), kToolbarWidth);
+  const qreal height = toolbarHeight(width());
   const qreal gap = 2.5 * scale;
   const qreal groupGap = kToolbarGroupGap * scale;
   const qreal total = kToolbarWidth * scale;
@@ -2742,6 +2797,18 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
       cutInsertHint()
           ? QStringLiteral("Insert a band · drag across")
           : QStringLiteral("Cut out a band · X · drag across"));
+  const bool rotateEnabled = rotationAllowed();
+  QString rotateTooltip = QStringLiteral("Rotate when the current action finishes");
+  if (rotateEnabled)
+    rotateTooltip = QStringLiteral("Rotate 90° clockwise");
+  else if (!annotations_.isEmpty() && !cuts_.isEmpty())
+    rotateTooltip = QStringLiteral("Remove annotations and undo cuts to rotate");
+  else if (!annotations_.isEmpty())
+    rotateTooltip = QStringLiteral("Remove annotations to rotate");
+  else if (!cuts_.isEmpty())
+    rotateTooltip = QStringLiteral("Undo cuts to rotate");
+  add(36, QString(kRotateAction), {}, std::move(rotateTooltip));
+  buttons.back().enabled = rotateEnabled;
   add(36, QStringLiteral("tool-text"), {},
       QStringLiteral("%1 text · T · %2 · %3 · T again cycles style · "
                      "Shift+T cycles font · Wheel")
@@ -2925,6 +2992,7 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  log.undoFloor = undoFloor_;
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -2940,39 +3008,158 @@ OperationLog CaptureEditor::currentOperationLog() const {
 }
 
 bool CaptureEditor::restoreOperationLog(const QString &path, QString &error) {
+  if (busy_ || rotationLoading_) {
+    error = QStringLiteral("An editor action is still in progress");
+    return false;
+  }
   OperationLog log;
   if (!loadOperationLog(path, log, error))
     return false;
-  if (!log.recentId.isEmpty())
-    recentId_ = log.recentId;
-  ops_ = std::move(log.ops);
-  opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
-  nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
-  nextMarker_ = std::max(log.nextMarker, 1);
-  replayLog();
   phase_ = Phase::Edit;
-  scheduleSnapshot();
+  if (rotationTurns(log.ops, log.index) != quarterTurns_) {
+    requestRotationReplay(std::move(log), QStringLiteral("Restored rotated image"));
+  } else {
+    applyOperationLog(std::move(log));
+    scheduleSnapshot();
+  }
   return true;
+}
+
+void CaptureEditor::applyOperationLog(OperationLog log) {
+  if (!log.recentId.isEmpty())
+    recentId_ = std::move(log.recentId);
+  ops_ = std::move(log.ops);
+  opIndex_ = log.index;
+  undoFloor_ = log.undoFloor;
+  nextAnnotationId_ = log.nextId;
+  nextMarker_ = log.nextMarker;
+  replayLog();
+}
+
+void CaptureEditor::replayLoadedHistory() {
+  if (!validRotationHistory(ops_)) {
+    selection_ = {};
+    rotationLoading_ = true;
+    return;
+  }
+  if (rotationTurns(ops_, opIndex_) == 0) {
+    replayLog();
+    return;
+  }
+  // An editable source can contain pixels covered by its log. Keep it off
+  // screen until the rotated source and all the layers can be applied together.
+  selection_ = {};
+  rotationLoading_ = true;
+  requestRotationReplay(currentOperationLog(), QStringLiteral("Restored rotated image"));
 }
 
 void CaptureEditor::commitOp(Operation op) {
   if (opIndex_ < ops_.size())
     ops_.resize(opIndex_);
   ops_.push_back(std::move(op));
-  constexpr qsizetype maximumOps = 100;
-  while (ops_.size() > maximumOps) {
-    // Replay starts at the full monitor; the first Crop is the selected
-    // region/window. Dropping it leaves annotations in cropped space.
-    if (ops_.constFirst().type == Operation::Type::Crop)
-      ops_.removeAt(1);
-    else
-      ops_.removeFirst();
-    if (opIndex_ > 0)
-      --opIndex_;
-  }
+  limitHistory(ops_, undoFloor_);
   opIndex_ = ops_.size();
   replayLog();
   scheduleSnapshot();
+}
+
+bool CaptureEditor::rotationAllowed() const {
+  return phase_ == Phase::Edit && !rotationLoading_ &&
+         (!busy_ || (rotationReplay_ && rotationReplay_->acceptClicks)) &&
+         !scrollPanel_ && !pinPending_ && !configuredCustomDefaultPending_ && !dragging_ &&
+         !panning_ && !selection_.isEmpty() && annotations_.isEmpty() &&
+         cuts_.isEmpty();
+}
+
+void CaptureEditor::rotateClockwise() {
+  if (!rotationAllowed())
+    return;
+  OperationLog log = rotationReplay_ ? rotationReplay_->log : currentOperationLog();
+  log.ops.resize(log.index);
+  Operation op;
+  op.type = Operation::Type::RotateClockwise;
+  log.ops.push_back(op);
+  limitHistory(log.ops, log.undoFloor);
+  log.index = static_cast<int>(log.ops.size());
+  requestRotationReplay(std::move(log),
+                        QStringLiteral("Rotated clockwise · Ctrl+Z to undo"), true);
+}
+
+void CaptureEditor::requestRotationReplay(OperationLog log, QString status,
+                                          bool acceptClicks) {
+  const bool first = !rotationReplay_;
+  rotationReplay_ = RotationReplay{std::move(log), std::move(status), acceptClicks};
+  if (!first)
+    return;
+  busy_ = true;
+  setStatus(QStringLiteral("Rotating image…"));
+  startRotationRaster();
+}
+
+void CaptureEditor::startRotationRaster() {
+  const OperationLog &log = rotationReplay_->log;
+  const int turns = rotationTurns(log.ops, log.index);
+  QVector<CutOp> cuts;
+  for (int i = 0; i < log.index; ++i) {
+    if (log.ops.at(i).type == Operation::Type::Cut)
+      cuts.push_back(log.ops.at(i).cut);
+  }
+  const QImage original = pristineSource_;
+  rotationWatcher_.setFuture(QtConcurrent::run([original, turns, cuts] {
+    const QImage base = turns == 0
+                            ? original
+                            : original.transformed(QTransform().rotate(90 * turns));
+    return RotationRaster{base, composeCuts(base, cuts), cuts, turns};
+  }));
+}
+
+void CaptureEditor::completeRotationRaster() {
+  if (!rotationReplay_)
+    return;
+  const QFuture<RotationRaster> future = rotationWatcher_.future();
+  RotationRaster raster;
+  // Qt marks a worker exception as canceled before emitting finished. Only
+  // retrieve a result when the future actually delivered one.
+  if (!future.isCanceled() && future.isResultReadyAt(0))
+    raster = future.result();
+
+  const OperationLog &target = rotationReplay_->log;
+  const bool validRaster = !raster.base.isNull() && !raster.composed.isNull();
+  if (validRaster && raster.turns != rotationTurns(target.ops, target.index)) {
+    // Clicks during the worker each keep their undo step. Only the newest
+    // orientation needs a raster before the batch can be published.
+    startRotationRaster();
+    return;
+  }
+  RotationReplay replay = std::move(*rotationReplay_);
+  rotationReplay_.reset();
+  busy_ = false;
+  if (!validRaster) {
+    setStatus(QStringLiteral("Could not rotate image"));
+    return;
+  }
+  rotationLoading_ = false;
+  quarterTurns_ = raster.turns;
+  rotatedSource_ = quarterTurns_ == 0 ? QImage() : std::move(raster.base);
+  cuts_ = std::move(raster.cuts);
+  capture_.source = std::move(raster.composed);
+  const QSize logical = quarterTurns_ % 2 == 0 ? pristineLogicalSize_
+                                               : pristineLogicalSize_.transposed();
+  capture_.previewSize = composedLogicalSize(logical, cuts_);
+  backdropKey_ = 0;
+  ++highlighterProbeGeneration_;
+  highlighterPreview_.reset();
+  highlighterPreviewPoint_.reset();
+  pendingHighlighterProbePoint_.reset();
+  viewZoom_ = 1.0;
+  viewOffset_ = {};
+  applyOperationLog(std::move(replay.log));
+  scheduleSnapshot();
+  setStatus(std::move(replay.status));
+  if (windowedHandoffOnEdit_ && phase_ == Phase::Edit) {
+    windowedHandoffOnEdit_ = false;
+    handOffEditor(true);
+  }
 }
 
 void CaptureEditor::commitAnnotate(Annotation annotation) {
@@ -3134,8 +3321,20 @@ void CaptureEditor::seedConfiguredBackground(BackgroundStyle style) {
   Operation op;
   op.type = Operation::Type::Background;
   op.background = style;
+  if (rotationReplay_) {
+    OperationLog &log = rotationReplay_->log;
+    log.ops.prepend(std::move(op));
+    ++log.index;
+    if (log.undoFloor > 0)
+      ++log.undoFloor;
+    return;
+  }
+  if (rotationLoading_)
+    return;
   ops_.insert(ops_.cbegin(), std::move(op));
   ++opIndex_;
+  if (undoFloor_ > 0)
+    ++undoFloor_;
   if (phase_ == Phase::Select)
     backgroundStyle_ = style;
   else
@@ -3172,7 +3371,11 @@ void CaptureEditor::replayLog() {
   const QSize startSize =
       pristineLogicalSize_.isEmpty() ? capture_.previewSize
                                      : pristineLogicalSize_;
+  QSize rotatedSize = startSize;
   QRectF selection{QPointF(), QSizeF(startSize)};
+  QRectF crop = selection;
+  QSize cropSpace = startSize;
+  int cropTurns = 0;
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
@@ -3193,8 +3396,17 @@ void CaptureEditor::replayLog() {
 
       }
       selection = op.crop;
+      crop = selection;
+      cropSpace = rotatedSize;
+      cropTurns = 0;
       break;
     }
+    case Operation::Type::RotateClockwise:
+      // Map from the last crop so repeated turns never accumulate rounding.
+      cropTurns = (cropTurns + 1) % 4;
+      selection = rotatedRect(crop, cropSpace, cropTurns);
+      rotatedSize.transpose();
+      break;
     case Operation::Type::Background:
       background = op.background;
       imageShadow = op.imageShadow;
@@ -3283,6 +3495,17 @@ void CaptureEditor::replayLog() {
   }
   if (!selection.isEmpty())
     selection_ = selection;
+  capture_.rotatedCrop.reset();
+  if (cropTurns != 0 && cuts_.isEmpty() && !selection.isEmpty()) {
+    // Round in the last crop's native coordinate space. Reflecting a logical
+    // edge before floor/ceil can move a pixel boundary by a whole pixel.
+    QSize cropPixelSpace = pristineSource_.size();
+    if ((quarterTurns_ + 4 - cropTurns) % 2 != 0)
+      cropPixelSpace.transpose();
+    const QRect pixels = capturePixelSelection(cropSpace, cropPixelSpace, crop);
+    capture_.rotatedCrop = CaptureData::RotatedCrop{
+        selection, rotatedRect(QRectF(pixels), cropPixelSpace, cropTurns).toRect()};
+  }
   refreshCanvasRect();
   nextMarker = 1;
   for (const Annotation &annotation : annotations_) {
@@ -3332,14 +3555,12 @@ int CaptureEditor::raiseAnnotation(int index) {
 void CaptureEditor::undoEdit() {
   endNudgeRun();
   cancelActiveDragForHistory();
-  if (opIndex_ <= 0) {
+  if (opIndex_ <= undoFloor_) {
     setStatus(QStringLiteral("Nothing to undo"));
     return;
   }
-  --opIndex_;
-  replayLog();
-  scheduleSnapshot();
-  setStatus(QStringLiteral("Undo · Ctrl+Shift+Z or Ctrl+Y to redo"));
+  setHistoryIndex(opIndex_ - 1,
+                  QStringLiteral("Undo · Ctrl+Shift+Z or Ctrl+Y to redo"));
 }
 
 void CaptureEditor::redoEdit() {
@@ -3349,14 +3570,24 @@ void CaptureEditor::redoEdit() {
     setStatus(QStringLiteral("Nothing to redo"));
     return;
   }
-  ++opIndex_;
+  setHistoryIndex(opIndex_ + 1, QStringLiteral("Redo · Ctrl+Z to undo"));
+}
+
+void CaptureEditor::setHistoryIndex(int index, QString status) {
+  if (rotationTurns(ops_, index) != quarterTurns_) {
+    OperationLog log = currentOperationLog();
+    log.index = index;
+    requestRotationReplay(std::move(log), std::move(status));
+    return;
+  }
+  opIndex_ = index;
   replayLog();
   scheduleSnapshot();
-  setStatus(QStringLiteral("Redo · Ctrl+Z to undo"));
+  setStatus(std::move(status));
 }
 
 void CaptureEditor::scheduleSnapshot() {
-  if (suppressSnapshots_ || capture_.source.isNull())
+  if (suppressSnapshots_ || rotationLoading_ || capture_.source.isNull())
     return;
   if (snapshotPath_.isEmpty())
     snapshotPath_ = temporarySnapshotPath();
@@ -3368,6 +3599,8 @@ void CaptureEditor::scheduleSnapshot() {
 }
 
 QImage CaptureEditor::renderCurrentOutput() const {
+  if (rotationLoading_)
+    return {};
   return renderCapture(capture_, selection_, annotations_, backgroundStyle_,
                        imageShadow_, canvasBoundaryMode_, customBackdrop_);
 }
@@ -3375,7 +3608,7 @@ QImage CaptureEditor::renderCurrentOutput() const {
 void CaptureEditor::startSnapshotRender() {
   snapshotBusy_ = true;
   snapshotDirty_ = false;
-  // A cut changes capture_.source; history must always replay over the original.
+  // Cuts and rotations change capture_.source. Replay starts from the original.
   const QImage source = pristineSource_;
   // A pending save may belong to the image that preceded an adopted document.
   sourceWritten_ = sourceWritten_ && snapshotSourceKey_ == source.cacheKey();
@@ -3572,7 +3805,7 @@ void CaptureEditor::enterEdit(QString status) {
     // Fullscreen can enter Edit in the constructor. Defer launching until
     // construction and the caller's surface setup have completed.
     QTimer::singleShot(0, this, [this] {
-      if (windowedHandoffOnEdit_ && phase_ == Phase::Edit) {
+      if (windowedHandoffOnEdit_ && phase_ == Phase::Edit && !rotationLoading_) {
         windowedHandoffOnEdit_ = false;
         handOffEditor(true);
       }
@@ -3617,6 +3850,12 @@ void CaptureEditor::enterExport() {
 }
 
 void CaptureEditor::handleEscape() {
+  if (rotationLoading_) {
+    close();
+    return;
+  }
+  if (rotationReplay_)
+    return;
   // Selecting: there is nothing to step back from, so one Esc closes (the
   // launch key then Esc is the quickest "never mind"). Only a drag in flight
   // is cancelled first. Editing: dismiss and return the document to its pin.
@@ -4206,8 +4445,7 @@ void CaptureEditor::finish(OutputMode mode) {
   const bool imageShadow = imageShadow_;
   const CanvasBoundaryMode canvasBoundary = canvasBoundaryMode_;
   const QImage backdrop = customBackdrop_;
-  const QString appSlug =
-      appFilenameSlug(dominantAppClass(capture_.windows, selection_));
+  const QString appSlug = outputAppSlug();
   const auto launcher = processLauncher_;
   const bool savedPreview = phase_ == Phase::Edit;
   QFuture<void> pendingClipboardCopy;
@@ -4462,6 +4700,8 @@ void CaptureEditor::handleToolbar(const QString &action) {
 void CaptureEditor::closeEvent(QCloseEvent *event) {
   cancelSaveAs();
   if (!event->spontaneous()) {
+    rotationPressed_ = false;
+    rotationReplay_.reset();
     QWidget::closeEvent(event);
     return;
   }
@@ -4477,6 +4717,13 @@ void CaptureEditor::closeEvent(QCloseEvent *event) {
 
 void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   modifiersSeen_ = true;
+  if (rotationLoading_) {
+    if (event->key() == Qt::Key_Escape ||
+        (event->key() == Qt::Key_W && event->modifiers() == Qt::MetaModifier))
+      handleEscape();
+    event->accept();
+    return;
+  }
   if (!ocrResultText_.isEmpty()) {
     const int key = event->key();
     const bool modifierOnly = key == Qt::Key_Shift || key == Qt::Key_Control ||
@@ -5726,7 +5973,14 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
-  if (phase_ != Phase::Edit || event->button() != Qt::LeftButton ||
+  // Qt can deliver the second press of a rapid pair as a double-click event.
+  if (phase_ == Phase::Edit && event->button() == Qt::LeftButton &&
+      toolbarButtonRect(QString(kRotateAction)).contains(event->position())) {
+    mousePressEvent(event);
+    return;
+  }
+  if (rotationReplay_ || rotationLoading_ || phase_ != Phase::Edit ||
+      event->button() != Qt::LeftButton ||
       !visibleEditImageRect().contains(event->position()))
     return;
   const int index = annotationAt(toAnnotationPoint(event->position()));
@@ -5740,7 +5994,15 @@ void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mousePressEvent(QMouseEvent *event) {
-  if (phase_ == Phase::Export || busy_ || capturePending_)
+  if (event->button() == Qt::LeftButton) {
+    rotationPressed_ = false;
+    if (rotationReplay_ && rotationReplay_->acceptClicks &&
+        toolbarButtonRect(QString(kRotateAction)).contains(event->position())) {
+      rotationPressed_ = rotationAllowed();
+      return;
+    }
+  }
+  if (phase_ == Phase::Export || busy_ || capturePending_ || rotationLoading_)
     return;
   if (!ocrResultText_.isEmpty())
     dismissOcrOverlay();
@@ -5854,7 +6116,10 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
 
   for (const ToolbarButton &button : toolbarButtons()) {
     if (button.rect.contains(cursor_)) {
-      handleToolbar(button.action);
+      if (button.action == kRotateAction)
+        rotationPressed_ = button.enabled;
+      else if (button.enabled)
+        handleToolbar(button.action);
       return;
     }
   }
@@ -6133,6 +6398,12 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
+  if (event->button() == Qt::LeftButton &&
+      std::exchange(rotationPressed_, false)) {
+    if (toolbarButtonRect(QString(kRotateAction)).contains(event->position()))
+      rotateClockwise();
+    return;
+  }
   if (event->button() == Qt::MiddleButton && panning_) {
     panning_ = false;
     updatePointerCursor();
@@ -6665,7 +6936,7 @@ void CaptureEditor::updatePointerCursor() {
   for (const ToolbarButton &button : toolbarButtons()) {
     if (button.rect.contains(cursor_)) {
       clearHighlighterPreview();
-      applyCursor(Qt::PointingHandCursor);
+      applyCursor(button.enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
       return;
     }
   }
@@ -6738,8 +7009,11 @@ void CaptureEditor::updatePointerCursor() {
 }
 
 void CaptureEditor::refreshComposedCapture() {
-  capture_.source = composeCuts(pristineSource_, cuts_);
-  capture_.previewSize = composedLogicalSize(pristineLogicalSize_, cuts_);
+  const QImage &base = quarterTurns_ == 0 ? pristineSource_ : rotatedSource_;
+  const QSize logical = quarterTurns_ % 2 == 0 ? pristineLogicalSize_
+                                               : pristineLogicalSize_.transposed();
+  capture_.source = composeCuts(base, cuts_);
+  capture_.previewSize = composedLogicalSize(logical, cuts_);
   backdropKey_ = 0;           // force backdrop pixmap rebuild
   redactionBaseStale_ = true; // force redaction layer rebuild
   update();
@@ -6784,6 +7058,13 @@ void CaptureEditor::refreshBackdropCache() {
                      scrim);
     }
   }
+}
+
+QString CaptureEditor::outputAppSlug() const {
+  const QSize size = quarterTurns_ % 2 == 0 ? pristineLogicalSize_
+                                            : pristineLogicalSize_.transposed();
+  const QRectF screenSelection = rotatedRect(selection_, size, (4 - quarterTurns_) % 4);
+  return appFilenameSlug(dominantAppClass(capture_.windows, screenSelection));
 }
 
 bool CaptureEditor::hasLiveScreen() const {
@@ -6886,6 +7167,8 @@ void CaptureEditor::adoptStitched(const QImage &image) {
 
 void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
                                const QString &status) {
+  if (rotationReplay_)
+    return;
   pinDocument_.reset();
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
@@ -6910,9 +7193,13 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   liveMonitor_ = live;
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
+  rotatedSource_ = {};
+  quarterTurns_ = 0;
+  rotationLoading_ = false;
   cuts_.clear();
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
+  undoFloor_ = std::clamp(log.undoFloor, 0, opIndex_);
   nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
   nextMarker_ = std::max(log.nextMarker, 1);
   redactionBaseStale_ = true;
@@ -6925,13 +7212,13 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   editedMode_ = kind;
   selectedAnnotation_ = -1;
   selectedAnnotations_.clear();
-  if (ops_.isEmpty())
-    selection_ = QRectF(QPointF(), capture_.previewSize);
-  else
-    replayLog();
   // A fresh working document: the old snapshot belonged to the screen.
   snapshotPath_.clear();
   sourceWritten_ = false;
+  if (ops_.isEmpty())
+    selection_ = QRectF(QPointF(), capture_.previewSize);
+  else
+    replayLoadedHistory();
   enterSelectedCapture(status);
 }
 
@@ -6958,6 +7245,13 @@ void CaptureEditor::returnToSelect() {
   // screen again.
   ops_.clear();
   opIndex_ = 0;
+  undoFloor_ = 0;
+  if (std::exchange(quarterTurns_, 0) != 0) {
+    rotatedSource_ = {};
+    capture_.source = pristineSource_;
+    capture_.previewSize = pristineLogicalSize_;
+    backdropKey_ = 0;
+  }
   replayLog();
   if (handedImage_) {
     // A stitched result is not the screen; take the monitor again so the
@@ -7249,6 +7543,9 @@ void CaptureEditor::reopenRecent(int index) {
 
 void CaptureEditor::completeReopenRecent(const ReopenResult &result) {
   reopenPending_ = false;
+  // A capture selected while the shelf load was in flight owns the editor.
+  if (phase_ != Phase::Select || scrollPanel_ || rotationReplay_)
+    return;
   if (result.image.isNull()) {
     setStatus(result.error.isEmpty()
                   ? QStringLiteral("Could not restore that capture")
@@ -7909,8 +8206,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   QVector<qreal> toolbarDividers;
   const QVector<ToolbarButton> buttons = toolbarButtons(&toolbarDividers);
   if (!toolbarDividers.isEmpty()) {
-    const qreal scale = toolbarScale(width());
-    const qreal barHeight = 36 * scale;
+    const qreal barHeight = toolbarHeight(width());
     const qreal barY = toolbarTop();
     painter.setPen(QPen(chromeAlpha(chromeTheme().foreground, 30), 1));
     for (const qreal dividerX : std::as_const(toolbarDividers))
@@ -7934,8 +8230,9 @@ void CaptureEditor::paintEdit(QPainter &painter) {
          usingCustomColor_) ||
         (!usingCustomColor_ &&
          button.action == QStringLiteral("color-%1").arg(colorIndex_));
-    const bool hovered = button.rect.contains(cursor_);
-    if (hovered)
+    const bool overButton = button.rect.contains(cursor_);
+    const bool hovered = overButton && button.enabled;
+    if (overButton)
       hoveredButton = &button;
     const ChromeTheme &theme = chromeTheme();
     painter.setPen(QPen((selected ? theme.buttonSelectedBorder
@@ -7968,7 +8265,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                               ? theme.accentText
                           : selected ? theme.buttonSelectedText
                           : hovered ? theme.buttonHoverText : theme.buttonText;
-      drawToolbarIcon(painter, button.rect, icon, button.label, text);
+      drawToolbarIcon(painter, button.rect, icon, button.label,
+                      button.enabled ? text : chromeAlpha(text, 100));
     }
   }
   if (textSizeMenuOpen_ && !colorPaletteOpen_ && !customColorPickerOpen_) {
@@ -8092,6 +8390,13 @@ void CaptureEditor::paintEvent(QPaintEvent *event) {
   painter.setRenderHints(QPainter::Antialiasing |
                          QPainter::SmoothPixmapTransform |
                          QPainter::TextAntialiasing);
+  if (rotationLoading_) {
+    painter.fillRect(rect(), chromeTheme().canvasSurface);
+    drawStatusPill(painter, rect(), rotationReplay_
+                                      ? QStringLiteral("Restoring rotated image…")
+                                      : QStringLiteral("Could not restore rotated image"));
+    return;
+  }
   switch (phase_) {
   case Phase::Select:
   case Phase::Export:

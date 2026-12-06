@@ -12,7 +12,7 @@ background, annotation list, cuts) by replaying the log from empty up to
 `opIndex_`, every time. There is no separate "current annotations" model
 that the log merely mirrors — the log **is** the model.
 
-This is why undo is exact and unlimited within a session, why the crash
+This is why undo is exact within the editor's history, why the crash
 recovery snapshot (`snapshotWatcher_`) can save just the source image plus
 the JSON-serialized log and reconstruct everything on reopen (see
 `recent-snaps.hpp`), and why new annotation kinds or edit actions must be
@@ -85,10 +85,18 @@ their pixel dimensions: print DPI does not establish screenshot display scale.
 A tag or log whose logical size would mean a scale outside 1 to 4 on either
 axis is ignored, so a hand-made value cannot blow up the frame or the view.
 
-## The two exceptions, and why they're still safe
+## Operations that change the working raster
 
-Two operations *do* need to touch real pixels before export, and both are
-still fully undoable because of how they're kept in the log:
+These operations remain undoable because their inputs stay in the log:
+
+- **Rotate clockwise** (`Operation::Type::RotateClockwise`) turns the source
+  and current crop together by 90°. The action is available while there are
+  no active annotations or cuts. Replay derives the orientation from the log
+  and a worker rotates the untouched source at native resolution. If there are
+  later cuts, they use that orientation. Each click is one history step.
+  At the 100-step undo limit, a rotated document retains its older operations
+  as the replay base and saves the undo boundary with the log. Forking the
+  history after undo keeps that boundary.
 
 - **Cut** (`Operation::Type::Cut`) removes a band of the image and shifts
   everything after it, or **inserts** a transparent band (`cut.insert`) and

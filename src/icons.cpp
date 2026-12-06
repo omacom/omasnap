@@ -204,6 +204,17 @@ void drawToolbarIcon(QPainter &painter, const QRectF &bounds,
     path.lineTo(14, 12);
     path.lineTo(21, 19);
     painter.drawPath(path);
+  } else if (action == QStringLiteral("rotate-clockwise")) {
+    QPainterPath turn;
+    turn.moveTo(7, 3);
+    turn.lineTo(19, 3);
+    turn.quadTo(20, 3, 20, 4);
+    turn.lineTo(20, 16);
+    turn.moveTo(17, 12.5);
+    turn.lineTo(20, 16);
+    turn.lineTo(23, 12.5);
+    painter.drawPath(turn);
+    painter.drawRect(QRectF(3, 10.5, 10, 10));
   } else if (action == QStringLiteral("undo") ||
              action == QStringLiteral("redo")) {
     const bool forward = action == QStringLiteral("redo");
