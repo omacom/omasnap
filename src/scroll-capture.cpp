@@ -1152,19 +1152,23 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  // The pill joins the button row as its last member: the row is laid out
-  // clear of the region, so nothing is captured with every frame and the
-  // pill never covers a control.
+  // The status pill rides in a row bound to the button row — centered on
+  // it, clamped with it — below the buttons, above them when the buttons
+  // sit above a bottom-reaching region. The slot is reserved from the first
+  // moment (chromeStrip trims the region for it), so the controls never move
+  // when a message appears.
   if (!status_.isEmpty()) {
     const int rowCount =
         phase_ == Phase::Selected ? kModeButtonCount + 1
                                   : capturePillCount();
-    const QSize pillSize = statusPillSize(status_);
-    const QRect pillSlot = scrollOverlayPillRect(
-        rect(), region_, rowCount, rowCount, pillSize.width(), 40, 12);
+    const QRect firstButton =
+        scrollOverlayPillRect(rect(), region_, rowCount, 0, 132, 40, 12);
+    const QRect lastButton =
+        scrollOverlayPillRect(rect(), region_, rowCount, rowCount - 1, 132,
+                              40, 12);
     drawStatusPillAt(
-        painter,
-        pillSlot.adjusted(0, (40 - pillSize.height()) / 2, 0, 0),
+        painter, statusPillSlot(rect(), region_, firstButton.united(lastButton),
+                                statusPillSize(status_)),
         status_);
   }
 }
@@ -1288,8 +1292,10 @@ void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
 void ScrollCapturePanel::reserveChromeStrip() {
   // Reserve a strip of real chrome: inside the hole the buttons' clicks fall
   // through and the chrome bakes into the capture, and a full-screen region
-  // would empty the input mask entirely.
-  constexpr int chromeStrip = 40 + 18 + 12;
+  // would empty the input mask entirely. The strip holds the button row and
+  // the status row bound to it, so the status line is never captured and
+  // never clipped by the surface edge.
+  constexpr int chromeStrip = 40 + 18 + 12 + 30 + 12;
   if (region_.top() < chromeStrip && region_.bottom() > height() - chromeStrip)
     region_.setBottom(height() - chromeStrip);
 }

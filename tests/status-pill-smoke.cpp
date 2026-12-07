@@ -1,4 +1,4 @@
-/** The scroll status pill joins the button row, clear of the region. */
+/** The scroll status pill rides in a row bound to the button row. */
 #include "status-pill-smoke.hpp"
 
 #include "overlay-chrome.hpp"
@@ -10,7 +10,7 @@
 #include <QPainter>
 #include <QRect>
 #include <QString>
-#include <QVector>
+#include <QSize>
 
 namespace {
 int countOpaque(const QImage &img, const QRect &where) {
@@ -22,15 +22,56 @@ int countOpaque(const QImage &img, const QRect &where) {
   return n;
 }
 
-/// The pill slot as the scroll panel computes it: last member of the button
-/// row, which scrollOverlayPillRect lays out clear of the region.
+/// The pill slot for a phase's button row, as the panel computes it.
 QRect pillSlot(const QRect &bounds, const QRect &region, int rowCount) {
   const QSize pillSize = statusPillSize(
       QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the pointer still \u00b7 "
                      "Done stitches it"));
-  return scrollOverlayPillRect(bounds, region, rowCount, rowCount,
-                               pillSize.width(), 40, 12)
-      .adjusted(0, (40 - pillSize.height()) / 2, 0, 0);
+  const QRect first =
+      scrollOverlayPillRect(bounds, region, rowCount, 0, 132, 40, 12);
+  const QRect last =
+      scrollOverlayPillRect(bounds, region, rowCount, rowCount - 1, 132, 40,
+                            12);
+  return statusPillSlot(bounds, region, first.united(last), pillSize);
+}
+
+bool checkSlot(const QRect &bounds, const QRect &region, int rowCount,
+               QString &error) {
+  const QRect pill = pillSlot(bounds, region, rowCount);
+  if (pill.intersects(region)) {
+    error = QStringLiteral("Status pill slot intersects the capture region");
+    return false;
+  }
+  for (int index = 0; index < rowCount; ++index) {
+    const QRect button =
+        scrollOverlayPillRect(bounds, region, rowCount, index, 132, 40, 12);
+    if (pill.intersects(button)) {
+      error = QStringLiteral("Status pill slot covers a control button");
+      return false;
+    }
+  }
+  if (pill.x() < 12 || pill.right() > bounds.width() - 12 ||
+      pill.y() < 12 || pill.bottom() > bounds.height() - 12) {
+    error = QStringLiteral("Status pill slot leaves the surface");
+    return false;
+  }
+  QImage img(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+  img.fill(Qt::transparent);
+  {
+    QPainter painter(&img);
+    drawStatusPillAt(painter, pill,
+                     QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the "
+                                    "pointer still \u00b7 Done stitches it"));
+  }
+  if (countOpaque(img, region) != 0) {
+    error = QStringLiteral("Status pill painted inside the capture region");
+    return false;
+  }
+  if (countOpaque(img, bounds) == 0) {
+    error = QStringLiteral("Status pill was not drawn at all");
+    return false;
+  }
+  return true;
 }
 } // namespace
 
@@ -42,51 +83,27 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
                      "Done stitches it");
 
   // The bottom-reaching region from the bug: the button row is pushed above
-  // the region, and the pill rides in that row — never in the region
-  // (captured with every frame) and never over the buttons.
+  // the region, and the pill rides above it — clear of both.
   const QRect bottomRegion(0, 200, 1200, 700);
-  const int rowCount = 3;
-  const QRect pill = pillSlot(bounds, bottomRegion, rowCount);
-  if (pill.intersects(bottomRegion)) {
-    error = QStringLiteral("Status pill slot intersects the capture region");
+  if (!checkSlot(bounds, bottomRegion, 3, error))
     return false;
-  }
-  for (int index = 0; index < rowCount; ++index) {
-    const QRect button =
-        scrollOverlayPillRect(bounds, bottomRegion, rowCount, index, 132, 40,
-                              12);
-    if (pill.intersects(button)) {
-      error = QStringLiteral("Status pill slot covers a control button");
-      return false;
-    }
-  }
-  QImage bottomImg(bounds.size(), QImage::Format_ARGB32_Premultiplied);
-  bottomImg.fill(Qt::transparent);
-  {
-    QPainter painter(&bottomImg);
-    drawStatusPillAt(painter, pill, text);
-  }
-  if (countOpaque(bottomImg, bottomRegion) != 0) {
-    error = QStringLiteral("Status pill painted inside the capture region");
+
+  // A full-surface selection: the region is trimmed for the button and
+  // status rows, so both sit below it and stay on screen.
+  const QRect trimmedRegion(0, 0, 1200, 900 - (40 + 18 + 12 + 30 + 12));
+  if (!checkSlot(bounds, trimmedRegion, 3, error))
     return false;
-  }
-  for (int index = 0; index < rowCount; ++index) {
-    const QRect button =
-        scrollOverlayPillRect(bounds, bottomRegion, rowCount, index, 132, 40,
-                              12);
-    if (countOpaque(bottomImg, button) != 0) {
-      error = QStringLiteral("Status pill painted over a control button");
-      return false;
-    }
-  }
 
   // A mid-screen region: the row below it keeps the same guarantees.
   const QRect midRegion(0, 100, 1200, 600);
-  const QRect midPill = pillSlot(bounds, midRegion, rowCount);
-  if (midPill.intersects(midRegion)) {
-    error = QStringLiteral("Status pill slot intersects a mid-screen region");
+  if (!checkSlot(bounds, midRegion, 3, error))
     return false;
-  }
+
+  // A narrow region on the right edge: the pill is clamped with the row,
+  // never pushed off-screen.
+  const QRect narrowRegion(900, 100, 300, 600);
+  if (!checkSlot(bounds, narrowRegion, 5, error))
+    return false;
 
   // The editor keeps the bottom-center position when nothing places it.
   QImage editor(bounds.size(), QImage::Format_ARGB32_Premultiplied);

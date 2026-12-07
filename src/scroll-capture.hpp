@@ -75,6 +75,38 @@ class Window;
   return QRect(x + index * (pillWidth + gap), y, pillWidth, pillHeight);
 }
 
+/// The status pill's slot: a row bound to the button row — centered on it
+/// and clamped inside `surface` the same way the buttons are — placed below
+/// the row when that stays clear of the capture region, above the row when
+/// the row itself is above the region (a bottom-reaching selection), and
+/// clamped inside the surface as a last resort for a surface too small to
+/// hold both rows. The region is trimmed up front (reserveChromeStrip) so
+/// the below-row slot always exists for a full-surface selection.
+[[nodiscard]] inline QRect statusPillSlot(const QRect &surface,
+                                          const QRect &region,
+                                          const QRect &buttonRow,
+                                          const QSize &pillSize) {
+  constexpr int kGap = 12;
+  constexpr int kMargin = 12;
+  const int height = pillSize.height();
+  const auto fits = [&](int y) {
+    const QRect candidate(QPoint(0, y), pillSize);
+    return y >= kMargin && y + height <= surface.height() - kMargin &&
+           !candidate.intersects(region) && !candidate.intersects(buttonRow);
+  };
+  int y = buttonRow.bottom() + kGap;
+  if (!fits(y))
+    y = buttonRow.top() - kGap - height;
+  if (!fits(y))
+    y = std::clamp(y, kMargin,
+                   std::max(kMargin, surface.height() - height - kMargin));
+  int x = buttonRow.center().x() - pillSize.width() / 2;
+  x = std::clamp(x, kMargin,
+                 std::max(kMargin, surface.width() - pillSize.width() -
+                                       kMargin));
+  return QRect(x, y, pillSize.width(), height);
+}
+
 /// The scroll-capture state of the capture overlay, hosted inside the editor
 /// as a child covering the surface. It takes over once a region has been
 /// drawn (the editor's own region selection is the selection): choose manual
