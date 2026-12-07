@@ -828,6 +828,37 @@ QRectF rotatedRect(const QRectF &rect, QSize size, int turns) {
   }
 }
 
+void applyCutToPixelCrop(QRect &crop, QSize &size, const CutOp &cut) {
+  const bool horizontal = cut.orientation == Qt::Horizontal;
+  int &extent = horizontal ? size.rheight() : size.rwidth();
+  const int start = std::clamp(cut.sourceStart, 0, extent);
+  const int end = std::clamp(cut.sourceEnd, start, extent);
+  const int band = end - start;
+  // Match the native raster's clamping and its empty/full removal guards.
+  if (band == 0 || (!cut.insert && band == extent))
+    return;
+  extent += cut.insert ? band : -band;
+  if (crop.isEmpty())
+    return;
+
+  int first = horizontal ? crop.y() : crop.x();
+  int last = first + (horizontal ? crop.height() : crop.width());
+  if (cut.insert) {
+    // Include the new band when its seam lies on either crop edge.
+    if (start < first)
+      first += band;
+    if (start <= last)
+      last += band;
+  } else {
+    first -= std::clamp(first - start, 0, band);
+    last -= std::clamp(last - start, 0, band);
+  }
+  if (horizontal)
+    crop.setRect(crop.x(), first, crop.width(), last - first);
+  else
+    crop.setRect(first, crop.y(), last - first, crop.height());
+}
+
 void limitHistory(QVector<Operation> &ops, int &undoFloor) {
   if (ops.size() <= kMaximumUndoSteps)
     return;
@@ -3372,10 +3403,12 @@ void CaptureEditor::replayLog() {
       pristineLogicalSize_.isEmpty() ? capture_.previewSize
                                      : pristineLogicalSize_;
   QSize rotatedSize = startSize;
+  QSize nativeSize = pristineSource_.size();
   QRectF selection{QPointF(), QSizeF(startSize)};
   QRectF crop = selection;
   QSize cropSpace = startSize;
   int cropTurns = 0;
+  QRect pixelCrop;
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
@@ -3406,6 +3439,14 @@ void CaptureEditor::replayLog() {
       cropTurns = (cropTurns + 1) % 4;
       selection = rotatedRect(crop, cropSpace, cropTurns);
       rotatedSize.transpose();
+      nativeSize.transpose();
+      if (cropTurns != 0) {
+        // Round in the last crop's native space before reflecting the edges.
+        const QSize cropPixelSpace =
+            cropTurns % 2 == 0 ? nativeSize : nativeSize.transposed();
+        const QRect pixels = capturePixelSelection(cropSpace, cropPixelSpace, crop);
+        pixelCrop = rotatedRect(QRectF(pixels), cropPixelSpace, cropTurns).toRect();
+      }
       break;
     case Operation::Type::Background:
       background = op.background;
@@ -3441,6 +3482,8 @@ void CaptureEditor::replayLog() {
                         annotations.end());
       break;
     case Operation::Type::Cut: {
+      if (cropTurns != 0)
+        applyCutToPixelCrop(pixelCrop, nativeSize, op.cut);
       const bool horizontal = op.cut.orientation == Qt::Horizontal;
       const qreal lo = op.cut.logicalStart;
       const qreal hi = op.cut.logicalEnd;
@@ -3496,16 +3539,8 @@ void CaptureEditor::replayLog() {
   if (!selection.isEmpty())
     selection_ = selection;
   capture_.rotatedCrop.reset();
-  if (cropTurns != 0 && cuts_.isEmpty() && !selection.isEmpty()) {
-    // Round in the last crop's native coordinate space. Reflecting a logical
-    // edge before floor/ceil can move a pixel boundary by a whole pixel.
-    QSize cropPixelSpace = pristineSource_.size();
-    if ((quarterTurns_ + 4 - cropTurns) % 2 != 0)
-      cropPixelSpace.transpose();
-    const QRect pixels = capturePixelSelection(cropSpace, cropPixelSpace, crop);
-    capture_.rotatedCrop = CaptureData::RotatedCrop{
-        selection, rotatedRect(QRectF(pixels), cropPixelSpace, cropTurns).toRect()};
-  }
+  if (cropTurns != 0 && !selection.isEmpty())
+    capture_.rotatedCrop = CaptureData::RotatedCrop{selection, pixelCrop};
   refreshCanvasRect();
   nextMarker = 1;
   for (const Annotation &annotation : annotations_) {
@@ -6046,7 +6081,9 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (phase_ == Phase::Edit && scrollPillRect().contains(cursor_)) {
     if (textEditing())
       acceptText();
-    const QRect region = selection_.toRect();
+    // Handed-in images may have no corresponding rectangle on the live screen.
+    const QRect region =
+        (handedImage_ ? selection_ : selectionInOriginalOrientation()).toRect();
     returnToSelect();
     setScrollMode(true);
     startScrollCapture(region);
@@ -7060,11 +7097,15 @@ void CaptureEditor::refreshBackdropCache() {
   }
 }
 
-QString CaptureEditor::outputAppSlug() const {
+QRectF CaptureEditor::selectionInOriginalOrientation() const {
   const QSize size = quarterTurns_ % 2 == 0 ? pristineLogicalSize_
                                             : pristineLogicalSize_.transposed();
-  const QRectF screenSelection = rotatedRect(selection_, size, (4 - quarterTurns_) % 4);
-  return appFilenameSlug(dominantAppClass(capture_.windows, screenSelection));
+  return rotatedRect(selection_, size, (4 - quarterTurns_) % 4);
+}
+
+QString CaptureEditor::outputAppSlug() const {
+  return appFilenameSlug(dominantAppClass(capture_.windows,
+                                         selectionInOriginalOrientation()));
 }
 
 bool CaptureEditor::hasLiveScreen() const {

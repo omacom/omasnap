@@ -660,6 +660,7 @@ private:
                              bool acceptClicks = false);
   void startRotationRaster();
   void completeRotationRaster();
+  [[nodiscard]] QRectF selectionInOriginalOrientation() const;
   [[nodiscard]] QString outputAppSlug() const;
   void commitAnnotate(Annotation annotation);
   void commitPatch(const QVector<int> &indices);

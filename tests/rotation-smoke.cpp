@@ -4,6 +4,7 @@
 #include "editor.hpp"
 #include "pin-file.hpp"
 #include "png.hpp"
+#include "scroll-capture.hpp"
 
 #include <QException>
 #include <QMouseEvent>
@@ -298,6 +299,66 @@ bool runRotationSmoke(QString &error) {
   }
 
   {
+    enum class Edit { Rotate, Undo, Redo, Recrop };
+    struct ScrollFixture {
+      int clicks;
+      Edit edit;
+      QRect region;
+    };
+    const QRect original(100, 140, 220, 80);
+    const std::array<ScrollFixture, 7> fixtures{{
+        {1, Edit::Rotate, original},
+        {2, Edit::Rotate, original},
+        {3, Edit::Rotate, original},
+        {1, Edit::Undo, original},
+        {2, Edit::Undo, original},
+        {3, Edit::Redo, original},
+        {3, Edit::Recrop, QRect(290, 80, 220, 110)},
+    }};
+    OperationLog screenLog;
+    screenLog.previewSize = {640, 480};
+    CaptureData screen;
+    describeFileCapture(screen, pattern({960, 720}), screenLog);
+    screen.monitor.name = QStringLiteral("TEST");
+    for (const auto &fixture : fixtures) {
+      CaptureEditor editor(screen, Mode::Fullscreen);
+      editor.setSuppressSnapshots(true);
+      showEditor(editor);
+      editor.commitCrop(original);
+      int index = editor.operationIndex();
+      for (int turn = 0; turn < fixture.clicks; ++turn) {
+        click(editor, kRotate);
+        ++index;
+        if (!check(settled(editor) && editor.operationIndex() == index,
+                   "The scroll fixture did not rotate"))
+          return false;
+      }
+      if (fixture.edit == Edit::Undo || fixture.edit == Edit::Redo) {
+        click(editor, QStringLiteral("undo"));
+        if (!check(settled(editor) && editor.operationIndex() == index - 1,
+                   "Undo did not change the rotation before scrolling"))
+          return false;
+      }
+      if (fixture.edit == Edit::Redo) {
+        click(editor, QStringLiteral("redo"));
+        if (!check(settled(editor) && editor.operationIndex() == index,
+                   "Redo did not restore the rotation before scrolling"))
+          return false;
+      }
+      if (fixture.edit == Edit::Recrop)
+        editor.commitCrop(QRectF(80, 130, 110, 220));
+      const QRectF pill = editor.scrollPillRectForTest();
+      if (!check(!pill.isEmpty(), "The rotated capture did not offer scroll capture"))
+        return false;
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, pill.center().toPoint());
+      if (!check(editor.scrollPanel_ && editor.scrollPanel_->region_ == fixture.region &&
+                     editor.quarterTurns_ == 0,
+                 "Scroll capture opened for the wrong screen region"))
+        return false;
+    }
+  }
+
+  {
     struct CropFixture {
       QRectF logical;
       QRect pixels;
@@ -356,6 +417,84 @@ bool runRotationSmoke(QString &error) {
                    "Redo changed the rotated native crop bounds"))
           return false;
         reopened.close();
+      }
+    }
+
+    struct CutFixture {
+      CutOp cut;
+      int localStart;
+      int localEnd;
+    };
+    const std::array<CutFixture, 3> cuts{{
+        {{Qt::Horizontal, 12, 18, 8, 12}, 9, 15},
+        {{Qt::Vertical, 11, 16, 9, 12}, 3, 8},
+        {{Qt::Horizontal, 12, 18, 8, 12, true}, 9, 15},
+    }};
+    const QImage rotated = turned(source.copy(crops.front().pixels));
+    for (const auto &fixture : cuts) {
+      CaptureEditor editor(scaled, Mode::File);
+      editor.setSuppressSnapshots(true);
+      showEditor(editor);
+      editor.commitCrop(crops.front().logical);
+      click(editor, kRotate);
+      if (!check(settled(editor) && matchesCrop(editor, rotated),
+                 "The cut fixture did not start with the exact rotated crop"))
+        return false;
+      editor.applyCutForTest(fixture.cut);
+      const auto axis = fixture.cut.orientation;
+      const QImage expected = fixture.cut.insert
+                                  ? insertBand(rotated, axis, fixture.localStart, fixture.localEnd)
+                                  : removeBand(rotated, axis, fixture.localStart, fixture.localEnd);
+      if (!check(matchesCrop(editor, expected),
+                 "A cut changed the rotated crop outside the selected band"))
+        return false;
+      click(editor, QStringLiteral("undo"));
+      if (!check(matchesCrop(editor, rotated), "Undo changed the exact rotated crop"))
+        return false;
+      click(editor, QStringLiteral("redo"));
+      if (!check(matchesCrop(editor, expected), "Redo changed the crop after a cut"))
+        return false;
+      const QString path = directory.filePath(QStringLiteral("rotated-cut.json"));
+      OperationLog saved;
+      if (!saveOperationLog(path, editor.currentOperationLog(), error) ||
+          !loadOperationLog(path, saved, error))
+        return false;
+      QString preview;
+      const auto cleanup = qScopeGuard([&] {
+        if (!preview.isEmpty()) {
+          const PinSnapshotFile owned(preview);
+        }
+      });
+      CaptureEditor reopened(scaled, Mode::File, QuickOutputMode::None, saved);
+      reopened.setSuppressSnapshots(true);
+      showEditor(reopened);
+      if (!check(settled(reopened) && matchesCrop(reopened, expected),
+                 "Reopening an active cut did not restore its exact crop"))
+        return false;
+
+      if (axis == Qt::Horizontal && !fixture.cut.insert) {
+        // A new crop is measured in the already-cut raster. Undo must put
+        // the earlier, transported pixel bounds back.
+        reopened.commitCrop(QRectF(4, 4, 14, 12));
+        const QImage recropped = reopened.composedSourceForTest().copy(5, 6, 19, 18);
+        if (!check(matchesCrop(reopened, recropped),
+                   "A crop after a cut reused the earlier native bounds"))
+          return false;
+        click(reopened, QStringLiteral("undo"));
+        if (!check(matchesCrop(reopened, expected),
+                   "Undoing a new crop did not restore the transported bounds"))
+          return false;
+
+        reopened.setProcessLauncherForTest([&](const QString &, const QStringList &args) {
+          preview = args.value(1);
+          return args.value(0) == QStringLiteral("--preview");
+        });
+        const QString png = directory.filePath(QStringLiteral("rotated-cut.png"));
+        reopened.saveAsToPath(png);
+        if (!check(settled(reopened) && !reopened.isVisible() &&
+                       QImage(png).convertToFormat(expected.format()) == expected,
+                   "Save As exported different crop pixels after a cut"))
+          return false;
       }
     }
   }
