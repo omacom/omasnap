@@ -171,6 +171,7 @@ private:
   struct Worker;
 
   friend bool runScrollStartupSmoke(QString &error);
+  friend bool runStatusPillSmoke(QApplication &application, QString &error);
   void startCapture(Mode mode, stitch::Axis axis);
   void startManualCapture();
   void startInjector(bool continuing);

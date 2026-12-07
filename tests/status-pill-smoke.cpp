@@ -3,6 +3,7 @@
 
 #include "overlay-chrome.hpp"
 #include "scroll-capture.hpp"
+#include "capture.hpp"
 
 #include <QApplication>
 #include <QColor>
@@ -11,6 +12,7 @@
 #include <QRect>
 #include <QString>
 #include <QSize>
+#include <QtTest/qtestmouse.h>
 
 #include <cstdio>
 
@@ -62,7 +64,6 @@ bool checkSlot(const QRect &bounds, QRect region, int rowCount,
                QString &error) {
   region = reserveRegion(bounds, region);
   const QRect pill = pillSlot(bounds, region, rowCount);
-  std::fprintf(stderr, "DBG region=(%d,%d,%dx%d) pill=(%d,%d,%dx%d) inRegion=%d\n", region.x(), region.y(), region.width(), region.height(), pill.x(), pill.y(), pill.width(), pill.height(), (int)pill.intersects(region));
   if (pill.intersects(region)) {
     error = QStringLiteral("Status pill enters the capture region");
     return false;
@@ -145,6 +146,43 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
   const QRect narrowRegion(900, 100, 300, 600);
   if (!checkSlot(bounds, narrowRegion, 5, error))
     return false;
+
+  // A real grip edit on a live panel: select mid-screen, drag the bottom
+  // grip to the screen's bottom edge. The panel must re-trim the region so
+  // the chrome stays outside the edited region — this is what guards the
+  // reserveChromeStrip call in applyGrip (a copied helper would pass even
+  // without it).
+  {
+    MonitorInfo monitor;
+    monitor.geometry = QRect(0, 0, 1200, 900);
+    monitor.scale = 1;
+    ScrollCapturePanel panel(monitor, nullptr, nullptr);
+    panel.resize(1200, 900);
+    panel.region_ = QRect(0, 0, 1200, 700);
+    panel.phase_ = ScrollCapturePanel::Phase::Selected;
+    panel.show();
+    application.processEvents();
+    // Bottom-right grip arm: QRect(1183, 701, 34x16).
+    QTest::mousePress(&panel, Qt::LeftButton, Qt::KeyboardModifiers(),
+                      QPoint(1190, 709));
+    QTest::mouseMove(&panel, QPoint(1190, 799));
+    QTest::mouseRelease(&panel, Qt::LeftButton, Qt::KeyboardModifiers(),
+                        QPoint(1190, 799));
+    application.processEvents();
+    if (panel.region_.bottom() != 900 - kChromeStrip) {
+      error = QStringLiteral("Grip edit did not re-trim the region: bottom is %1")
+                  .arg(panel.region_.bottom());
+      return false;
+    }
+    // the four mode buttons plus Cancel, per modeButtonRect
+    for (int index = 0; index < 5; ++index) {
+      const QRect button = panel.modeButtonRect(index);
+      if (button.intersects(panel.region_)) {
+        error = QStringLiteral("Mode button painted inside the edited region");
+        return false;
+      }
+    }
+  }
 
   // The editor keeps the bottom-center position when nothing places it.
   QImage editor(bounds.size(), QImage::Format_ARGB32_Premultiplied);
