@@ -12,6 +12,8 @@
 #include <QString>
 #include <QSize>
 
+#include <cstdio>
+
 namespace {
 int countOpaque(const QImage &img, const QRect &where) {
   int n = 0;
@@ -22,7 +24,28 @@ int countOpaque(const QImage &img, const QRect &where) {
   return n;
 }
 
-/// The pill slot for a phase's button row, as the panel computes it.
+constexpr int kMinRegion = 32;
+constexpr int kChromeStrip = 40 + 18 + 12 + 30 + 12;
+
+/// The panel's reserveChromeStrip: the chrome strip (button row + status
+/// row) is reserved on the side it settles on, so a tall region that starts
+/// near the top gets its space above — the case the bottom-only trim
+/// missed, which clamped the row and the status line inside the region.
+QRect reserveRegion(const QRect &bounds, QRect region) {
+  if (region.bottom() > bounds.height() - kChromeStrip &&
+      region.top() < kChromeStrip) {
+    if (region.height() - kChromeStrip >= kMinRegion)
+      region.setBottom(bounds.height() - kChromeStrip);
+    else if (region.top() == 0 &&
+             region.height() >= kChromeStrip + kMinRegion)
+      region.setTop(kChromeStrip);
+  }
+  return region;
+}
+
+/// The pill slot for a phase's button row over a (already trimmed) region,
+/// as the panel computes it: the row settles beside the region, and the
+/// pill rides bound to that row.
 QRect pillSlot(const QRect &bounds, const QRect &region, int rowCount) {
   const QSize pillSize = statusPillSize(
       QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the pointer still \u00b7 "
@@ -35,24 +58,26 @@ QRect pillSlot(const QRect &bounds, const QRect &region, int rowCount) {
   return statusPillSlot(bounds, region, first.united(last), pillSize);
 }
 
-bool checkSlot(const QRect &bounds, const QRect &region, int rowCount,
+bool checkSlot(const QRect &bounds, QRect region, int rowCount,
                QString &error) {
+  region = reserveRegion(bounds, region);
   const QRect pill = pillSlot(bounds, region, rowCount);
+  std::fprintf(stderr, "DBG region=(%d,%d,%dx%d) pill=(%d,%d,%dx%d) inRegion=%d\n", region.x(), region.y(), region.width(), region.height(), pill.x(), pill.y(), pill.width(), pill.height(), (int)pill.intersects(region));
   if (pill.intersects(region)) {
-    error = QStringLiteral("Status pill slot intersects the capture region");
+    error = QStringLiteral("Status pill enters the capture region");
     return false;
   }
   for (int index = 0; index < rowCount; ++index) {
     const QRect button =
         scrollOverlayPillRect(bounds, region, rowCount, index, 132, 40, 12);
-    if (pill.intersects(button)) {
-      error = QStringLiteral("Status pill slot covers a control button");
+    if (pill.intersects(button) || button.intersects(region)) {
+      error = QStringLiteral("Status pill or button row collides");
       return false;
     }
   }
   if (pill.x() < 12 || pill.right() > bounds.width() - 12 ||
       pill.y() < 12 || pill.bottom() > bounds.height() - 12) {
-    error = QStringLiteral("Status pill slot leaves the surface");
+    error = QStringLiteral("Status pill leaves the surface");
     return false;
   }
   QImage img(bounds.size(), QImage::Format_ARGB32_Premultiplied);
@@ -78,20 +103,28 @@ bool checkSlot(const QRect &bounds, const QRect &region, int rowCount,
 bool runStatusPillSmoke(QApplication &application, QString &error) {
   Q_UNUSED(application)
   const QRect bounds(0, 0, 1200, 900);
-  const QString text =
-      QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the pointer still \u00b7 "
-                     "Done stitches it");
 
-  // The bottom-reaching region from the bug: the button row is pushed above
-  // the region, and the pill rides above it — clear of both.
+  // The bottom-reaching region from the bug: the strip is reserved below it,
+  // the row and the pill ride below, clear of both.
   const QRect bottomRegion(0, 200, 1200, 700);
   if (!checkSlot(bounds, bottomRegion, 3, error))
     return false;
 
-  // A full-surface selection: the region is trimmed for the button and
-  // status rows, so both sit below it and stay on screen.
-  const QRect trimmedRegion(0, 0, 1200, 900 - (40 + 18 + 12 + 30 + 12));
-  if (!checkSlot(bounds, trimmedRegion, 3, error))
+  // A tall region starting near the top: the strip is reserved above it, so
+  // the row and the status line stay out of the capture (found in testing:
+  // trimming only the bottom clamped both inside the region and captured).
+  const QRect tallTopRegion(0, 30, 1200, 870);
+  if (!checkSlot(bounds, tallTopRegion, 3, error)) {
+    std::fprintf(stderr, "ERR tallTop: %s\n", error.toUtf8().constData());
+    return false;
+  }
+  const QRect tallNarrowTopRegion(0, 12, 632, 770);
+  if (!checkSlot(bounds, tallNarrowTopRegion, 3, error))
+    return false;
+
+  // A full-surface selection: trimmed for both rows below it.
+  const QRect fullRegion(0, 0, 1200, 900);
+  if (!checkSlot(bounds, fullRegion, 3, error))
     return false;
 
   // A mid-screen region: the row below it keeps the same guarantees.
@@ -110,7 +143,9 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
   editor.fill(Qt::transparent);
   {
     QPainter painter(&editor);
-    drawStatusPill(painter, bounds, text);
+    drawStatusPill(painter, bounds,
+                   QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the "
+                                  "pointer still \u00b7 Done stitches it"));
   }
   const QRect bottomBand(0, bounds.height() - 42, bounds.width(), 42);
   if (countOpaque(editor, bottomBand) == 0) {

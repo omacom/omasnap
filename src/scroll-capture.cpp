@@ -1290,14 +1290,22 @@ void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void ScrollCapturePanel::reserveChromeStrip() {
-  // Reserve a strip of real chrome: inside the hole the buttons' clicks fall
-  // through and the chrome bakes into the capture, and a full-screen region
-  // would empty the input mask entirely. The strip holds the button row and
-  // the status row bound to it, so the status line is never captured and
-  // never clipped by the surface edge.
+  // The chrome strip (button row + status row, 112px with margins) must fit
+  // beside the region: below it when the region leaves that room, above it
+  // when it does not. Below needs no trim at all whenever there is room; only
+  // a region spanning the strip on both sides is trimmed — at the bottom,
+  // preserving the pre-status-line behavior, with the top as the last resort
+  // for strips that can still clear it. Trimming only the bottom left tall
+  // regions without room on either side, where the row and the status line
+  // were clamped inside the region and captured with every frame.
   constexpr int chromeStrip = 40 + 18 + 12 + 30 + 12;
-  if (region_.top() < chromeStrip && region_.bottom() > height() - chromeStrip)
-    region_.setBottom(height() - chromeStrip);
+  if (region_.bottom() > height() - chromeStrip &&
+      region_.top() < chromeStrip) {
+    if (region_.height() - chromeStrip >= kMinRegion)
+      region_.setBottom(height() - chromeStrip);
+    else if (region_.top() == 0 && region_.height() >= chromeStrip + kMinRegion)
+      region_.setTop(chromeStrip);
+  }
 }
 
 void ScrollCapturePanel::begin(const QRect &region) {

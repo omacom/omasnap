@@ -68,7 +68,10 @@ class Window;
   int x = region.center().x() - totalW / 2;
   x = std::clamp(x, 12, std::max(12, surface.width() - totalW - 12));
   int y = region.bottom() + 18;
-  if (y + pillHeight > surface.height() - 12)
+  // The status pill rides below the row (12 gap + 30 tall), so the row only
+  // settles below when that column fits too; otherwise the whole chrome
+  // moves above the region.
+  if (y + pillHeight + 42 > surface.height() - 12)
     y = region.top() - pillHeight - 18;
   if (y < 12)
     y = 12;
@@ -89,8 +92,12 @@ class Window;
   constexpr int kGap = 12;
   constexpr int kMargin = 12;
   const int height = pillSize.height();
+  int x = buttonRow.center().x() - pillSize.width() / 2;
+  x = std::clamp(x, kMargin,
+                 std::max(kMargin, surface.width() - pillSize.width() -
+                                       kMargin));
   const auto fits = [&](int y) {
-    const QRect candidate(QPoint(0, y), pillSize);
+    const QRect candidate(x, y, pillSize.width(), height);
     return y >= kMargin && y + height <= surface.height() - kMargin &&
            !candidate.intersects(region) && !candidate.intersects(buttonRow);
   };
@@ -100,10 +107,6 @@ class Window;
   if (!fits(y))
     y = std::clamp(y, kMargin,
                    std::max(kMargin, surface.height() - height - kMargin));
-  int x = buttonRow.center().x() - pillSize.width() / 2;
-  x = std::clamp(x, kMargin,
-                 std::max(kMargin, surface.width() - pillSize.width() -
-                                       kMargin));
   return QRect(x, y, pillSize.width(), height);
 }
 
