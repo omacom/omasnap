@@ -1152,11 +1152,21 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  // The pill keeps out of the region like the outline above: drawn inside,
-  // the status line would be captured with every frame. The button row is
-  // kept out too: the pill is painted last and would cover their labels.
-  drawStatusPill(painter, rect(), status_,
-                 {region_, doneButtonRect()});
+  // The pill joins the button row as its last member: the row is laid out
+  // clear of the region, so nothing is captured with every frame and the
+  // pill never covers a control.
+  if (!status_.isEmpty()) {
+    const int rowCount =
+        phase_ == Phase::Selected ? kModeButtonCount + 1
+                                  : capturePillCount();
+    const QSize pillSize = statusPillSize(status_);
+    const QRect pillSlot = scrollOverlayPillRect(
+        rect(), region_, rowCount, rowCount, pillSize.width(), 40, 12);
+    drawStatusPillAt(
+        painter,
+        pillSlot.adjusted(0, (40 - pillSize.height()) / 2, 0, 0),
+        status_);
+  }
 }
 
 void ScrollCapturePanel::wheelEvent(QWheelEvent *event) {

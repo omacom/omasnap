@@ -6,6 +6,7 @@
 #include <QPair>
 #include <QRect>
 #include <QRectF>
+#include <QSize>
 #include <QString>
 #include <QVector>
 
@@ -59,14 +60,16 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
                               const QVector<QPair<QString, QString>> &entries,
                               const QRectF &anchorAbove);
 
-/// The instruction line along the bottom. When the pill would land inside any
-/// rect of `keepOuts` (the scroll capture's region and its button row), it
-/// moves below all of them, above all of them when there is no room down
-/// there, and is clamped inside `bounds`: the scroll chrome has to stay clear
-/// of the region, since drawn inside it the pill is captured with every
-/// frame, and off the button row, since it is drawn last and would cover
-/// their labels. A region covering nearly the whole surface leaves no slot;
-/// the clamp degrades to an overlap rather than drawing off-screen.
+/// The pill's own size for `text`: caller computes it, then hands the
+/// finished rect to drawStatusPill.
+[[nodiscard]] QSize statusPillSize(const QString &text,
+                                  int pixelSize = 13, int padding = 28);
+/// The instruction line along the bottom of `bounds`, editor-style.
 void drawStatusPill(QPainter &painter, const QRect &bounds,
-                    const QString &text,
-                    const QVector<QRect> &keepOuts = {});
+                    const QString &text);
+/// The same pill at an exact rect, for callers that place it themselves:
+/// the scroll overlay puts it in the button row, which is laid out clear of
+/// the capture region, so the status line is never captured and never
+/// covers a control.
+void drawStatusPillAt(QPainter &painter, const QRect &pillRect,
+                      const QString &text);

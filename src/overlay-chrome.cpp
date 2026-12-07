@@ -8,7 +8,6 @@
 #include <QPainter>
 
 #include <algorithm>
-#include <limits>
 
 QFont chromeFont(int pixelSize, bool bold) {
   static const QFont base = [] {
@@ -214,41 +213,31 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
   }
 }
 
+QSize statusPillSize(const QString &text, int pixelSize, int padding) {
+  const QFont font = chromeFont(pixelSize);
+  const QFontMetrics fm(font);
+  return {fm.horizontalAdvance(text) + padding, pixelSize + 17};
+}
+
 void drawStatusPill(QPainter &painter, const QRect &bounds,
-                    const QString &text, const QVector<QRect> &keepOuts) {
+                    const QString &text) {
+  if (text.isEmpty())
+    return;
+  const QSize size = statusPillSize(text);
+  drawStatusPillAt(
+      painter,
+      QRect((bounds.width() - size.width()) / 2, bounds.height() - 42,
+            size.width(), size.height()),
+      text);
+}
+
+void drawStatusPillAt(QPainter &painter, const QRect &pillRect,
+                      const QString &text) {
   if (text.isEmpty())
     return;
 
-  const QFont font = chromeFont(13);
-  painter.setFont(font);
-  const int width = painter.fontMetrics().horizontalAdvance(text) + 28;
-  const int height = 30;
-  const auto collides = [&keepOuts](const QRectF &pill) {
-    for (const QRect &rect : keepOuts)
-      if (pill.intersects(rect))
-        return true;
-    return false;
-  };
-  QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
-              width, height);
-  if (collides(pill)) {
-    // Below the chrome when there is room, above it when the chrome reaches
-    // the bottom edge, clamped inside the surface. A region covering nearly
-    // the whole surface leaves no slot; the clamp degrades to an overlap
-    // rather than drawing off-screen.
-    int y = 12;
-    for (const QRect &rect : keepOuts)
-      y = std::max(y, rect.bottom());
-    y += 12;
-    if (y + height > bounds.bottom() - 12 || collides(QRectF(pill.x(), y, width, height))) {
-      int top = std::numeric_limits<int>::max();
-      for (const QRect &rect : keepOuts)
-        top = std::min(top, rect.top());
-      y = top - height - 12;
-    }
-    pill.moveTop(
-        std::clamp(y, 12, std::max(12, bounds.height() - height - 12)));
-  }
+  const QRectF pill(pillRect);
+  painter.setFont(chromeFont(13));
   painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
   painter.setBrush(chromeTheme().surface);
   painter.drawRoundedRect(pill, 10, 10);
