@@ -997,6 +997,7 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
     updated.moveTop(std::clamp(updated.top(), surface.top(),
                                surface.bottom() - updated.height() + 1));
     region_ = updated;
+    reserveChromeStrip(); // a move can span the strip on both sides
     return;
   }
   const bool movesLeft = activeGrip_ == Grip::TopLeft ||
@@ -1028,6 +1029,8 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
                                  gripStartRegion_.top() + kMinRegion,
                                  surface.bottom()));
   region_ = updated;
+  reserveChromeStrip(); // an edit can span the strip on both sides; keep the
+                        // buttons outside the captured region
 }
 
 QRect ScrollCapturePanel::backButtonRect() const {
@@ -1152,7 +1155,25 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  drawStatusPill(painter, rect(), status_);
+  // The status pill rides in a row bound to the button row — centered on
+  // it, clamped with it — below the buttons, above them when the buttons
+  // sit above a bottom-reaching region. The slot is reserved from the first
+  // moment (chromeStrip trims the region for it), so the controls never move
+  // when a message appears.
+  if (!status_.isEmpty()) {
+    const int rowCount =
+        phase_ == Phase::Selected ? kModeButtonCount + 1
+                                  : capturePillCount();
+    const QRect firstButton =
+        scrollOverlayPillRect(rect(), region_, rowCount, 0, 132, 40, 12);
+    const QRect lastButton =
+        scrollOverlayPillRect(rect(), region_, rowCount, rowCount - 1, 132,
+                              40, 12);
+    drawStatusPillAt(
+        painter, statusPillSlot(rect(), region_, firstButton.united(lastButton),
+                                statusPillSize(status_)),
+        status_);
+  }
 }
 
 void ScrollCapturePanel::wheelEvent(QWheelEvent *event) {
@@ -1272,12 +1293,22 @@ void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void ScrollCapturePanel::reserveChromeStrip() {
-  // Reserve a strip of real chrome: inside the hole the buttons' clicks fall
-  // through and the chrome bakes into the capture, and a full-screen region
-  // would empty the input mask entirely.
-  constexpr int chromeStrip = 40 + 18 + 12;
-  if (region_.top() < chromeStrip && region_.bottom() > height() - chromeStrip)
-    region_.setBottom(height() - chromeStrip);
+  // The chrome strip (button row + status row, 112px with margins) must fit
+  // beside the region: below it when the region leaves that room, above it
+  // when it does not. Below needs no trim at all whenever there is room; only
+  // a region spanning the strip on both sides is trimmed — at the bottom,
+  // preserving the pre-status-line behavior, with the top as the last resort
+  // for strips that can still clear it. Trimming only the bottom left tall
+  // regions without room on either side, where the row and the status line
+  // were clamped inside the region and captured with every frame.
+  constexpr int chromeStrip = 40 + 18 + 12 + 30 + 12;
+  if (region_.bottom() > height() - chromeStrip &&
+      region_.top() < chromeStrip) {
+    if (region_.height() - chromeStrip >= kMinRegion)
+      region_.setBottom(height() - chromeStrip);
+    else if (region_.top() == 0 && region_.height() >= chromeStrip + kMinRegion)
+      region_.setTop(chromeStrip);
+  }
 }
 
 void ScrollCapturePanel::begin(const QRect &region) {

@@ -213,16 +213,31 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
   }
 }
 
+QSize statusPillSize(const QString &text, int pixelSize, int padding) {
+  const QFont font = chromeFont(pixelSize);
+  const QFontMetrics fm(font);
+  return {fm.horizontalAdvance(text) + padding, pixelSize + 17};
+}
+
 void drawStatusPill(QPainter &painter, const QRect &bounds,
                     const QString &text) {
   if (text.isEmpty())
     return;
+  const QSize size = statusPillSize(text);
+  drawStatusPillAt(
+      painter,
+      QRect((bounds.width() - size.width()) / 2, bounds.height() - 42,
+            size.width(), size.height()),
+      text);
+}
 
-  const QFont font = chromeFont(13);
-  painter.setFont(font);
-  const int width = painter.fontMetrics().horizontalAdvance(text) + 28;
-  const QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
-                    width, 30);
+void drawStatusPillAt(QPainter &painter, const QRect &pillRect,
+                      const QString &text) {
+  if (text.isEmpty())
+    return;
+
+  const QRectF pill(pillRect);
+  painter.setFont(chromeFont(13));
   painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
   painter.setBrush(chromeTheme().surface);
   painter.drawRoundedRect(pill, 10, 10);
