@@ -224,6 +224,7 @@ private:
     QString label;
     QString tooltip;
     QColor color;
+    bool enabled = true;
   };
 
   struct OcrResult {
@@ -650,6 +651,17 @@ private:
   void startSnapshotRender();
   void pinSnapshot();
   void commitOp(Operation op);
+  void rotateClockwise();
+  [[nodiscard]] bool rotationAllowed() const;
+  void replayLoadedHistory();
+  void applyOperationLog(OperationLog log);
+  void setHistoryIndex(int index, QString status);
+  void requestRotationReplay(OperationLog log, QString status,
+                             bool acceptClicks = false);
+  void startRotationRaster();
+  void completeRotationRaster();
+  [[nodiscard]] QRectF selectionInOriginalOrientation() const;
+  [[nodiscard]] QString outputAppSlug() const;
   void commitAnnotate(Annotation annotation);
   void commitPatch(const QVector<int> &indices);
   void commitDelete(const QVector<int> &indices);
@@ -663,6 +675,7 @@ private:
   void replayLog();
   void redoEdit();
   void selectWindowInDirection(int key);
+  friend bool runRotationSmoke(QString &error);
   friend bool runSaveAsSmoke(QString &error);
   void cancelSaveAs();
   void restoreSaveAsFocus();
@@ -747,6 +760,8 @@ private:
   // scratch (undo/redo, in-progress cut preview) without accumulating error.
   QImage pristineSource_;
   QSize pristineLogicalSize_;
+  QImage rotatedSource_;
+  int quarterTurns_ = 0;
   QVector<CutOp> cuts_;
   bool windowedPresentation_ = false;
   ShortcutGuide *shortcutGuide_ = nullptr;
@@ -943,6 +958,22 @@ private:
   QVector<Annotation> annotations_;
   QVector<Operation> ops_;
   int opIndex_ = 0;
+  int undoFloor_ = 0;
+  struct RotationReplay {
+    OperationLog log;
+    QString status;
+    bool acceptClicks = false;
+  };
+  struct RotationRaster {
+    QImage base;
+    QImage composed;
+    QVector<CutOp> cuts;
+    int turns = 0;
+  };
+  std::optional<RotationReplay> rotationReplay_;
+  QFutureWatcher<RotationRaster> rotationWatcher_;
+  bool rotationLoading_ = false;
+  bool rotationPressed_ = false;
   quint64 nextAnnotationId_ = 1;
   int selectedAnnotation_ = -1;
   int editingAnnotation_ = -1;

@@ -39,6 +39,11 @@ struct WindowTarget {
 };
 
 struct CaptureData {
+  struct RotatedCrop {
+    QRectF selection;
+    QRect pixels;
+  };
+
   MonitorInfo monitor;
   QImage source;
   /** Logical size the native source image is presented at. */
@@ -46,7 +51,13 @@ struct CaptureData {
   QVector<WindowTarget> windows;
   /** Loaded documents retain their exact pixel dimensions during rendering. */
   bool preserveSourceResolution = false;
+  /** Native bounds carried from the crop before rotation, for this selection. */
+  std::optional<RotatedCrop> rotatedCrop = std::nullopt;
 };
+
+[[nodiscard]] QRect capturePixelSelection(const QSize &logicalSize,
+                                         const QSize &pixelSize,
+                                         const QRectF &selection);
 
 enum class BackgroundStyle {
   None,
@@ -121,7 +132,8 @@ struct Operation {
     Annotate,
     Patch,
     Delete,
-    Cut
+    Cut,
+    RotateClockwise
   };
 
   Type type = Type::Annotate;
@@ -150,9 +162,13 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// Older operations retained as the replay base after the undo limit.
+  int undoFloor = 0;
 
   bool operator==(const OperationLog &) const = default;
 };
+
+[[nodiscard]] bool validRotationHistory(const QVector<Operation> &ops);
 
 enum class AnnotationLayer { Redaction, Default };
 

@@ -69,6 +69,9 @@ preview keeps it on screen.
   icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.
+- The button after Cut rotates the image and its crop 90° clockwise. It is
+  available whenever the document has no active annotations or cuts. Each
+  click is an undoable edit.
 - Pin a finished capture as a bottom-right floating compositor window, launched
   from the same `omasnap` executable and visible on every workspace.
   Pins form a compact deck with the recents shelf's alternating tilt while
