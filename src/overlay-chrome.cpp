@@ -214,15 +214,27 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
 }
 
 void drawStatusPill(QPainter &painter, const QRect &bounds,
-                    const QString &text) {
+                    const QString &text, const QRect &keepOut) {
   if (text.isEmpty())
     return;
 
   const QFont font = chromeFont(13);
   painter.setFont(font);
   const int width = painter.fontMetrics().horizontalAdvance(text) + 28;
-  const QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
-                    width, 30);
+  const int height = 30;
+  QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
+              width, height);
+  if (keepOut.isValid() && pill.intersects(keepOut)) {
+    // Below the region when there is room, above it when the region reaches
+    // the bottom edge, clamped inside the surface. A region covering nearly
+    // the whole surface leaves no scrim; the clamp degrades to a position
+    // inside the region rather than drawing off-screen.
+    int y = keepOut.bottom() + 12;
+    if (y + height > bounds.bottom() - 12)
+      y = keepOut.top() - height - 12;
+    pill.moveTop(
+        std::clamp(y, 12, std::max(12, bounds.height() - height - 12)));
+  }
   painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
   painter.setBrush(chromeTheme().surface);
   painter.drawRoundedRect(pill, 10, 10);

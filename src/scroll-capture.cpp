@@ -1152,7 +1152,9 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  drawStatusPill(painter, rect(), status_);
+  // The pill keeps out of the region like the outline above: drawn inside,
+  // the status line would be captured with every frame.
+  drawStatusPill(painter, rect(), status_, region_);
 }
 
 void ScrollCapturePanel::wheelEvent(QWheelEvent *event) {
