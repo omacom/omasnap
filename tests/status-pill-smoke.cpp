@@ -127,6 +127,14 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
   if (!checkSlot(bounds, fullRegion, 3, error))
     return false;
 
+  // A region selected mid-screen and dragged to the bottom with a grip:
+  // reserveChromeStrip re-runs after the edit, trimming it so the chrome
+  // stays below (found in review: without the re-trim the +42 check moved
+  // the buttons inside the edited region).
+  const QRect gripRegion(0, 0, 1200, 799);
+  if (!checkSlot(bounds, gripRegion, 3, error))
+    return false;
+
   // A mid-screen region: the row below it keeps the same guarantees.
   const QRect midRegion(0, 100, 1200, 600);
   if (!checkSlot(bounds, midRegion, 3, error))

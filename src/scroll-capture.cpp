@@ -997,6 +997,7 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
     updated.moveTop(std::clamp(updated.top(), surface.top(),
                                surface.bottom() - updated.height() + 1));
     region_ = updated;
+    reserveChromeStrip(); // a move can span the strip on both sides
     return;
   }
   const bool movesLeft = activeGrip_ == Grip::TopLeft ||
@@ -1028,6 +1029,8 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
                                  gripStartRegion_.top() + kMinRegion,
                                  surface.bottom()));
   region_ = updated;
+  reserveChromeStrip(); // an edit can span the strip on both sides; keep the
+                        // buttons outside the captured region
 }
 
 QRect ScrollCapturePanel::backButtonRect() const {
