@@ -1153,8 +1153,10 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
     }
   }
   // The pill keeps out of the region like the outline above: drawn inside,
-  // the status line would be captured with every frame.
-  drawStatusPill(painter, rect(), status_, region_);
+  // the status line would be captured with every frame. The button row is
+  // kept out too: the pill is painted last and would cover their labels.
+  drawStatusPill(painter, rect(), status_,
+                 {region_, doneButtonRect()});
 }
 
 void ScrollCapturePanel::wheelEvent(QWheelEvent *event) {

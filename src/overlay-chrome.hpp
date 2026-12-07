@@ -59,10 +59,14 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
                               const QVector<QPair<QString, QString>> &entries,
                               const QRectF &anchorAbove);
 
-/// The instruction line along the bottom. When `keepOut` is valid and the pill
-/// would land inside it (the scroll capture's region), the pill is moved below
-/// the region, above it when there is no room down there, and clamped inside
-/// `bounds`: the scroll chrome has to stay clear of the region, since drawn
-/// inside it the pill is captured with every frame.
+/// The instruction line along the bottom. When the pill would land inside any
+/// rect of `keepOuts` (the scroll capture's region and its button row), it
+/// moves below all of them, above all of them when there is no room down
+/// there, and is clamped inside `bounds`: the scroll chrome has to stay clear
+/// of the region, since drawn inside it the pill is captured with every
+/// frame, and off the button row, since it is drawn last and would cover
+/// their labels. A region covering nearly the whole surface leaves no slot;
+/// the clamp degrades to an overlap rather than drawing off-screen.
 void drawStatusPill(QPainter &painter, const QRect &bounds,
-                    const QString &text, const QRect &keepOut = {});
+                    const QString &text,
+                    const QVector<QRect> &keepOuts = {});

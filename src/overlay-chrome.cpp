@@ -8,6 +8,7 @@
 #include <QPainter>
 
 #include <algorithm>
+#include <limits>
 
 QFont chromeFont(int pixelSize, bool bold) {
   static const QFont base = [] {
@@ -214,7 +215,7 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
 }
 
 void drawStatusPill(QPainter &painter, const QRect &bounds,
-                    const QString &text, const QRect &keepOut) {
+                    const QString &text, const QVector<QRect> &keepOuts) {
   if (text.isEmpty())
     return;
 
@@ -222,16 +223,29 @@ void drawStatusPill(QPainter &painter, const QRect &bounds,
   painter.setFont(font);
   const int width = painter.fontMetrics().horizontalAdvance(text) + 28;
   const int height = 30;
+  const auto collides = [&keepOuts](const QRectF &pill) {
+    for (const QRect &rect : keepOuts)
+      if (pill.intersects(rect))
+        return true;
+    return false;
+  };
   QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
               width, height);
-  if (keepOut.isValid() && pill.intersects(keepOut)) {
-    // Below the region when there is room, above it when the region reaches
+  if (collides(pill)) {
+    // Below the chrome when there is room, above it when the chrome reaches
     // the bottom edge, clamped inside the surface. A region covering nearly
-    // the whole surface leaves no scrim; the clamp degrades to a position
-    // inside the region rather than drawing off-screen.
-    int y = keepOut.bottom() + 12;
-    if (y + height > bounds.bottom() - 12)
-      y = keepOut.top() - height - 12;
+    // the whole surface leaves no slot; the clamp degrades to an overlap
+    // rather than drawing off-screen.
+    int y = 12;
+    for (const QRect &rect : keepOuts)
+      y = std::max(y, rect.bottom());
+    y += 12;
+    if (y + height > bounds.bottom() - 12 || collides(QRectF(pill.x(), y, width, height))) {
+      int top = std::numeric_limits<int>::max();
+      for (const QRect &rect : keepOuts)
+        top = std::min(top, rect.top());
+      y = top - height - 12;
+    }
     pill.moveTop(
         std::clamp(y, 12, std::max(12, bounds.height() - height - 12)));
   }

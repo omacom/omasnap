@@ -1,7 +1,8 @@
-/** The scroll status pill must stay out of the capture region. */
+/** The scroll status pill must clear the capture region and the button row. */
 #include "status-pill-smoke.hpp"
 
 #include "overlay-chrome.hpp"
+#include "scroll-capture.hpp"
 
 #include <QApplication>
 #include <QColor>
@@ -21,7 +22,7 @@ int countOpaque(const QImage &img, const QRect &where) {
   return n;
 }
 
-QImage paintPill(const QRect &bounds, const QRect &keepOut) {
+QImage paintPill(const QRect &bounds, const QVector<QRect> &keepOuts) {
   QImage img(bounds.size(), QImage::Format_ARGB32_Premultiplied);
   img.fill(Qt::transparent);
   QPainter painter(&img);
@@ -29,7 +30,7 @@ QImage paintPill(const QRect &bounds, const QRect &keepOut) {
       painter, bounds,
       QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the pointer still \u00b7 "
                      "Done stitches it"),
-      keepOut);
+      keepOuts);
   return img;
 }
 } // namespace
@@ -40,16 +41,21 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
   const QString text =
       QStringLiteral("Auto-scrolling\u2026 \u00b7 keep the pointer still \u00b7 "
                      "Done stitches it");
-  Q_UNUSED(text)
 
-  // A region reaching the bottom edge: the pill must move out of it (above
-  // it, since there is no room below) instead of being captured with every
-  // frame.
+  // The bottom-reaching region from the bug: the button row is pushed above
+  // the region, and the pill must clear both instead of covering the row or
+  // being captured with every frame.
   const QRect bottomRegion(0, 200, 1200, 700);
-  const QImage bottom = paintPill(bounds, bottomRegion);
+  const QRect bottomRow =
+      scrollOverlayPillRect(bounds, bottomRegion, 3, 0, 132, 40, 12);
+  const QImage bottom = paintPill(bounds, {bottomRegion, bottomRow});
   if (countOpaque(bottom, bottomRegion) != 0) {
     error = QStringLiteral("Status pill painted inside a bottom-reaching "
                            "region; it is captured with every frame");
+    return false;
+  }
+  if (countOpaque(bottom, bottomRow) != 0) {
+    error = QStringLiteral("Status pill painted over the button row");
     return false;
   }
   if (countOpaque(bottom, bounds) == 0) {
@@ -58,11 +64,17 @@ bool runStatusPillSmoke(QApplication &application, QString &error) {
   }
 
   // A mid-screen region leaves the default position outside already; the
-  // keep-out must not disturb it.
+  // keep-outs must not disturb it.
   const QRect midRegion(0, 100, 1200, 600);
-  const QImage mid = paintPill(bounds, midRegion);
+  const QRect midRow =
+      scrollOverlayPillRect(bounds, midRegion, 3, 0, 132, 40, 12);
+  const QImage mid = paintPill(bounds, {midRegion, midRow});
   if (countOpaque(mid, midRegion) != 0) {
     error = QStringLiteral("Status pill painted inside a mid-screen region");
+    return false;
+  }
+  if (countOpaque(mid, midRow) != 0) {
+    error = QStringLiteral("Status pill painted over the button row");
     return false;
   }
 
