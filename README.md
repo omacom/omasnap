@@ -164,9 +164,9 @@ The dependencies are the `depends` and `makedepends` in that PKGBUILD. `bin/buil
 
 ## CLI capture modes
 
-Running without arguments opens smart selection. Drag for a freeform region,
-click a window to capture it, or click outside every window to capture the
-focused monitor:
+Running without arguments opens smart selection. Left-drag for a rectangle,
+right-drag to trace a freehand outline, left-click a window to capture it, or
+left-click outside every window to capture the focused monitor:
 
 ```bash
 omasnap
@@ -423,7 +423,8 @@ controls to return focus from the live page.
 | Input | Action |
 |---|---|
 | Click | In smart mode, capture the window under the pointer, or the full monitor outside any window |
-| Drag | Select a region, with its native pixel size shown at the pointer |
+| Left-drag | Select a rectangle, with its native pixel size shown at the pointer |
+| Right-drag | Trace a freehand outline in smart or region mode. Release to capture it with transparent edges |
 | `Tab` / `Shift+Tab` | Cycle the region's shape: free (default), square, 3:4, 16:9; works mid-drag |
 | `S` | Toggle scrolling-region mode |
 | `E` / `A` | Toggle annotation after capture; the capture guide shows on/off, and the choice also applies to scrolling captures |

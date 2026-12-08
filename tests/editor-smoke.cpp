@@ -731,6 +731,90 @@ bool runSmartSelectionSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+/** Freehand selection lights only the outline and exports native pixels. */
+bool runFreehandCaptureSmoke(QString &error) {
+  CaptureData capture;
+  capture.monitor.geometry = QRect(0, 0, 800, 600);
+  capture.monitor.scale = 2.0;
+  capture.previewSize = capture.monitor.geometry.size();
+  capture.source = QImage(1600, 1200, QImage::Format_ARGB32_Premultiplied);
+  capture.monitor.pixelSize = capture.source.size();
+  const QColor sourceColor(QStringLiteral("#406080"));
+  capture.source.fill(sourceColor);
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::Smart);
+  editor.setSuppressSnapshots(true);
+  editor.resize(capture.previewSize);
+  editor.show();
+  QTest::mouseClick(&editor, Qt::RightButton, Qt::NoModifier, {200, 200});
+  QTest::mousePress(&editor, Qt::RightButton, Qt::NoModifier, {200, 200});
+  QTest::mouseMove(&editor, {400, 200});
+  QTest::keyClick(&editor, Qt::Key_Escape);
+  QTest::mouseRelease(&editor, Qt::RightButton, Qt::NoModifier, {400, 360});
+  if (!editor.isVisible() || !editor.selectingForTest()) {
+    error = QStringLiteral("Cancelling a freehand drag dismissed the picker");
+    return false;
+  }
+
+  const auto trace = [](CaptureEditor &target) {
+    QTest::mousePress(&target, Qt::RightButton, Qt::NoModifier, {200, 200});
+    QTest::mouseMove(&target, {400, 200});
+    QTest::mouseMove(&target, {400, 360});
+  };
+  trace(editor);
+  const QImage overlay = editor.grab().toImage();
+  if (!colorNear(grabLogicalPixel(overlay, editor, {360, 240}), sourceColor, 2) ||
+      !colorNear(grabLogicalPixel(overlay, editor, {240, 320}),
+                 dimmedSelectColor(sourceColor), 2)) {
+    error = QStringLiteral("The freehand preview did not match the trace");
+    return false;
+  }
+  QTest::mouseRelease(&editor, Qt::RightButton, Qt::NoModifier, {400, 360});
+  if (!QTest::qWaitFor([&] { return editor.editingForTest(); }, 2000)) {
+    error = QStringLiteral("The freehand capture did not enter the editor");
+    return false;
+  }
+  const QImage expected = editor.renderCurrentOutput();
+  if (editor.currentSelection().size() != QSizeF(200, 160) ||
+      expected.size() != QSize(400, 320) ||
+      expected.pixelColor(320, 80) != sourceColor ||
+      expected.pixelColor(80, 240).alpha() != 0) {
+    error = QStringLiteral("The freehand capture lost native pixels or transparency");
+    return false;
+  }
+  editor.close();
+
+  QTemporaryDir directory;
+  if (!directory.isValid())
+    return false;
+  const QByteArray oldSaveDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  const auto restore = qScopeGuard([&] {
+    oldSaveDir.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
+                        : qputenv("OMASNAP_SCREENSHOT_DIR", oldSaveDir);
+  });
+  qputenv("OMASNAP_SCREENSHOT_DIR", directory.path().toUtf8());
+  CaptureEditor quick(capture, CaptureEditor::CaptureMode::Region,
+                      QuickOutputMode::Save);
+  quick.resize(capture.previewSize);
+  quick.show();
+  trace(quick);
+  QTest::mouseRelease(&quick, Qt::RightButton, Qt::NoModifier, {400, 360});
+  if (!QTest::qWaitFor([&] { return !quick.isVisible(); }, 5000)) {
+    error = QStringLiteral("The freehand capture did not complete quick output");
+    return false;
+  }
+  quick.waitForExport();
+  const auto files = QDir(directory.path()).entryList({QStringLiteral("*.png")},
+                                                      QDir::Files);
+  if (files.size() != 1 ||
+      QImage(directory.filePath(files.first())).convertToFormat(expected.format()) !=
+          expected) {
+    error = QStringLiteral("The saved freehand PNG did not match the cutout");
+    return false;
+  }
+  return true;
+}
+
 /** Checks that positional local image targets are recognized. */
 bool runPositionalImageTargetCheck(QString &error) {
   QTemporaryDir directory;
@@ -12802,6 +12886,10 @@ int main(int argc, char **argv) {
   if (!runRegionAspectCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 225;
+  }
+  if (!runFreehandCaptureSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 233;
   }
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
