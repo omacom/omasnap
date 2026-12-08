@@ -4439,7 +4439,20 @@ bool runForeignSidecarChecks(QString &error) {
  *  selection, the layers, and the undo history survive the round trip
  *  through the handoff document and file mode. */
 bool runPinEditorReturnChecks(QApplication &application, QString &error) {
-  QTemporaryDir files;
+  // OverlayDismissal binds <XDG_RUNTIME_DIR>/omasnap/overlay-close.sock into
+  // sockaddr_un::sun_path (107 bytes excluding NUL on Linux). Suffix length is
+  // 45 bytes ("/omasnap-rt-XXXXXX/omasnap/overlay-close.sock"), leaving at most
+  // 62 bytes for the parent temp directory; fall back to /tmp if TMPDIR is longer.
+  constexpr qsizetype kMaxRuntimeParentBytes = 62;
+  const QString runtimeTemplate =
+      QFile::encodeName(QDir::tempPath()).size() <= kMaxRuntimeParentBytes
+          ? QDir::tempPath() + QStringLiteral("/omasnap-rt-XXXXXX")
+          : QStringLiteral("/tmp/omasnap-rt-XXXXXX");
+  QTemporaryDir files(runtimeTemplate);
+  if (!files.isValid()) {
+    error = QStringLiteral("Could not create temporary runtime directory for pin checks");
+    return false;
+  }
   const QByteArray previousRuntime = qgetenv("XDG_RUNTIME_DIR");
   qputenv("XDG_RUNTIME_DIR", QFile::encodeName(files.path()));
   const auto restoreRuntime = qScopeGuard([previousRuntime] {
