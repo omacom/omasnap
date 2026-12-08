@@ -6458,23 +6458,55 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       application.processEvents();
       dragged.waitForRecents();
       const QRectF card = dragged.recentCardRectForTest(0);
+      // The card's thumbnail carries the fixture's orange box; the screen
+      // under the card is plain blue, so orange there means the card is drawn.
+      const auto cardOnScreen = [&] {
+        QImage frame(dragged.size(), QImage::Format_ARGB32_Premultiplied);
+        frame.fill(Qt::transparent);
+        {
+          QPainter painter(&frame);
+          dragged.render(&painter);
+        }
+        const QRect area = card.toAlignedRect().intersected(frame.rect());
+        for (int y = area.top(); y <= area.bottom(); ++y)
+          for (int x = area.left(); x <= area.right(); ++x) {
+            const QColor pixel = frame.pixelColor(x, y);
+            if (pixel.red() > 200 && pixel.green() > 120 &&
+                pixel.green() < 200 && pixel.blue() < 90)
+              return true;
+          }
+        return false;
+      };
       const QPoint start(qRound(card.left()) - 200, qRound(card.top()) - 60);
+      const QPoint nearby = start + QPoint(100, 100);
+      // Past the card's corner, outside its hover zone, so only the drag
+      // itself can account for repainting the card.
+      const QPoint past(qRound(card.right()) + 6, qRound(card.bottom()) + 40);
       QTest::mousePress(&dragged, Qt::LeftButton, Qt::NoModifier, start);
-      QTest::mouseMove(&dragged, start + QPoint(100, 100), 20);
+      QTest::mouseMove(&dragged, nearby, 20);
       application.processEvents();
-      if (dragged.recentsYieldingForTest()) {
+      if (dragged.recentsYieldingForTest() || !cardOnScreen()) {
         error = QStringLiteral("Shelf hid before the drag reached it");
         return false;
       }
-      QTest::mouseMove(&dragged, card.center().toPoint(), 20);
+      QTest::mouseMove(&dragged, past, 20);
       application.processEvents();
-      if (!dragged.recentsYieldingForTest() || dragged.recentsOpenForTest()) {
+      if (!dragged.recentsYieldingForTest() || dragged.recentsOpenForTest() ||
+          cardOnScreen()) {
         error = QStringLiteral("Shelf stayed over a drag that reached it");
         return false;
       }
-      QTest::mouseMove(&dragged, start + QPoint(100, 100), 20);
+      // Entering and leaving both repaint with the shelf hidden, so this
+      // region must cover the card for it to vanish and come back.
+      if (!(QRegion(card.toAlignedRect()) -
+            dragged.pointerMotionRegionForTest(past))
+               .isEmpty()) {
+        error = QStringLiteral("Hiding the shelf did not repaint its cards");
+        return false;
+      }
+      QTest::mouseMove(&dragged, nearby, 20);
       application.processEvents();
-      if (dragged.recentsYieldingForTest()) {
+      if (dragged.recentsYieldingForTest() || !cardOnScreen()) {
         error = QStringLiteral("Shelf stayed hidden after the drag backed off");
         return false;
       }
