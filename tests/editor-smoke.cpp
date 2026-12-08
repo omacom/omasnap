@@ -6450,6 +6450,37 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
     QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
     editor.waitForExport();
 
+    // A region drag that reaches the stack hides it; backing off shows it.
+    {
+      CaptureEditor dragged(capture, CaptureEditor::CaptureMode::Region);
+      dragged.resize(800, 600);
+      dragged.show();
+      application.processEvents();
+      dragged.waitForRecents();
+      const QRectF card = dragged.recentCardRectForTest(0);
+      const QPoint start(qRound(card.left()) - 200, qRound(card.top()) - 60);
+      QTest::mousePress(&dragged, Qt::LeftButton, Qt::NoModifier, start);
+      QTest::mouseMove(&dragged, start + QPoint(100, 100), 20);
+      application.processEvents();
+      if (dragged.recentsYieldingForTest()) {
+        error = QStringLiteral("Shelf hid before the drag reached it");
+        return false;
+      }
+      QTest::mouseMove(&dragged, card.center().toPoint(), 20);
+      application.processEvents();
+      if (!dragged.recentsYieldingForTest() || dragged.recentsOpenForTest()) {
+        error = QStringLiteral("Shelf stayed over a drag that reached it");
+        return false;
+      }
+      QTest::mouseMove(&dragged, start + QPoint(100, 100), 20);
+      application.processEvents();
+      if (dragged.recentsYieldingForTest()) {
+        error = QStringLiteral("Shelf stayed hidden after the drag backed off");
+        return false;
+      }
+      dragged.close();
+    }
+
     // Far from the shelf, it folds back.
     CaptureEditor again(capture, CaptureEditor::CaptureMode::Region);
     again.resize(800, 600);

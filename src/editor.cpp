@@ -5162,7 +5162,7 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
     }
     if (!selection_.isEmpty())
       addFrame(selection_);
-    if (recentsHotZone().contains(point))
+    if (recentsHotZone().contains(point) || recentsYieldToDrag())
       add(recentsHotZone());
     return damage;
   }
@@ -7084,6 +7084,12 @@ QRectF CaptureEditor::recentsHotZone() const {
                       : zone.adjusted(-12.0, -22.0, 12.0, 26.0);
 }
 
+// A region drag that reaches the shelf hides it, so the pixels under the
+// cards stay visible while they are being selected.
+bool CaptureEditor::recentsYieldToDrag() const {
+  return dragging_ && selection_.intersects(recentsHotZone());
+}
+
 int CaptureEditor::recentAt(const QPointF &position) const {
   const QVector<RecentCard> cards = recentCards(1.0);
   for (int index = 0; index < cards.size(); ++index) {
@@ -7138,7 +7144,7 @@ QString relativeAge(qint64 stampMs) {
 
 void CaptureEditor::paintRecents(QPainter &painter) {
   const QVector<RecentCard> cards = recentCards(recentsFan_);
-  if (cards.isEmpty())
+  if (cards.isEmpty() || recentsYieldToDrag())
     return;
   painter.save();
   painter.setRenderHint(QPainter::Antialiasing);
