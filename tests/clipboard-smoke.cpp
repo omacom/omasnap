@@ -2,12 +2,30 @@
 #include "clipboard-smoke.hpp"
 
 #include "capture.hpp"
+#include "clipboard.hpp"
+#include "png.hpp"
 
+#include <QBuffer>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <fcntl.h>
+#include <poll.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
 
 namespace {
 /** Writes an executable fake command. */
@@ -60,6 +78,425 @@ bool runReadFailureCheck(QString &error) {
       !clipboardError.contains(QStringLiteral("clipboard changed"),
                                Qt::CaseInsensitive)) {
     error = QStringLiteral("Clipboard transfer failure lost its cause");
+    return false;
+  }
+  return true;
+}
+
+bool makePipe(int fds[2], QString &error) {
+  if (::pipe(fds) != 0) {
+    error = QStringLiteral("Could not create test pipe");
+    return false;
+  }
+  const int flags = ::fcntl(fds[0], F_GETFL, 0);
+  if (flags >= 0)
+    static_cast<void>(::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK));
+  return true;
+}
+
+bool drainPipes(ClipboardTransferQueue &queue,
+                const std::vector<int> &readFds,
+                std::vector<QByteArray> &outputs, QString &error) {
+  outputs.assign(readFds.size(), {});
+  std::vector<bool> eof(readFds.size(), false);
+  const auto start = std::chrono::steady_clock::now();
+  queue.startPending(start);
+
+  while (std::any_of(eof.begin(), eof.end(), [](bool done) { return !done; }) ||
+         queue.hasActive()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - start > std::chrono::seconds(5)) {
+      error = QStringLiteral("Clipboard pipe transfer timed out");
+      return false;
+    }
+
+    std::vector<pollfd> pollFds;
+    std::vector<std::size_t> readerIndices;
+    for (std::size_t i = 0; i < readFds.size(); ++i) {
+      if (!eof[i]) {
+        pollFds.push_back({readFds[i], POLLIN, 0});
+        readerIndices.push_back(i);
+      }
+    }
+    const std::size_t writerStart = pollFds.size();
+    for (const auto &transfer : queue.active())
+      pollFds.push_back({transfer.fd, POLLOUT, 0});
+    if (pollFds.empty())
+      break;
+
+    const int ready =
+        ::poll(pollFds.data(), static_cast<nfds_t>(pollFds.size()), 500);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      error = QStringLiteral("poll() failed during clipboard transfer check");
+      return false;
+    }
+
+    for (std::size_t i = 0; i < writerStart; ++i) {
+      if (pollFds[i].revents == 0)
+        continue;
+      const std::size_t idx = readerIndices[i];
+      char buffer[16384];
+      for (;;) {
+        const ssize_t n = ::read(readFds[idx], buffer, sizeof(buffer));
+        if (n > 0) {
+          outputs[idx].append(buffer, static_cast<qsizetype>(n));
+          continue;
+        }
+        if (n == 0) {
+          eof[idx] = true;
+          break;
+        }
+        if (errno == EINTR)
+          continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+          break;
+        error = QStringLiteral("Failed reading clipboard pipe");
+        return false;
+      }
+    }
+
+    const auto afterPoll = std::chrono::steady_clock::now();
+    for (std::size_t i = writerStart; i < pollFds.size(); ++i) {
+      if (pollFds[i].revents != 0)
+        queue.advance(pollFds[i].fd, pollFds[i].revents, afterPoll);
+    }
+  }
+  return true;
+}
+
+bool verifyValidBmpPayload(const QByteArray &bmp, const QImage &expected,
+                           QString &error) {
+  if (bmp.size() < 54 || bmp[0] != 'B' || bmp[1] != 'M') {
+    error = QStringLiteral("BMP payload missing valid BM header");
+    return false;
+  }
+  const auto fileSize = qFromLittleEndian<quint32>(bmp.constData() + 2);
+  const auto dibSize = qFromLittleEndian<quint32>(bmp.constData() + 14);
+  const auto bpp = qFromLittleEndian<quint16>(bmp.constData() + 28);
+  const auto compression = qFromLittleEndian<quint32>(bmp.constData() + 30);
+  if (static_cast<qsizetype>(fileSize) != bmp.size() || dibSize != 40 ||
+      bpp != 24 || compression != 0) {
+    error = QStringLiteral("BMP header had unexpected format (fileSize=%1/%2, "
+                           "dibSize=%3, bpp=%4, compression=%5)")
+                .arg(fileSize)
+                .arg(bmp.size())
+                .arg(dibSize)
+                .arg(bpp)
+                .arg(compression);
+    return false;
+  }
+  const QImage decoded = QImage::fromData(bmp, "BMP");
+  if (decoded.isNull() || decoded.size() != expected.size()) {
+    error = QStringLiteral("BMP payload failed to decode to expected size");
+    return false;
+  }
+  for (int y = 0; y < expected.height(); ++y) {
+    for (int x = 0; x < expected.width(); ++x) {
+      const QColor want = expected.pixelColor(x, y);
+      const QColor got = decoded.pixelColor(x, y);
+      if (got.red() != want.red() || got.green() != want.green() ||
+          got.blue() != want.blue()) {
+        error = QStringLiteral("BMP pixel mismatch at (%1,%2)").arg(x).arg(y);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool runClipboardBmpEncodingCheck(QString &error) {
+  QImage opaque(5, 4, QImage::Format_RGB32);
+  opaque.fill(QColor(24, 48, 72));
+  opaque.setPixelColor(0, 0, QColor(250, 12, 34));
+  opaque.setPixelColor(4, 3, QColor(12, 240, 180));
+  QByteArray png;
+  QBuffer buffer(&png);
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(opaque, buffer)) {
+    error = QStringLiteral("Could not encode opaque PNG fixture");
+    return false;
+  }
+  const QByteArray bmp = encodePngAsBmp(png);
+  if (!verifyValidBmpPayload(bmp, opaque, error))
+    return false;
+
+  QImage withAlpha(4, 3, QImage::Format_ARGB32);
+  withAlpha.fill(QColor(10, 20, 30, 128));
+  withAlpha.setPixelColor(2, 1, QColor(200, 100, 50, 255));
+  QByteArray alphaPng;
+  QBuffer alphaBuffer(&alphaPng);
+  if (!alphaBuffer.open(QIODevice::WriteOnly) ||
+      !writePng(withAlpha, alphaBuffer)) {
+    error = QStringLiteral("Could not encode alpha PNG fixture");
+    return false;
+  }
+  const QByteArray alphaBmp = encodePngAsBmp(alphaPng);
+  if (!verifyValidBmpPayload(alphaBmp, withAlpha, error))
+    return false;
+
+  if (!encodePngAsBmp({}).isEmpty() ||
+      !encodePngAsBmp(QByteArrayLiteral("not a png")).isEmpty()) {
+    error = QStringLiteral("Invalid PNG input should not produce BMP bytes");
+    return false;
+  }
+  return true;
+}
+
+bool runClipboardOfferAndTransferCheck(QString &error) {
+  if (kClipboardImageMimeTypes.size() != 2 ||
+      std::string(kClipboardImageMimeTypes[0]) != "image/png" ||
+      std::string(kClipboardImageMimeTypes[1]) != "image/bmp") {
+    error = QStringLiteral("Clipboard must advertise image/png then image/bmp");
+    return false;
+  }
+
+  QImage expected(4, 3, QImage::Format_RGB32);
+  expected.fill(QColor(30, 60, 90));
+  expected.setPixelColor(1, 0, QColor(18, 52, 86));
+  expected.setPixelColor(3, 2, QColor(171, 205, 239));
+  QByteArray png;
+  QBuffer pngBuffer(&png);
+  if (!pngBuffer.open(QIODevice::WriteOnly) || !writePng(expected, pngBuffer)) {
+    error = QStringLiteral("Could not encode PNG fixture for transfer check");
+    return false;
+  }
+
+  ClipboardTransferQueue queue(png);
+  if (queue.hasBmpEncoded() || queue.bmpEncodeCount() != 0) {
+    error = QStringLiteral("BMP encoding must be lazy until image/bmp is requested");
+    return false;
+  }
+
+  // Requesting image/png serves exact PNG bytes without triggering BMP encoding.
+  {
+    int fds[2]{-1, -1};
+    if (!makePipe(fds, error))
+      return false;
+    const auto closeReader = qScopeGuard([&] { ::close(fds[0]); });
+    queue.enqueue("image/png", fds[1]);
+    std::vector<QByteArray> outputs;
+    if (!drainPipes(queue, {fds[0]}, outputs, error))
+      return false;
+    if (outputs[0] != png ||
+        !outputs[0].startsWith(QByteArrayLiteral("\x89PNG\r\n\x1a\n"))) {
+      error = QStringLiteral("image/png transfer did not return exact PNG payload");
+      return false;
+    }
+    if (queue.hasBmpEncoded() || queue.bmpEncodeCount() != 0) {
+      error = QStringLiteral("image/png request unexpectedly encoded BMP");
+      return false;
+    }
+  }
+
+  // Unsupported MIME types close the transfer fd without writing data.
+  {
+    int fds[2]{-1, -1};
+    if (!makePipe(fds, error))
+      return false;
+    const auto closeReader = qScopeGuard([&] { ::close(fds[0]); });
+    queue.enqueue("text/plain", fds[1]);
+    std::vector<QByteArray> outputs;
+    if (!drainPipes(queue, {fds[0]}, outputs, error))
+      return false;
+    if (!outputs[0].isEmpty() || queue.hasBmpEncoded()) {
+      error = QStringLiteral("Unsupported MIME type wrote bytes or encoded BMP");
+      return false;
+    }
+  }
+
+  // First image/bmp request lazily encodes valid BMP bytes.
+  QByteArray firstBmp;
+  {
+    int fds[2]{-1, -1};
+    if (!makePipe(fds, error))
+      return false;
+    const auto closeReader = qScopeGuard([&] { ::close(fds[0]); });
+    queue.enqueue("image/bmp", fds[1]);
+    std::vector<QByteArray> outputs;
+    if (!drainPipes(queue, {fds[0]}, outputs, error))
+      return false;
+    firstBmp = outputs[0];
+    if (!queue.hasBmpEncoded() || queue.bmpEncodeCount() != 1) {
+      error = QStringLiteral("image/bmp request did not encode BMP once");
+      return false;
+    }
+    if (!verifyValidBmpPayload(firstBmp, expected, error))
+      return false;
+  }
+
+  // Repeated image/bmp requests reuse the cached BMP without re-encoding.
+  {
+    int fds[2]{-1, -1};
+    if (!makePipe(fds, error))
+      return false;
+    const auto closeReader = qScopeGuard([&] { ::close(fds[0]); });
+    queue.enqueue("image/bmp", fds[1]);
+    std::vector<QByteArray> outputs;
+    if (!drainPipes(queue, {fds[0]}, outputs, error))
+      return false;
+    if (queue.bmpEncodeCount() != 1 || outputs[0] != firstBmp) {
+      error = QStringLiteral("Repeated image/bmp request did not reuse cached BMP");
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool runClipboardLargeConcurrentTransferCheck(QString &error) {
+  // 256x256 non-uniform image: ~192 KiB BMP + >100 KiB PNG (exceeds the 64 KiB
+  // Linux pipe buffer) to exercise non-blocking multi-chunk streaming.
+  QImage large(256, 256, QImage::Format_RGB32);
+  for (int y = 0; y < large.height(); ++y) {
+    auto *row = reinterpret_cast<QRgb *>(large.scanLine(y));
+    for (int x = 0; x < large.width(); ++x) {
+      const int r = (x * 7 + y * 13) & 0xFF;
+      const int g = (x * 19 + y * 3) & 0xFF;
+      const int b = ((x ^ y) * 11) & 0xFF;
+      row[x] = qRgb(r, g, b);
+    }
+  }
+  QByteArray png;
+  QBuffer pngBuffer(&png);
+  if (!pngBuffer.open(QIODevice::WriteOnly) || !writePng(large, pngBuffer)) {
+    error = QStringLiteral("Could not encode large PNG fixture");
+    return false;
+  }
+
+  const auto previousSigpipe = std::signal(SIGPIPE, SIG_IGN);
+  const auto restoreSigpipe =
+      qScopeGuard([&] { std::signal(SIGPIPE, previousSigpipe); });
+
+  ClipboardTransferQueue queue(png);
+
+  // Concurrent PNG and BMP transfers must complete without deadlocking.
+  {
+    int pngPipe[2]{-1, -1};
+    int bmpPipe[2]{-1, -1};
+    if (!makePipe(pngPipe, error))
+      return false;
+    const auto closePngReader = qScopeGuard([&] { ::close(pngPipe[0]); });
+    if (!makePipe(bmpPipe, error)) {
+      ::close(pngPipe[1]);
+      return false;
+    }
+    const auto closeBmpReader = qScopeGuard([&] { ::close(bmpPipe[0]); });
+
+    queue.enqueue("image/png", pngPipe[1]);
+    queue.enqueue("image/bmp", bmpPipe[1]);
+    std::vector<QByteArray> outputs;
+    if (!drainPipes(queue, {pngPipe[0], bmpPipe[0]}, outputs, error))
+      return false;
+    if (outputs[0] != png) {
+      error = QStringLiteral("Concurrent large PNG transfer was corrupted");
+      return false;
+    }
+    if (outputs[1].size() <= 65536 ||
+        !verifyValidBmpPayload(outputs[1], large, error)) {
+      if (error.isEmpty())
+        error = QStringLiteral("Concurrent large BMP transfer was too small");
+      return false;
+    }
+  }
+
+  // Early reader close (EPIPE) must not crash or break subsequent transfers.
+  {
+    int brokenPipe[2]{-1, -1};
+    if (!makePipe(brokenPipe, error))
+      return false;
+    ::close(brokenPipe[0]);
+    queue.enqueue("image/bmp", brokenPipe[1]);
+    queue.startPending(std::chrono::steady_clock::now());
+    if (queue.hasActive()) {
+      error = QStringLiteral("Broken pipe transfer stayed active after EPIPE");
+      return false;
+    }
+  }
+
+  // A stalled receiver that never drains its pipe is pruned on timeout.
+  {
+    int stalledPipe[2]{-1, -1};
+    if (!makePipe(stalledPipe, error))
+      return false;
+    const auto closeStalledReader =
+        qScopeGuard([&] { ::close(stalledPipe[0]); });
+    const auto t0 = std::chrono::steady_clock::now();
+    queue.enqueue("image/bmp", stalledPipe[1]);
+    queue.startPending(t0);
+    if (!queue.hasActive()) {
+      error = QStringLiteral("Expected large BMP transfer to stay active while pipe is full");
+      return false;
+    }
+    queue.pruneStalled(t0 + std::chrono::seconds(11), std::chrono::seconds(10));
+    if (queue.hasActive()) {
+      error = QStringLiteral("Stalled clipboard transfer was not pruned");
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool runClipboardServerSubprocessCheck(QString &error) {
+  const QString omasnap = QDir(QCoreApplication::applicationDirPath())
+                              .filePath(QStringLiteral("omasnap"));
+  if (!QFileInfo::exists(omasnap))
+    return true;
+
+  QTemporaryDir emptyRuntime;
+  if (!emptyRuntime.isValid()) {
+    error = QStringLiteral("Could not create temporary runtime directory");
+    return false;
+  }
+
+  QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+  environment.remove(QStringLiteral("WAYLAND_DISPLAY"));
+  environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), emptyRuntime.path());
+
+  // With valid PNG input and no Wayland display, the helper signals fallback.
+  QImage pixel(2, 2, QImage::Format_RGB32);
+  pixel.fill(Qt::green);
+  QByteArray png;
+  QBuffer buffer(&png);
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(pixel, buffer)) {
+    error = QStringLiteral("Could not encode PNG for server subprocess check");
+    return false;
+  }
+
+  QProcess server;
+  server.setProcessEnvironment(environment);
+  server.start(omasnap, {QStringLiteral("--serve-clipboard")});
+  if (!server.waitForStarted(2000)) {
+    error = QStringLiteral("Could not start omasnap --serve-clipboard");
+    return false;
+  }
+  server.write(png);
+  server.closeWriteChannel();
+  if (!server.waitForFinished(5000) ||
+      server.exitStatus() != QProcess::NormalExit ||
+      server.exitCode() != kClipboardProtocolUnavailableExitCode) {
+    error = QStringLiteral(
+                "omasnap --serve-clipboard did not signal protocol unavailable "
+                "(exitCode=%1, stderr=%2)")
+                .arg(server.exitCode())
+                .arg(QString::fromUtf8(server.readAllStandardError()).trimmed());
+    return false;
+  }
+
+  // Empty stdin fails cleanly with exit code 1.
+  QProcess emptyInput;
+  emptyInput.setProcessEnvironment(environment);
+  emptyInput.start(omasnap, {QStringLiteral("--serve-clipboard")});
+  if (!emptyInput.waitForStarted(2000)) {
+    error = QStringLiteral("Could not start omasnap --serve-clipboard for empty input");
+    return false;
+  }
+  emptyInput.closeWriteChannel();
+  if (!emptyInput.waitForFinished(5000) ||
+      emptyInput.exitStatus() != QProcess::NormalExit ||
+      emptyInput.exitCode() != 1) {
+    error = QStringLiteral("omasnap --serve-clipboard accepted empty input");
     return false;
   }
   return true;
@@ -141,7 +578,10 @@ bool runClipboardSmoke(QString &error) {
   qunsetenv("OMASNAP_TEST_CLIPBOARD_READ_FAILURE");
 
   return runImageCheck(error) && runTextOnlyCheck(error) &&
-         runReadFailureCheck(error);
+         runReadFailureCheck(error) && runClipboardBmpEncodingCheck(error) &&
+         runClipboardOfferAndTransferCheck(error) &&
+         runClipboardLargeConcurrentTransferCheck(error) &&
+         runClipboardServerSubprocessCheck(error);
 }
 
 bool runClipboardSizeLimitSmoke(QString &error) {
