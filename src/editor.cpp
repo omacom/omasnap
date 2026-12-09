@@ -7087,8 +7087,11 @@ void CaptureEditor::returnToSelect() {
 }
 
 QRectF CaptureEditor::scrollPillRect() const {
+  // A handed-off region uses image-local coordinates. Only a live region can
+  // be passed to the scroll panel as a monitor rectangle.
   if (phase_ != Phase::Edit || !hasLiveScreen() || dragging_ ||
-      capturePending_ || busy_)
+      capturePending_ || busy_ ||
+      (handedImage_ && editedMode_ == CaptureMode::Region))
     return {};
   const QRectF image = editImageRect();
   if (image.isEmpty())

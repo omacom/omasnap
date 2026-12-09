@@ -734,6 +734,7 @@ bool runSmartSelectionSmoke(QApplication &application, QString &error) {
 /** Freehand selection lights only the outline and exports native pixels. */
 bool runFreehandCaptureSmoke(QString &error) {
   CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = QRect(0, 0, 800, 600);
   capture.monitor.scale = 2.0;
   capture.previewSize = capture.monitor.geometry.size();
@@ -772,6 +773,10 @@ bool runFreehandCaptureSmoke(QString &error) {
   QTest::mouseRelease(&editor, Qt::RightButton, Qt::NoModifier, {400, 360});
   if (!QTest::qWaitFor([&] { return editor.editingForTest(); }, 2000)) {
     error = QStringLiteral("The freehand capture did not enter the editor");
+    return false;
+  }
+  if (!editor.scrollPillRectForTest().isNull()) {
+    error = QStringLiteral("Freehand editor offers live scrolling from a cutout-local rectangle");
     return false;
   }
   const QImage expected = editor.renderCurrentOutput();
