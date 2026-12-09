@@ -14,7 +14,7 @@ From `CMakeLists.txt`, this is the entire list:
 | **LayerShellQt** | Layer-shell surfaces (the capture overlay and editor) |
 | **wayland-client** (pkg-config) | Raw protocol client code (`ext-image-copy-capture`, `ext-data-control-v1`, `zwlr_virtual_pointer_v1`) that LayerShellQt/QtWayland don't expose |
 | **libdeflate** (pkg-config) | Fast lossless PNG compression and CRCs for 8-bit screenshots; avoids seconds of Qt/zlib encoding before a 6K preview can appear |
-| **wayland-scanner** + protocol XML | Generates the C bindings for the above at build time; not a runtime dependency |
+| **wayland-scanner** + protocol XML (`wayland-protocols` ≥ 1.39) | Generates the C bindings for the above at build time; not a runtime dependency |
 
 That's it. No JSON library (Qt's `QJsonDocument` handles `hyprctl -j`
 output), no HTTP,

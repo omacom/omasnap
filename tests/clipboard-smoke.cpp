@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QPainter>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -223,6 +224,7 @@ bool runClipboardBmpEncodingCheck(QString &error) {
 
   QImage withAlpha(4, 3, QImage::Format_ARGB32);
   withAlpha.fill(QColor(10, 20, 30, 128));
+  withAlpha.setPixelColor(0, 0, QColor(0, 0, 0, 0));
   withAlpha.setPixelColor(2, 1, QColor(200, 100, 50, 255));
   QByteArray alphaPng;
   QBuffer alphaBuffer(&alphaPng);
@@ -231,9 +233,20 @@ bool runClipboardBmpEncodingCheck(QString &error) {
     error = QStringLiteral("Could not encode alpha PNG fixture");
     return false;
   }
+  QImage expectedAlphaFlat(withAlpha.size(), QImage::Format_RGB32);
+  expectedAlphaFlat.fill(Qt::white);
+  {
+    QPainter painter(&expectedAlphaFlat);
+    painter.drawImage(0, 0, withAlpha);
+  }
   const QByteArray alphaBmp = encodePngAsBmp(alphaPng);
-  if (!verifyValidBmpPayload(alphaBmp, withAlpha, error))
+  if (!verifyValidBmpPayload(alphaBmp, expectedAlphaFlat, error))
     return false;
+  const QImage decodedAlpha = QImage::fromData(alphaBmp, "BMP");
+  if (decodedAlpha.pixelColor(0, 0) != QColor(255, 255, 255)) {
+    error = QStringLiteral("Transparent pixel was not composited onto white");
+    return false;
+  }
 
   if (!encodePngAsBmp({}).isEmpty() ||
       !encodePngAsBmp(QByteArrayLiteral("not a png")).isEmpty()) {
@@ -452,6 +465,7 @@ bool runClipboardServerSubprocessCheck(QString &error) {
 
   QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
   environment.remove(QStringLiteral("WAYLAND_DISPLAY"));
+  environment.remove(QStringLiteral("WAYLAND_SOCKET"));
   environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), emptyRuntime.path());
 
   // With valid PNG input and no Wayland display, the helper signals fallback.

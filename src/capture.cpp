@@ -436,17 +436,14 @@ bool copyImageToWaylandClipboard(const QByteArray &png, QString &error) {
     return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
 
   const QString program = QCoreApplication::applicationFilePath();
-  QByteArray lastError;
   for (int attempt = 0; attempt < 2; ++attempt) {
     const ProcessResult served =
         runProcess(program, {QStringLiteral("--serve-clipboard")}, png, 5000);
     if (served.finished &&
         served.exitCode == kClipboardProtocolUnavailableExitCode)
       return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
-    if (!served.finished || served.exitCode != 0) {
-      lastError = served.error;
+    if (!served.finished || served.exitCode != 0)
       continue;
-    }
 
     const ProcessResult verified = runProcess(
         QStringLiteral("wl-paste"),
@@ -455,13 +452,9 @@ bool copyImageToWaylandClipboard(const QByteArray &png, QString &error) {
         {}, 5000);
     if (verified.finished && verified.exitCode == 0 && verified.output == png)
       return true;
-    lastError = verified.error;
-    if (lastError.isEmpty())
-      lastError = QByteArrayLiteral("clipboard verification did not match");
   }
-  error = QStringLiteral("Could not persist clipboard: %1")
-              .arg(QString::fromUtf8(lastError).trimmed());
-  return false;
+  // Never regress a PNG copy if the multi-format helper fails for any reason.
+  return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
 }
 
 QString runtimePath(const QString &name) {

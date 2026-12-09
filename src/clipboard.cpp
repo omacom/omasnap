@@ -7,6 +7,7 @@
 #include <QBuffer>
 #include <QImage>
 #include <QImageReader>
+#include <QPainter>
 
 #include <wayland-client.h>
 
@@ -216,8 +217,9 @@ void serveEventLoop(DataControlState &state) {
   std::vector<pollfd> pollFds;
 
   for (;;) {
+    const auto beforeStart = std::chrono::steady_clock::now();
+    state.transfers.startPending(beforeStart);
     const auto now = std::chrono::steady_clock::now();
-    state.transfers.startPending(now);
     state.transfers.pruneStalled(now, kTransferStallTimeout);
 
     if (state.cancelled) {
@@ -342,9 +344,18 @@ QByteArray encodePngAsBmp(const QByteArray &png) {
   if (image.isNull())
     return {};
 
+  QImage toSave = image;
+  if (image.hasAlphaChannel()) {
+    QImage flat(image.size(), QImage::Format_RGB32);
+    flat.fill(Qt::white);
+    QPainter painter(&flat);
+    painter.drawImage(0, 0, image);
+    toSave = flat;
+  }
+
   QByteArray bmp;
   QBuffer output(&bmp);
-  if (!output.open(QIODevice::WriteOnly) || !image.save(&output, "BMP"))
+  if (!output.open(QIODevice::WriteOnly) || !toSave.save(&output, "BMP"))
     return {};
   return bmp;
 }
@@ -416,13 +427,23 @@ void ClipboardTransferQueue::startPending(
     if (flags >= 0)
       static_cast<void>(::fcntl(request.fd, F_SETFL, flags | O_NONBLOCK));
 
+    const bool encodedBefore = bmpEncoded_;
     const QByteArray *payload = payloadForMime(request.mimeType);
+    const auto transferNow =
+        (!encodedBefore && bmpEncoded_)
+            ? std::max(now, std::chrono::steady_clock::now())
+            : now;
+    if (!encodedBefore && bmpEncoded_ && transferNow > now) {
+      const auto encodeElapsed = transferNow - now;
+      for (ActiveTransfer &active : active_)
+        active.lastProgress += encodeElapsed;
+    }
     if (!payload) {
       ::close(request.fd);
       continue;
     }
-    ActiveTransfer transfer{request.fd, payload, 0, now};
-    if (writeChunk(transfer, now) == WriteStatus::WouldBlock)
+    ActiveTransfer transfer{request.fd, payload, 0, transferNow};
+    if (writeChunk(transfer, transferNow) == WriteStatus::WouldBlock)
       active_.push_back(transfer);
     else
       ::close(transfer.fd);
