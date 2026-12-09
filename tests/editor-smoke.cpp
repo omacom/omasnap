@@ -4416,7 +4416,7 @@ bool runForeignSidecarChecks(QString &error) {
            Foreign{"truncated",
                    "{\"version\":1,\"index\":1,\"ops\":[{\"type\":\"annot"},
            Foreign{"empty", ""},
-           Foreign{"newer", "{\"version\":2,\"index\":0,\"ops\":[]}\n"}}) {
+           Foreign{"newer", "{\"version\":3,\"index\":0,\"ops\":[]}\n"}}) {
     const QString png =
         folder.filePath(QString::fromLatin1(damaged.name) + QStringLiteral(".png"));
     if (!image.save(png) || !writeBytes(operationLogPath(png), damaged.json)) {
@@ -6718,9 +6718,11 @@ bool runOpLogCapKeepsLeadingCrop(QApplication &application, QString &error) {
   application.processEvents();
 
   if (editor.operationLog().size() != 100 ||
-      editor.operationLog().constFirst().type != Operation::Type::Crop ||
-      editor.currentSelection() != crop) {
-    error = QStringLiteral("Op-log cap dropped the initial crop");
+      !editor.operationBase().has_value() ||
+      editor.operationBase()->selection != crop ||
+      editor.currentSelection() != crop ||
+      editor.annotationCountForTest() != 100) {
+    error = QStringLiteral("Op-log cap did not fold the initial crop cleanly");
     return false;
   }
 
@@ -6743,23 +6745,559 @@ bool runOpLogCapKeepsLeadingCrop(QApplication &application, QString &error) {
   }
   const QString logPath =
       QDir(directory.path()).filePath(QStringLiteral("capped.json"));
-  OperationLog persisted;
-  persisted.ops = editor.operationLog();
-  persisted.index = editor.operationIndex();
-  persisted.nextId = 101;
-  persisted.nextMarker = 101;
+  const OperationLog persisted = editor.currentOperationLogForTest();
   if (!saveOperationLog(logPath, persisted, error))
     return false;
   OperationLog reloaded;
   if (!loadOperationLog(logPath, reloaded, error))
     return false;
-  if (reloaded.ops.isEmpty() ||
-      reloaded.ops.constFirst().type != Operation::Type::Crop ||
-      reloaded.ops.constFirst().crop != crop) {
-    error = QStringLiteral("Persisted capped log lost the leading crop");
+  if (reloaded != persisted || !reloaded.base.has_value() ||
+      reloaded.base->selection != crop) {
+    error = QStringLiteral("Persisted capped log lost the folded crop base");
     return false;
   }
+
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, reloaded);
+  reopened.setSuppressSnapshots(true);
+  reopened.resize(800, 600);
+  reopened.show();
+  application.processEvents();
+  if (reopened.currentSelection() != crop ||
+      reopened.annotationCountForTest() != 100 ||
+      reopened.operationLog().size() != 100 ||
+      reopened.renderCurrentOutput() != exported) {
+    error = QStringLiteral("Reopening a folded log changed crop or layers");
+    return false;
+  }
+  reopened.close();
   editor.close();
+  return true;
+}
+
+/**
+ * Capping undo depth at 100 operations must fold older operations into a base
+ * state rather than dropping them: early redactions, annotations, crops,
+ * cuts (including inserted bands), and styling stay intact on canvas, export,
+ * undo/redo, and save/reload.
+ */
+bool runOpLogCapPreservesLayers(QApplication &application, QString &error) {
+  const QColor canvasBg(QStringLiteral("#182436"));
+  const QColor secretBand(QStringLiteral("#f020a0"));
+  auto makeFixture = [&](int width, int height, const QRect &secretRect) {
+    CaptureData capture;
+    capture.monitor.name = QStringLiteral("TEST");
+    capture.monitor.geometry = {0, 0, width, height};
+    capture.monitor.pixelSize = {width, height};
+    capture.monitor.scale = 1.0;
+    capture.source = QImage(width, height, QImage::Format_ARGB32_Premultiplied);
+    capture.source.fill(canvasBg);
+    {
+      QPainter painter(&capture.source);
+      painter.fillRect(secretRect, secretBand);
+    }
+    capture.previewSize = capture.source.size();
+    return capture;
+  };
+
+  auto makeRedaction = [](quint64 id, const QRectF &rect) {
+    Annotation redaction;
+    redaction.id = id;
+    redaction.kind = Annotation::Kind::Redaction;
+    redaction.redactionStyle = RedactionStyle::Solid;
+    redaction.color = QColor(QStringLiteral("#111111"));
+    redaction.start = rect.topLeft();
+    redaction.end = rect.bottomRight();
+    return redaction;
+  };
+
+  auto makeRect = [](quint64 id, const QRectF &rect) {
+    Annotation box;
+    box.id = id;
+    box.kind = Annotation::Kind::Rectangle;
+    box.color = QColor(QStringLiteral("#33cc66"));
+    box.size = 4.0;
+    box.start = rect.topLeft();
+    box.end = rect.bottomRight();
+    return box;
+  };
+
+  // 1. Step-1 solid redaction + step-2 rectangle followed by 105 more
+  //    annotations: all layers stay intact on canvas & export, undo stops at
+  //    the folded base after 100 steps, and redo restores the 100 steps.
+  {
+    const QRect secretRect(40, 40, 120, 60);
+    const CaptureData capture = makeFixture(800, 600, secretRect);
+
+    OperationLog seed;
+    Operation redactOp;
+    redactOp.type = Operation::Type::Annotate;
+    redactOp.annotations = {makeRedaction(1, QRectF(secretRect))};
+    seed.ops.push_back(redactOp);
+
+    Operation rectOp;
+    rectOp.type = Operation::Type::Annotate;
+    rectOp.annotations = {makeRect(2, QRectF(220, 40, 100, 60))};
+    seed.ops.push_back(rectOp);
+
+    seed.index = static_cast<int>(seed.ops.size());
+    seed.nextId = 3;
+    seed.nextMarker = 1;
+
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, seed);
+    editor.setSuppressSnapshots(true);
+    editor.resize(1000, 800);
+    editor.show();
+    application.processEvents();
+
+    QTest::keyClick(&editor, Qt::Key_C);
+    // Space markers on a 15x7 grid (44px apart) so each click lands on open
+    // canvas rather than grabbing a previously placed marker.
+    for (int step = 0; step < 105; ++step) {
+      const int col = step % 15;
+      const int row = step / 15;
+      const QPointF annotationPoint(80.0 + col * 44.0, 160.0 + row * 44.0);
+      const QPoint clickPoint =
+          editor.toScreenPointForTest(annotationPoint).toPoint();
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, clickPoint);
+    }
+    application.processEvents();
+
+    if (editor.operationLog().size() != 100 ||
+        !editor.operationBase().has_value()) {
+      error = QStringLiteral("Expected 100 undo ops with a folded base after "
+                             "107 annotations (got %1 ops)")
+                  .arg(editor.operationLog().size());
+      return false;
+    }
+    if (editor.annotationCountForTest() != 107) {
+      error = QStringLiteral("Op-log cap dropped annotations (%1 left of 107)")
+                  .arg(editor.annotationCountForTest());
+      return false;
+    }
+    const QVector<Annotation> &layers = editor.currentAnnotationsForTest();
+    const bool hasRedaction = std::ranges::any_of(
+        layers, [](const Annotation &a) { return a.id == 1; });
+    const bool hasRect = std::ranges::any_of(
+        layers, [](const Annotation &a) { return a.id == 2; });
+    if (!hasRedaction || !hasRect) {
+      error = QStringLiteral("Folded base lost early redaction or rectangle");
+      return false;
+    }
+
+    const QImage exported = editor.renderCurrentOutput();
+    if (exported.pixelColor(secretRect.center()) == secretBand) {
+      error = QStringLiteral("Step-1 redaction un-redacted after 105 edits");
+      return false;
+    }
+
+    // Undo past the 100-op cap: must undo the 100 recent ops and keep the
+    // 7 folded annotations (redaction + rectangle + 5 earliest markers).
+    for (int step = 0; step < 120; ++step)
+      QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    application.processEvents();
+
+    if (editor.operationIndex() != 0 ||
+        editor.annotationCountForTest() != 7) {
+      error = QStringLiteral("Undo past cap did not stop at folded base "
+                             "(index=%1, annotations=%2)")
+                  .arg(editor.operationIndex())
+                  .arg(editor.annotationCountForTest());
+      return false;
+    }
+    if (editor.renderCurrentOutput().pixelColor(secretRect.center()) ==
+        secretBand) {
+      error = QStringLiteral("Undo past cap un-redacted folded redaction");
+      return false;
+    }
+
+    // Redo all 100 steps back to full state.
+    for (int step = 0; step < 100; ++step)
+      QTest::keyClick(&editor, Qt::Key_Z,
+                      Qt::ControlModifier | Qt::ShiftModifier);
+    application.processEvents();
+
+    if (editor.operationIndex() != 100 ||
+        editor.annotationCountForTest() != 107 ||
+        editor.renderCurrentOutput() != exported) {
+      error = QStringLiteral("Redo after undo-to-base did not restore state");
+      return false;
+    }
+    editor.close();
+  }
+
+  // 2. Step-1 redaction + step-2 rectangle followed by 105 non-creation edits
+  //    (backdrop cycles, shadow toggles, canvas-boundary cycles, restyling)
+  //    plus deleting & undoing a folded layer.
+  {
+    const QRect secretRect(50, 50, 120, 60);
+    const CaptureData capture = makeFixture(600, 400, secretRect);
+
+    OperationLog seed;
+    Operation redactOp;
+    redactOp.type = Operation::Type::Annotate;
+    redactOp.annotations = {makeRedaction(1, QRectF(secretRect))};
+    seed.ops.push_back(redactOp);
+
+    Operation rectOp;
+    rectOp.type = Operation::Type::Annotate;
+    rectOp.annotations = {makeRect(2, QRectF(260, 80, 120, 80))};
+    seed.ops.push_back(rectOp);
+
+    seed.index = static_cast<int>(seed.ops.size());
+    seed.nextId = 3;
+    seed.nextMarker = 1;
+
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, seed);
+    editor.setSuppressSnapshots(true);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+
+    // Select the rectangle and restyle it, then run >100 backdrop/boundary ops.
+    const QPoint rectEdge =
+        editor.toScreenPointForTest(QPointF(260, 120)).toPoint();
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, rectEdge);
+    application.processEvents();
+    if (editor.selectedCountForTest() != 1) {
+      error = QStringLiteral("Could not select rectangle before restyling");
+      return false;
+    }
+    for (int step = 0; step < 5; ++step)
+      QTest::keyClick(&editor, Qt::Key_F);
+    for (int step = 0; step < 70; ++step)
+      QTest::keyClick(&editor, Qt::Key_B);
+    for (int step = 0; step < 30; ++step)
+      QTest::keyClick(&editor, Qt::Key_G);
+    // Cycle backdrop to Off so the exported image has no backdrop padding when
+    // checking exact pixel coordinates of the redaction.
+    for (int tries = 0;
+         tries < 10 && editor.renderCurrentOutput().size() != QSize(600, 400);
+         ++tries)
+      QTest::keyClick(&editor, Qt::Key_B);
+    application.processEvents();
+    if (editor.renderCurrentOutput().size() != QSize(600, 400)) {
+      error = QStringLiteral("Could not cycle backdrop back to Off");
+      return false;
+    }
+
+    if (editor.operationLog().size() != 100 ||
+        !editor.operationBase().has_value() ||
+        editor.annotationCountForTest() != 2) {
+      error = QStringLiteral("Non-creation edits past cap dropped early layers "
+                             "(ops=%1, annotations=%2)")
+                  .arg(editor.operationLog().size())
+                  .arg(editor.annotationCountForTest());
+      return false;
+    }
+    if (editor.renderCurrentOutput().pixelColor(secretRect.center()) ==
+        secretBand) {
+      error = QStringLiteral("Step-1 redaction un-redacted after backdrop/"
+                             "restyle edits");
+      return false;
+    }
+
+    // Delete the folded rectangle, then undo the delete: it must come back
+    // from opBase_.
+    const QPoint foldedRectEdge =
+        editor.toScreenPointForTest(QPointF(260, 120)).toPoint();
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, foldedRectEdge);
+    QTest::keyClick(&editor, Qt::Key_Delete);
+    application.processEvents();
+    if (editor.annotationCountForTest() != 1) {
+      error = QStringLiteral("Deleting a folded annotation failed");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    application.processEvents();
+    if (editor.annotationCountForTest() != 2) {
+      error = QStringLiteral("Undoing delete of a folded annotation failed");
+      return false;
+    }
+    editor.close();
+  }
+
+  // 3. Crop + redaction + rectangle + removeBand cut + insertBand cut folded
+  //    past the 100-op cap, post-fold cut undo/redo, and save/reload roundtrip.
+  {
+    // Secret band spans full width at y in [220, 260).
+    const QRect secretRect(0, 220, 600, 40);
+    const CaptureData capture = makeFixture(600, 400, secretRect);
+
+    const QRectF initialCrop(40, 20, 480, 340);
+    OperationLog seed;
+    Operation cropOp;
+    cropOp.type = Operation::Type::Crop;
+    cropOp.crop = initialCrop;
+    seed.ops.push_back(cropOp);
+
+    // In cropped space (origin at (40, 20)), the secret band sits at
+    // y in [200, 240). Cover x in [40, 140), y in [200, 240).
+    Operation redactOp;
+    redactOp.type = Operation::Type::Annotate;
+    redactOp.annotations = {makeRedaction(1, QRectF(40, 200, 100, 40))};
+    seed.ops.push_back(redactOp);
+
+    Operation rectOp;
+    rectOp.type = Operation::Type::Annotate;
+    rectOp.annotations = {makeRect(2, QRectF(260, 200, 80, 40))};
+    seed.ops.push_back(rectOp);
+
+    seed.index = static_cast<int>(seed.ops.size());
+    seed.nextId = 3;
+    seed.nextMarker = 1;
+
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, seed);
+    editor.setSuppressSnapshots(true);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+
+    // Remove horizontal band [60, 100) (40px above the redaction):
+    // composed source becomes 600x360, selection becomes 480x300, and the
+    // redaction & secret band shift up by 40px to y in [160, 200).
+    CutOp removeCut;
+    removeCut.orientation = Qt::Horizontal;
+    removeCut.sourceStart = 80;
+    removeCut.sourceEnd = 120;
+    removeCut.logicalStart = 60;
+    removeCut.logicalEnd = 100;
+    removeCut.insert = false;
+    editor.applyCutForTest(removeCut);
+
+    // Insert vertical transparent band [200, 250) (50px right of redaction):
+    // composed source becomes 650x360, selection becomes 530x300, and the
+    // rectangle shifts right by 50px while the redaction stays at x in [40,140).
+    CutOp insertCut;
+    insertCut.orientation = Qt::Vertical;
+    insertCut.sourceStart = 240;
+    insertCut.sourceEnd = 290;
+    insertCut.logicalStart = 200;
+    insertCut.logicalEnd = 250;
+    insertCut.insert = true;
+    editor.applyCutForTest(insertCut);
+    application.processEvents();
+
+    // Commit >100 more ops (10 spaced markers + 95 backdrop cycles ending with
+    // Off) so crop, redaction, rect, removeCut, and insertCut are all folded
+    // into opBase_.
+    QTest::keyClick(&editor, Qt::Key_C);
+    for (int step = 0; step < 10; ++step) {
+      const QPoint markerPoint =
+          editor.toScreenPointForTest(QPointF(60.0 + step * 44.0, 50.0))
+              .toPoint();
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, markerPoint);
+    }
+    for (int step = 0; step < 95; ++step)
+      QTest::keyClick(&editor, Qt::Key_B);
+    for (int tries = 0;
+         tries < 10 && editor.renderCurrentOutput().size() != QSize(530, 300);
+         ++tries)
+      QTest::keyClick(&editor, Qt::Key_B);
+    application.processEvents();
+    if (editor.renderCurrentOutput().size() != QSize(530, 300)) {
+      error = QStringLiteral("Could not cycle backdrop back to Off (crop/cut)");
+      return false;
+    }
+
+    const QRectF expectedSelection(40, 20, 530, 300);
+    if (editor.operationLog().size() != 100 ||
+        !editor.operationBase().has_value() ||
+        editor.operationBase()->cuts.size() != 2 ||
+        editor.currentSelection() != expectedSelection ||
+        editor.composedSourceForTest().size() != QSize(650, 360) ||
+        editor.annotationCountForTest() != 12) {
+      error = QStringLiteral("Folded crop/cut state mismatch (ops=%1, "
+                             "cuts=%2, src=%3x%4, annotations=%5)")
+                  .arg(editor.operationLog().size())
+                  .arg(editor.operationBase()
+                           ? editor.operationBase()->cuts.size()
+                           : -1)
+                  .arg(editor.composedSourceForTest().width())
+                  .arg(editor.composedSourceForTest().height())
+                  .arg(editor.annotationCountForTest());
+      return false;
+    }
+
+    // Verify the inserted vertical transparent gap is still transparent on the
+    // composed source, and the shifted redaction still covers the secret band
+    // on export (while an unredacted spot on the same band still shows it).
+    if (editor.composedSourceForTest().pixelColor(265, 100).alpha() != 0) {
+      error = QStringLiteral("Folded insert-band cut lost its transparent gap");
+      return false;
+    }
+    const QImage exported = editor.renderCurrentOutput();
+    if (exported.size() != QSize(530, 300)) {
+      error = QStringLiteral("Folded crop/cut export size wrong (%1x%2)")
+                  .arg(exported.width())
+                  .arg(exported.height());
+      return false;
+    }
+    if (exported.pixelColor(90, 180) == secretBand) {
+      error = QStringLiteral("Folded redaction after cuts un-redacted");
+      return false;
+    }
+    if (exported.pixelColor(10, 180) != secretBand) {
+      error = QStringLiteral("Shifted secret band pixel not at expected y=180");
+      return false;
+    }
+
+    // Apply one more post-fold insert cut, verify undo & redo across it.
+    CutOp postFoldInsert;
+    postFoldInsert.orientation = Qt::Horizontal;
+    postFoldInsert.sourceStart = 20;
+    postFoldInsert.sourceEnd = 40;
+    postFoldInsert.logicalStart = 0;
+    postFoldInsert.logicalEnd = 20;
+    postFoldInsert.insert = true;
+    editor.applyCutForTest(postFoldInsert);
+    application.processEvents();
+    if (editor.composedSourceForTest().size() != QSize(650, 380) ||
+        editor.currentSelection() != QRectF(40, 20, 530, 320)) {
+      error = QStringLiteral("Post-fold insert cut did not compose over base");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    application.processEvents();
+    if (editor.composedSourceForTest().size() != QSize(650, 360) ||
+        editor.currentSelection() != expectedSelection) {
+      error = QStringLiteral("Undo of post-fold cut did not restore base cuts");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z,
+                    Qt::ControlModifier | Qt::ShiftModifier);
+    application.processEvents();
+    if (editor.composedSourceForTest().size() != QSize(650, 380) ||
+        editor.currentSelection() != QRectF(40, 20, 530, 320)) {
+      error = QStringLiteral("Redo of post-fold cut failed");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    application.processEvents();
+
+    // Save and reload the folded log (with cuts, crop, and layers in base).
+    QTemporaryDir directory;
+    if (!directory.isValid()) {
+      error = QStringLiteral("Could not create temp dir for folded log test");
+      return false;
+    }
+    const QString logPath =
+        QDir(directory.path()).filePath(QStringLiteral("folded.json"));
+    const OperationLog persisted = editor.currentOperationLogForTest();
+    if (!saveOperationLog(logPath, persisted, error))
+      return false;
+    {
+      QFile rawFile(logPath);
+      if (!rawFile.open(QIODevice::ReadOnly)) {
+        error = QStringLiteral("Could not read saved folded log JSON");
+        return false;
+      }
+      const QJsonObject raw =
+          QJsonDocument::fromJson(rawFile.readAll()).object();
+      if (raw.value(QStringLiteral("version")).toInt() != 2 ||
+          !raw.value(QStringLiteral("base")).isObject()) {
+        error = QStringLiteral("Folded log must save version 2 with base");
+        return false;
+      }
+    }
+    OperationLog reloaded;
+    if (!loadOperationLog(logPath, reloaded, error))
+      return false;
+    if (reloaded != persisted) {
+      error = QStringLiteral("Folded OperationLog did not round-trip cleanly");
+      return false;
+    }
+    // Verify corrupt "base" payloads are rejected cleanly.
+    const QString badBasePath =
+        QDir(directory.path()).filePath(QStringLiteral("bad-base.json"));
+    const QList<QByteArray> badPayloads{
+        QByteArrayLiteral(R"({"version":2,"base":"not-an-object","ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"selection":[1,2]},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"selection":[1,2,"x",4]},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"background":"bogus"},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"annotations":"bad"},"ops":[]})"),
+    };
+    for (const QByteArray &bad : badPayloads) {
+      QFile badFile(badBasePath);
+      if (!badFile.open(QIODevice::WriteOnly) ||
+          badFile.write(bad) != bad.size()) {
+        error = QStringLiteral("Could not write corrupt base fixture");
+        return false;
+      }
+      badFile.close();
+      OperationLog badLoaded;
+      QString badError;
+      if (loadOperationLog(badBasePath, badLoaded, badError)) {
+        error = QStringLiteral("Corrupt base JSON was accepted: %1")
+                    .arg(QString::fromUtf8(bad));
+        return false;
+      }
+    }
+
+    CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, reloaded);
+    reopened.setSuppressSnapshots(true);
+    reopened.resize(800, 600);
+    reopened.show();
+    application.processEvents();
+
+    if (reopened.operationLog().size() != 100 ||
+        reopened.operationIndex() != persisted.index ||
+        reopened.currentSelection() != expectedSelection ||
+        reopened.composedSourceForTest() != editor.composedSourceForTest() ||
+        reopened.currentAnnotationsForTest() !=
+            editor.currentAnnotationsForTest() ||
+        reopened.renderCurrentOutput() != exported) {
+      error = QStringLiteral("Reopened folded log did not match original state");
+      return false;
+    }
+
+    // Undo past the cap on the reopened editor: stops cleanly at base.
+    for (int step = 0; step < 120; ++step)
+      QTest::keyClick(&reopened, Qt::Key_Z, Qt::ControlModifier);
+    application.processEvents();
+    if (reopened.operationIndex() != 0 ||
+        reopened.currentSelection() != expectedSelection ||
+        reopened.composedSourceForTest().size() != QSize(650, 360) ||
+        reopened.renderCurrentOutput().pixelColor(90, 180) == secretBand) {
+      error = QStringLiteral("Undo past cap on reopened editor lost base state");
+      return false;
+    }
+
+    // Also verify restoreOperationLog() loads folded base cleanly.
+    CaptureEditor restored(capture, CaptureEditor::CaptureMode::File);
+    restored.setSuppressSnapshots(true);
+    restored.resize(800, 600);
+    restored.show();
+    application.processEvents();
+    if (!restored.restoreOperationLog(logPath, error) ||
+        restored.currentSelection() != expectedSelection ||
+        restored.renderCurrentOutput() != exported) {
+      if (error.isEmpty())
+        error = QStringLiteral("restoreOperationLog did not restore folded base");
+      return false;
+    }
+
+    // Returning to Select mode clears the folded base cleanly.
+    restored.returnToSelectForTest();
+    application.processEvents();
+    if (restored.operationBase().has_value()) {
+      error = QStringLiteral("returnToSelect did not clear folded opBase_");
+      return false;
+    }
+
+    restored.close();
+    reopened.close();
+    editor.close();
+  }
+
   return true;
 }
 
@@ -13258,6 +13796,10 @@ int main(int argc, char **argv) {
   if (!runOpLogCapKeepsLeadingCrop(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 84;
+  }
+  if (!runOpLogCapPreservesLayers(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 237;
   }
   if (!runCropDragKeepsContentStill(application, snapshotError) ||
       !runCropKeepsAnnotationsAnchored(application, snapshotError)) {

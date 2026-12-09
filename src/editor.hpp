@@ -132,6 +132,12 @@ public:
   }
   [[nodiscard]] const QVector<Operation> &operationLog() const { return ops_; }
   [[nodiscard]] int operationIndex() const { return opIndex_; }
+  [[nodiscard]] const std::optional<OperationBase> &operationBase() const {
+    return opBase_;
+  }
+  [[nodiscard]] OperationLog currentOperationLogForTest() const {
+    return currentOperationLog();
+  }
   [[nodiscard]] QString workingSourcePath() const { return snapshotPath_; }
   [[nodiscard]] QString workingLogPath() const;
   bool restoreOperationLog(const QString &path, QString &error);
@@ -941,6 +947,7 @@ private:
   QFutureWatcher<PinResult> pinWatcher_;
   bool pinPending_ = false;
   QVector<Annotation> annotations_;
+  std::optional<OperationBase> opBase_;
   QVector<Operation> ops_;
   int opIndex_ = 0;
   quint64 nextAnnotationId_ = 1;

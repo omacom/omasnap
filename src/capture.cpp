@@ -2467,6 +2467,127 @@ bool annotationFromJson(const QJsonObject &object, Annotation &annotation,
   return true;
 }
 
+void writeCutOpFields(QJsonObject &object, const CutOp &cut) {
+  object.insert(QStringLiteral("orientation"),
+                cut.orientation == Qt::Horizontal
+                    ? QStringLiteral("horizontal")
+                    : QStringLiteral("vertical"));
+  object.insert(QStringLiteral("sourceStart"), cut.sourceStart);
+  object.insert(QStringLiteral("sourceEnd"), cut.sourceEnd);
+  object.insert(QStringLiteral("logicalStart"), cut.logicalStart);
+  object.insert(QStringLiteral("logicalEnd"), cut.logicalEnd);
+  if (cut.insert)
+    object.insert(QStringLiteral("insert"), true);
+}
+
+void readCutOpFields(const QJsonObject &object, CutOp &cut) {
+  const QString orientation =
+      object.value(QStringLiteral("orientation")).toString();
+  cut.orientation = orientation == QStringLiteral("vertical")
+                        ? Qt::Vertical
+                        : Qt::Horizontal;
+  cut.sourceStart = object.value(QStringLiteral("sourceStart")).toInt();
+  cut.sourceEnd = object.value(QStringLiteral("sourceEnd")).toInt();
+  cut.logicalStart = object.value(QStringLiteral("logicalStart")).toInt();
+  cut.logicalEnd = object.value(QStringLiteral("logicalEnd")).toInt();
+  cut.insert = object.value(QStringLiteral("insert")).toBool();
+}
+
+QJsonObject operationBaseToJson(const OperationBase &base) {
+  QJsonObject object;
+  if (!base.selection.isEmpty())
+    object.insert(QStringLiteral("selection"), rectArray(base.selection));
+  object.insert(QStringLiteral("background"),
+                backgroundStyleName(base.background));
+  object.insert(QStringLiteral("shadow"), base.imageShadow);
+  object.insert(QStringLiteral("canvasBoundary"),
+                canvasBoundaryModeName(base.canvasBoundary));
+  QJsonArray annotations;
+  for (const Annotation &annotation : base.annotations)
+    annotations.push_back(annotationToJson(annotation));
+  object.insert(QStringLiteral("annotations"), annotations);
+  if (!base.cuts.isEmpty()) {
+    QJsonArray cuts;
+    for (const CutOp &cut : base.cuts) {
+      QJsonObject cutObject;
+      writeCutOpFields(cutObject, cut);
+      cuts.push_back(cutObject);
+    }
+    object.insert(QStringLiteral("cuts"), cuts);
+  }
+  return object;
+}
+
+bool operationBaseFromJson(const QJsonObject &object, OperationBase &base,
+                           QString &error) {
+  base = OperationBase{};
+  if (object.contains(QStringLiteral("selection"))) {
+    const QJsonValue selectionValue = object.value(QStringLiteral("selection"));
+    const QJsonArray array = selectionValue.toArray();
+    if (!selectionValue.isArray() || array.size() != 4 ||
+        !array[0].isDouble() || !array[1].isDouble() || !array[2].isDouble() ||
+        !array[3].isDouble()) {
+      error = QStringLiteral("Operation log base has an invalid selection");
+      return false;
+    }
+    base.selection = rectFromArray(selectionValue);
+  }
+  if (object.contains(QStringLiteral("background"))) {
+    if (!backgroundStyleFromName(
+            object.value(QStringLiteral("background")).toString(),
+            base.background)) {
+      error =
+          QStringLiteral("Operation log base has an unknown background style");
+      return false;
+    }
+  }
+  base.imageShadow = object.value(QStringLiteral("shadow")).toBool(true);
+  if (object.contains(QStringLiteral("canvasBoundary"))) {
+    if (!canvasBoundaryModeFromName(
+            object.value(QStringLiteral("canvasBoundary")).toString(),
+            base.canvasBoundary)) {
+      error =
+          QStringLiteral("Operation log base has an unknown canvas boundary");
+      return false;
+    }
+  }
+  if (object.contains(QStringLiteral("annotations"))) {
+    const QJsonValue annotationsValue =
+        object.value(QStringLiteral("annotations"));
+    if (!annotationsValue.isArray()) {
+      error = QStringLiteral("Operation log base has invalid annotations");
+      return false;
+    }
+    for (const QJsonValue value : annotationsValue.toArray()) {
+      if (!value.isObject()) {
+        error = QStringLiteral("Operation log base has an invalid annotation");
+        return false;
+      }
+      Annotation annotation;
+      if (!annotationFromJson(value.toObject(), annotation, error))
+        return false;
+      base.annotations.push_back(std::move(annotation));
+    }
+  }
+  if (object.contains(QStringLiteral("cuts"))) {
+    const QJsonValue cutsValue = object.value(QStringLiteral("cuts"));
+    if (!cutsValue.isArray()) {
+      error = QStringLiteral("Operation log base has invalid cuts");
+      return false;
+    }
+    for (const QJsonValue value : cutsValue.toArray()) {
+      if (!value.isObject()) {
+        error = QStringLiteral("Operation log base has an invalid cut");
+        return false;
+      }
+      CutOp cut;
+      readCutOpFields(value.toObject(), cut);
+      base.cuts.push_back(cut);
+    }
+  }
+  return true;
+}
+
 QJsonObject operationToJson(const Operation &operation) {
   QJsonObject object;
   switch (operation.type) {
@@ -2509,16 +2630,7 @@ QJsonObject operationToJson(const Operation &operation) {
   }
   case Operation::Type::Cut:
     object.insert(QStringLiteral("type"), QStringLiteral("cut"));
-    object.insert(QStringLiteral("orientation"),
-                  operation.cut.orientation == Qt::Horizontal
-                      ? QStringLiteral("horizontal")
-                      : QStringLiteral("vertical"));
-    object.insert(QStringLiteral("sourceStart"), operation.cut.sourceStart);
-    object.insert(QStringLiteral("sourceEnd"), operation.cut.sourceEnd);
-    object.insert(QStringLiteral("logicalStart"), operation.cut.logicalStart);
-    object.insert(QStringLiteral("logicalEnd"), operation.cut.logicalEnd);
-    if (operation.cut.insert)
-      object.insert(QStringLiteral("insert"), true);
+    writeCutOpFields(object, operation.cut);
     break;
   }
   return object;
@@ -2580,19 +2692,7 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
   }
   if (type == QStringLiteral("cut")) {
     operation.type = Operation::Type::Cut;
-    const QString orientation =
-        object.value(QStringLiteral("orientation")).toString();
-    operation.cut.orientation = orientation == QStringLiteral("vertical")
-                                    ? Qt::Vertical
-                                    : Qt::Horizontal;
-    operation.cut.sourceStart =
-        object.value(QStringLiteral("sourceStart")).toInt();
-    operation.cut.sourceEnd = object.value(QStringLiteral("sourceEnd")).toInt();
-    operation.cut.logicalStart =
-        object.value(QStringLiteral("logicalStart")).toInt();
-    operation.cut.logicalEnd =
-        object.value(QStringLiteral("logicalEnd")).toInt();
-    operation.cut.insert = object.value(QStringLiteral("insert")).toBool();
+    readCutOpFields(object, operation.cut);
     return true;
   }
   error = QStringLiteral("Operation log has an unknown operation type");
@@ -2611,7 +2711,7 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
   for (const Operation &operation : log.ops)
     ops.push_back(operationToJson(operation));
   QJsonObject root;
-  root.insert(QStringLiteral("version"), 1);
+  root.insert(QStringLiteral("version"), log.base ? 2 : 1);
   root.insert(QStringLiteral("index"), log.index);
   root.insert(QStringLiteral("nextId"), QString::number(log.nextId));
   root.insert(QStringLiteral("nextMarker"), log.nextMarker);
@@ -2623,6 +2723,8 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
     root.insert(QStringLiteral("previewWidth"), log.previewSize.width());
     root.insert(QStringLiteral("previewHeight"), log.previewSize.height());
   }
+  if (log.base)
+    root.insert(QStringLiteral("base"), operationBaseToJson(*log.base));
   root.insert(QStringLiteral("ops"), ops);
 
   QSaveFile file(path);
@@ -2669,7 +2771,8 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
     return false;
   }
   const QJsonObject root = document.object();
-  if (root.value(QStringLiteral("version")).toInt() != 1 ||
+  const int version = root.value(QStringLiteral("version")).toInt();
+  if ((version != 1 && version != 2) ||
       !root.value(QStringLiteral("ops")).isArray()) {
     error = QStringLiteral("Unsupported operation log version");
     // Every log omasnap writes has a numeric version and an ops array; an
@@ -2694,6 +2797,17 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
     loaded.nextId = 1;
   if (loaded.nextMarker < 1)
     loaded.nextMarker = 1;
+  if (root.contains(QStringLiteral("base"))) {
+    const QJsonValue baseValue = root.value(QStringLiteral("base"));
+    if (!baseValue.isObject()) {
+      error = QStringLiteral("Operation log has an invalid base state");
+      return false;
+    }
+    OperationBase base;
+    if (!operationBaseFromJson(baseValue.toObject(), base, error))
+      return false;
+    loaded.base = std::move(base);
+  }
   for (const QJsonValue value : root.value(QStringLiteral("ops")).toArray()) {
     Operation operation;
     if (!operationFromJson(value.toObject(), operation, error))
