@@ -11,6 +11,7 @@
 
 #include <QElapsedTimer>
 #include <QFutureWatcher>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPixmap>
 #include <QPointer>
@@ -601,6 +602,7 @@ private:
                   const QString &status);
   /// Leaves the select phase with a drawn region: edit it, or scroll it.
   void commitRegion(const QRectF &region, const QString &editStatus);
+  void finishLasso(const QPointF &position);
   /// Whether there is a live screen behind this capture to re-select from
   /// (not a file, clipboard image or stitched result).
   [[nodiscard]] bool hasLiveScreen() const;
@@ -792,6 +794,8 @@ private:
   // existing layers; replaying the op log reconstructs it exactly.
   QRectF canvasRect_;
   QPointF dragStart_;
+  // A move-only path still records that the right button started a trace.
+  QPainterPath lassoPath_;
   QRectF originalSelection_;
   /// Source frame at crop press, anchoring pointer mapping and live painting.
   QRectF cropDragImageRect_;
@@ -926,6 +930,7 @@ private:
     QString error;
   };
   QFutureWatcher<CaptureJob> captureWatcher_;
+  QFutureWatcher<QImage> lassoWatcher_;
   bool capturePending_ = false;
   bool captureStarted_ = false;
   bool firstPaintReported_ = false;
