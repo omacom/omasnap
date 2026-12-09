@@ -4416,7 +4416,7 @@ bool runForeignSidecarChecks(QString &error) {
            Foreign{"truncated",
                    "{\"version\":1,\"index\":1,\"ops\":[{\"type\":\"annot"},
            Foreign{"empty", ""},
-           Foreign{"newer", "{\"version\":2,\"index\":0,\"ops\":[]}\n"}}) {
+           Foreign{"newer", "{\"version\":3,\"index\":0,\"ops\":[]}\n"}}) {
     const QString png =
         folder.filePath(QString::fromLatin1(damaged.name) + QStringLiteral(".png"));
     if (!image.save(png) || !writeBytes(operationLogPath(png), damaged.json)) {
@@ -6973,9 +6973,15 @@ bool runOpLogCapPreservesLayers(QApplication &application, QString &error) {
       QTest::keyClick(&editor, Qt::Key_G);
     // Cycle backdrop to Off so the exported image has no backdrop padding when
     // checking exact pixel coordinates of the redaction.
-    while (editor.renderCurrentOutput().size() != QSize(600, 400))
+    for (int tries = 0;
+         tries < 10 && editor.renderCurrentOutput().size() != QSize(600, 400);
+         ++tries)
       QTest::keyClick(&editor, Qt::Key_B);
     application.processEvents();
+    if (editor.renderCurrentOutput().size() != QSize(600, 400)) {
+      error = QStringLiteral("Could not cycle backdrop back to Off");
+      return false;
+    }
 
     if (editor.operationLog().size() != 100 ||
         !editor.operationBase().has_value() ||
@@ -7087,9 +7093,15 @@ bool runOpLogCapPreservesLayers(QApplication &application, QString &error) {
     }
     for (int step = 0; step < 95; ++step)
       QTest::keyClick(&editor, Qt::Key_B);
-    while (editor.renderCurrentOutput().size() != QSize(530, 300))
+    for (int tries = 0;
+         tries < 10 && editor.renderCurrentOutput().size() != QSize(530, 300);
+         ++tries)
       QTest::keyClick(&editor, Qt::Key_B);
     application.processEvents();
+    if (editor.renderCurrentOutput().size() != QSize(530, 300)) {
+      error = QStringLiteral("Could not cycle backdrop back to Off (crop/cut)");
+      return false;
+    }
 
     const QRectF expectedSelection(40, 20, 530, 300);
     if (editor.operationLog().size() != 100 ||
@@ -7177,12 +7189,56 @@ bool runOpLogCapPreservesLayers(QApplication &application, QString &error) {
     const OperationLog persisted = editor.currentOperationLogForTest();
     if (!saveOperationLog(logPath, persisted, error))
       return false;
+    {
+      QFile rawFile(logPath);
+      if (!rawFile.open(QIODevice::ReadOnly)) {
+        error = QStringLiteral("Could not read saved folded log JSON");
+        return false;
+      }
+      const QJsonObject raw =
+          QJsonDocument::fromJson(rawFile.readAll()).object();
+      if (raw.value(QStringLiteral("version")).toInt() != 2 ||
+          !raw.value(QStringLiteral("base")).isObject()) {
+        error = QStringLiteral("Folded log must save version 2 with base");
+        return false;
+      }
+    }
     OperationLog reloaded;
     if (!loadOperationLog(logPath, reloaded, error))
       return false;
     if (reloaded != persisted) {
       error = QStringLiteral("Folded OperationLog did not round-trip cleanly");
       return false;
+    }
+    // Verify corrupt "base" payloads are rejected cleanly.
+    const QString badBasePath =
+        QDir(directory.path()).filePath(QStringLiteral("bad-base.json"));
+    const QList<QByteArray> badPayloads{
+        QByteArrayLiteral(R"({"version":2,"base":"not-an-object","ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"selection":[1,2]},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"selection":[1,2,"x",4]},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"background":"bogus"},"ops":[]})"),
+        QByteArrayLiteral(
+            R"({"version":2,"base":{"annotations":"bad"},"ops":[]})"),
+    };
+    for (const QByteArray &bad : badPayloads) {
+      QFile badFile(badBasePath);
+      if (!badFile.open(QIODevice::WriteOnly) ||
+          badFile.write(bad) != bad.size()) {
+        error = QStringLiteral("Could not write corrupt base fixture");
+        return false;
+      }
+      badFile.close();
+      OperationLog badLoaded;
+      QString badError;
+      if (loadOperationLog(badBasePath, badLoaded, badError)) {
+        error = QStringLiteral("Corrupt base JSON was accepted: %1")
+                    .arg(QString::fromUtf8(bad));
+        return false;
+      }
     }
 
     CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
@@ -7226,6 +7282,14 @@ bool runOpLogCapPreservesLayers(QApplication &application, QString &error) {
         restored.renderCurrentOutput() != exported) {
       if (error.isEmpty())
         error = QStringLiteral("restoreOperationLog did not restore folded base");
+      return false;
+    }
+
+    // Returning to Select mode clears the folded base cleanly.
+    restored.returnToSelectForTest();
+    application.processEvents();
+    if (restored.operationBase().has_value()) {
+      error = QStringLiteral("returnToSelect did not clear folded opBase_");
       return false;
     }
 

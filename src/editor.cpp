@@ -3234,18 +3234,13 @@ void CaptureEditor::cycleBackground() {
 }
 
 void CaptureEditor::seedConfiguredBackground(BackgroundStyle style) {
-  if (style == BackgroundStyle::None)
+  if (style == BackgroundStyle::None || opBase_)
     return;
-  if (opBase_) {
-    if (opBase_->background == BackgroundStyle::None)
-      opBase_->background = style;
-  } else {
-    Operation op;
-    op.type = Operation::Type::Background;
-    op.background = style;
-    ops_.insert(ops_.cbegin(), std::move(op));
-    ++opIndex_;
-  }
+  Operation op;
+  op.type = Operation::Type::Background;
+  op.background = style;
+  ops_.insert(ops_.cbegin(), std::move(op));
+  ++opIndex_;
   if (phase_ == Phase::Select)
     backgroundStyle_ = style;
   else

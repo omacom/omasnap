@@ -2522,11 +2522,15 @@ bool operationBaseFromJson(const QJsonObject &object, OperationBase &base,
                            QString &error) {
   base = OperationBase{};
   if (object.contains(QStringLiteral("selection"))) {
-    if (!object.value(QStringLiteral("selection")).isArray()) {
+    const QJsonValue selectionValue = object.value(QStringLiteral("selection"));
+    const QJsonArray array = selectionValue.toArray();
+    if (!selectionValue.isArray() || array.size() != 4 ||
+        !array[0].isDouble() || !array[1].isDouble() || !array[2].isDouble() ||
+        !array[3].isDouble()) {
       error = QStringLiteral("Operation log base has an invalid selection");
       return false;
     }
-    base.selection = rectFromArray(object.value(QStringLiteral("selection")));
+    base.selection = rectFromArray(selectionValue);
   }
   if (object.contains(QStringLiteral("background"))) {
     if (!backgroundStyleFromName(
@@ -2707,7 +2711,7 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
   for (const Operation &operation : log.ops)
     ops.push_back(operationToJson(operation));
   QJsonObject root;
-  root.insert(QStringLiteral("version"), 1);
+  root.insert(QStringLiteral("version"), log.base ? 2 : 1);
   root.insert(QStringLiteral("index"), log.index);
   root.insert(QStringLiteral("nextId"), QString::number(log.nextId));
   root.insert(QStringLiteral("nextMarker"), log.nextMarker);
@@ -2767,7 +2771,8 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
     return false;
   }
   const QJsonObject root = document.object();
-  if (root.value(QStringLiteral("version")).toInt() != 1 ||
+  const int version = root.value(QStringLiteral("version")).toInt();
+  if ((version != 1 && version != 2) ||
       !root.value(QStringLiteral("ops")).isArray()) {
     error = QStringLiteral("Unsupported operation log version");
     // Every log omasnap writes has a numeric version and an ops array; an
