@@ -80,8 +80,9 @@ preview keeps it on screen.
   a private `/tmp/omasnap-<UID>/`): the original source image plus a sidecar JSON
   operation log. Undo still works after a crash or `--file` reopen. Saving and
   copying write a normal flattened PNG to the clipboard or `~/Pictures/Screenshots`.
-- Verified PNG clipboard output through `wl-copy`/`wl-paste`, plus timestamped files
-  under `~/Pictures/Screenshots` by default.
+- Verified multi-format clipboard output (`image/png` and lazily encoded `image/bmp`
+  for RDP/DIB consumers via `ext-data-control-v1`, verified with `wl-paste`), plus
+  timestamped files under `~/Pictures/Screenshots` by default.
 - Open an image already on the clipboard directly in the annotation editor.
 - An opt-in recents shelf: press `Space` in the select overlay to stack small cards
   of the last five captures along the right edge; hover to fan them out, click one
@@ -575,8 +576,10 @@ Automatic expiry compacts the stack without transferring keyboard focus.
 | Wheel | Keep the fixed preview size |
 | Close button, `X` / `Super+W` while focused, `Esc`, middle-click | Close and focus the next pin |
 
-Image and path copying use `wl-copy` rather than `QClipboard`, so clipboard data remains
-available after the pin is closed. Copying a temporary capture's path or showing
+Image copying serves `image/png` and lazily encoded `image/bmp` through a detached
+`ext-data-control-v1` helper (falling back to `wl-copy`), and path copying uses
+`wl-copy` rather than `QClipboard`, so clipboard data remains available after the pin
+is closed. Copying a temporary capture's path or showing
 it in its folder first saves its PNG in the configured screenshots directory.
 Both actions reuse that file;
 closing or expiring the preview leaves the saved copy available. A pin opened from
