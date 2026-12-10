@@ -7559,6 +7559,17 @@ void CaptureEditor::paintEdit(QPainter &painter) {
 
   painter.save();
   painter.setClipPath(clip, Qt::IntersectClip);
+  if (!opaqueBackdrop && !hasMat && !matGrown &&
+      (handedImage_ || captureMode_ == CaptureMode::File) &&
+      capture_.source.hasAlphaChannel()) {
+    // A picture with transparency (a PNG, a lifted subject) would show the
+    // live desktop through it on the overlay, so whatever it came from
+    // ghosts behind it. Back it with the windowed editor's own surface.
+    // Only a picture handed in can be see-through: a frame of the screen
+    // has an alpha channel but is opaque, and needs no backing. Drawn here
+    // only: export renders the image without it.
+    painter.fillRect(sourceImage, chromeTheme().canvasSurface);
+  }
   if (!redactionLayer.isNull())
     painter.drawImage(sourceImage, redactionLayer);
   else
