@@ -28,6 +28,8 @@ reading its corresponding worker:
 |---|---|
 | `captureWatcher_` | Reads window/monitor pixels via `captureMonitorPixels` |
 | `ocrWatcher_` | Renders the OCR crop and runs `tesseract` |
+| `liftLookup_` | Runs `omalift --check` once (not in File mode), so the hold is armed only when omalift can lift |
+| `liftWatcher_` | Encodes the frozen screen, runs `omalift` on it (killed when `liftCancel_` is set by Esc, right-click, a clear move or closing), makes the cutout from its mask, works out the light's grid and the shadow, and scales the resting layers to the screen's pixels on the dimmed backdrop, so a landing frame only looks the band up and blends |
 | `finishWatcher_` | Renders/encodes the export, copies/saves/launches the preview, then records the recent document |
 | `snapshotWatcher_` | Writes the crash-recovery working snapshot + operation log |
 | `pinWatcher_` | Renders and launches a pinned compositor window, then records the capture |
@@ -186,7 +188,7 @@ earlier in the same call.
 
 See also [editing-model.md](editing-model.md) for what state a background
 render is allowed to read, and [dependencies.md](dependencies.md) for the
-processes (`tesseract`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
+processes (`tesseract`, `omalift`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
 
 ## Floating pins
 
