@@ -47,6 +47,7 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <mutex>
 #include <numbers>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -419,7 +420,22 @@ bool copyToWaylandClipboard(const QString &mimeType, const QByteArray &payload,
   return false;
 }
 
-bool useNativeImageClipboardHelper() {
+std::mutex &clipboardHelperOverrideMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+QString &clipboardHelperOverride() {
+  static QString program;
+  return program;
+}
+
+QString resolveNativeImageClipboardHelper() {
+  {
+    const std::scoped_lock lock(clipboardHelperOverrideMutex());
+    if (!clipboardHelperOverride().isEmpty())
+      return clipboardHelperOverride();
+  }
   // Offscreen tests mock wl-copy/wl-paste in PATH and must not touch a
   // developer's live Wayland session.
   const QString platform =
@@ -427,15 +443,15 @@ bool useNativeImageClipboardHelper() {
           ? QGuiApplication::platformName()
           : qEnvironmentVariable("QT_QPA_PLATFORM");
   if (platform == QLatin1StringView("offscreen"))
-    return false;
-  return !QCoreApplication::applicationFilePath().isEmpty();
+    return {};
+  return QCoreApplication::applicationFilePath();
 }
 
 bool copyImageToWaylandClipboard(const QByteArray &png, QString &error) {
-  if (!useNativeImageClipboardHelper())
+  const QString program = resolveNativeImageClipboardHelper();
+  if (program.isEmpty())
     return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
 
-  const QString program = QCoreApplication::applicationFilePath();
   for (int attempt = 0; attempt < 2; ++attempt) {
     const ProcessResult served =
         runProcess(program, {QStringLiteral("--serve-clipboard")}, png, 5000);
@@ -1816,6 +1832,11 @@ bool copyImageToClipboard(const QImage &image, QString &error) {
     return false;
   }
   return copyImageToWaylandClipboard(png, error);
+}
+
+void setClipboardHelperProgramForTest(const QString &program) {
+  const std::scoped_lock lock(clipboardHelperOverrideMutex());
+  clipboardHelperOverride() = program;
 }
 
 bool quickOutput(QImage image, QuickOutputMode mode, QString &error,

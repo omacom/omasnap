@@ -14,6 +14,7 @@
 #include <QPainter>
 #include <QProcess>
 #include <QScopeGuard>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QtEndian>
 
@@ -515,6 +516,255 @@ bool runClipboardServerSubprocessCheck(QString &error) {
   }
   return true;
 }
+
+bool runClipboardCopyCallerCheck(QString &error) {
+  static_assert(kClipboardProtocolUnavailableExitCode == 75);
+
+  QTemporaryDir directory;
+  if (!directory.isValid()) {
+    error = QStringLiteral("Could not create clipboard caller test directory");
+    return false;
+  }
+  const QDir root(directory.path());
+
+  QImage fixture(4, 3, QImage::Format_RGB32);
+  fixture.fill(QColor(22, 44, 66));
+  fixture.setPixelColor(1, 0, QColor(200, 80, 40));
+  fixture.setPixelColor(3, 2, QColor(40, 180, 220));
+
+  QByteArray expectedPng;
+  QBuffer pngBuffer(&expectedPng);
+  if (!pngBuffer.open(QIODevice::WriteOnly) || !writePng(fixture, pngBuffer)) {
+    error = QStringLiteral("Could not encode PNG fixture for caller check");
+    return false;
+  }
+  const QString pngPath = root.filePath(QStringLiteral("fixture.png"));
+  {
+    QFile pngFile(pngPath);
+    if (!pngFile.open(QIODevice::WriteOnly) ||
+        pngFile.write(expectedPng) != expectedPng.size()) {
+      error = QStringLiteral("Could not write PNG fixture for caller check");
+      return false;
+    }
+  }
+
+  const QString fakeHelper = root.filePath(QStringLiteral("fake-helper"));
+  const QByteArray helperScript = QByteArrayLiteral(
+      "#!/usr/bin/env bash\n"
+      "set -euo pipefail\n"
+      "state=\"$OMASNAP_TEST_CLIPBOARD_STATE\"\n"
+      "printf '%s\\n' \"$*\" >> \"$state/helper.calls\"\n"
+      "cat > \"$state/helper.stdin\"\n"
+      "if [[ $# -ne 1 || \"$1\" != \"--serve-clipboard\" ]]; then\n"
+      "  exit 99\n"
+      "fi\n"
+      "calls=$(wc -l < \"$state/helper.calls\")\n"
+      "case \"${OMASNAP_TEST_HELPER_MODE:-}\" in\n"
+      "  ok)\n"
+      "    cp -- \"$state/helper.stdin\" \"$state/clipboard.bin\"\n"
+      "    exit 0\n"
+      "    ;;\n"
+      "  unavailable)\n"
+      "    exit 75\n"
+      "    ;;\n"
+      "  fail)\n"
+      "    printf 'simulated helper failure\\n' >&2\n"
+      "    exit 1\n"
+      "    ;;\n"
+      "  mismatch-once)\n"
+      "    if (( calls == 1 )); then\n"
+      "      printf 'corrupt-png-bytes' > \"$state/clipboard.bin\"\n"
+      "    else\n"
+      "      cp -- \"$state/helper.stdin\" \"$state/clipboard.bin\"\n"
+      "    fi\n"
+      "    exit 0\n"
+      "    ;;\n"
+      "  mismatch-always)\n"
+      "    printf 'corrupt-png-bytes' > \"$state/clipboard.bin\"\n"
+      "    exit 0\n"
+      "    ;;\n"
+      "  *)\n"
+      "    exit 98\n"
+      "    ;;\n"
+      "esac\n");
+  const QByteArray wlCopyScript = QByteArrayLiteral(
+      "#!/usr/bin/env bash\n"
+      "set -euo pipefail\n"
+      "state=\"$OMASNAP_TEST_CLIPBOARD_STATE\"\n"
+      "printf '%s\\n' \"$*\" >> \"$state/wl-copy.calls\"\n"
+      "if [[ $# -ne 2 || \"$1\" != \"--type\" || \"$2\" != \"image/png\" ]]; then\n"
+      "  exit 99\n"
+      "fi\n"
+      "cat > \"$state/clipboard.bin\"\n"
+      "exit 0\n");
+  const QByteArray wlPasteScript = QByteArrayLiteral(
+      "#!/usr/bin/env bash\n"
+      "set -euo pipefail\n"
+      "state=\"$OMASNAP_TEST_CLIPBOARD_STATE\"\n"
+      "printf '%s\\n' \"$*\" >> \"$state/wl-paste.calls\"\n"
+      "if [[ $# -ne 3 || \"$1\" != \"--no-newline\" || \"$2\" != \"--type\" "
+      "|| \"$3\" != \"image/png\" ]]; then\n"
+      "  exit 99\n"
+      "fi\n"
+      "if [[ ! -f \"$state/clipboard.bin\" ]]; then\n"
+      "  printf 'clipboard empty\\n' >&2\n"
+      "  exit 1\n"
+      "fi\n"
+      "cat -- \"$state/clipboard.bin\"\n"
+      "exit 0\n");
+  if (!writeExecutable(fakeHelper, helperScript) ||
+      !writeExecutable(root.filePath(QStringLiteral("wl-copy")),
+                       wlCopyScript) ||
+      !writeExecutable(root.filePath(QStringLiteral("wl-paste")),
+                       wlPasteScript)) {
+    error = QStringLiteral("Could not create fake clipboard caller scripts");
+    return false;
+  }
+
+  const bool pathWasSet = qEnvironmentVariableIsSet("PATH");
+  const QByteArray oldPath = qgetenv("PATH");
+  const bool stateWasSet =
+      qEnvironmentVariableIsSet("OMASNAP_TEST_CLIPBOARD_STATE");
+  const QByteArray oldState = qgetenv("OMASNAP_TEST_CLIPBOARD_STATE");
+  const bool modeWasSet = qEnvironmentVariableIsSet("OMASNAP_TEST_HELPER_MODE");
+  const QByteArray oldMode = qgetenv("OMASNAP_TEST_HELPER_MODE");
+  const auto restore = qScopeGuard([=] {
+    setClipboardHelperProgramForTest({});
+    pathWasSet ? qputenv("PATH", oldPath) : qunsetenv("PATH");
+    stateWasSet ? qputenv("OMASNAP_TEST_CLIPBOARD_STATE", oldState)
+                : qunsetenv("OMASNAP_TEST_CLIPBOARD_STATE");
+    modeWasSet ? qputenv("OMASNAP_TEST_HELPER_MODE", oldMode)
+               : qunsetenv("OMASNAP_TEST_HELPER_MODE");
+  });
+
+  qputenv("PATH", QFile::encodeName(directory.path()) + ':' + oldPath);
+  qputenv("OMASNAP_TEST_CLIPBOARD_STATE", QFile::encodeName(directory.path()));
+  setClipboardHelperProgramForTest(fakeHelper);
+
+  const QString helperCallsPath = root.filePath(QStringLiteral("helper.calls"));
+  const QString helperStdinPath = root.filePath(QStringLiteral("helper.stdin"));
+  const QString wlCopyCallsPath =
+      root.filePath(QStringLiteral("wl-copy.calls"));
+  const QString wlPasteCallsPath =
+      root.filePath(QStringLiteral("wl-paste.calls"));
+  const QString clipboardBinPath =
+      root.filePath(QStringLiteral("clipboard.bin"));
+
+  const auto resetState = [&] {
+    QFile::remove(helperCallsPath);
+    QFile::remove(helperStdinPath);
+    QFile::remove(wlCopyCallsPath);
+    QFile::remove(wlPasteCallsPath);
+    QFile::remove(clipboardBinPath);
+  };
+  const auto readBytes = [](const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+  };
+  const auto readLines = [&](const QString &path) {
+    const QString text = QString::fromUtf8(readBytes(path));
+    return text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  };
+
+  const QString kServeArg = QStringLiteral("--serve-clipboard");
+  const QString kWlCopyArgs = QStringLiteral("--type image/png");
+  const QString kWlPasteArgs = QStringLiteral("--no-newline --type image/png");
+
+  // 1. Helper succeeds and wl-paste returns matching PNG: succeeds on attempt 1
+  //    without calling wl-copy.
+  resetState();
+  qputenv("OMASNAP_TEST_HELPER_MODE", "ok");
+  QString copyError;
+  if (!copyImageToClipboard(fixture, copyError)) {
+    error = QStringLiteral("Helper success path failed: %1").arg(copyError);
+    return false;
+  }
+  if (readLines(helperCallsPath) != QStringList{kServeArg} ||
+      readBytes(helperStdinPath) != expectedPng ||
+      readLines(wlPasteCallsPath) != QStringList{kWlPasteArgs} ||
+      !readLines(wlCopyCallsPath).isEmpty() ||
+      readBytes(clipboardBinPath) != expectedPng) {
+    error = QStringLiteral(
+        "Helper success path did not verify on attempt 1 without wl-copy");
+    return false;
+  }
+
+  // 2. Helper returns exit 75 (protocol unavailable): immediately falls back to
+  //    wl-copy --type image/png without retrying the helper.
+  resetState();
+  qputenv("OMASNAP_TEST_HELPER_MODE", "unavailable");
+  copyError.clear();
+  if (!copyPngFileToClipboard(pngPath, copyError)) {
+    error =
+        QStringLiteral("Protocol-unavailable fallback failed: %1")
+            .arg(copyError);
+    return false;
+  }
+  if (readLines(helperCallsPath) != QStringList{kServeArg} ||
+      readLines(wlCopyCallsPath) != QStringList{kWlCopyArgs} ||
+      readLines(wlPasteCallsPath) != QStringList{kWlPasteArgs} ||
+      readBytes(clipboardBinPath) != expectedPng) {
+    error = QStringLiteral(
+        "Protocol-unavailable exit 75 did not immediately fall back to wl-copy");
+    return false;
+  }
+
+  // 3. Helper fails with exit 1: retries once, then falls back to wl-copy.
+  resetState();
+  qputenv("OMASNAP_TEST_HELPER_MODE", "fail");
+  copyError.clear();
+  if (!copyPngFileToClipboard(pngPath, copyError)) {
+    error = QStringLiteral("Helper failure fallback failed: %1").arg(copyError);
+    return false;
+  }
+  if (readLines(helperCallsPath) != QStringList{kServeArg, kServeArg} ||
+      readLines(wlCopyCallsPath) != QStringList{kWlCopyArgs} ||
+      readLines(wlPasteCallsPath) != QStringList{kWlPasteArgs} ||
+      readBytes(clipboardBinPath) != expectedPng) {
+    error = QStringLiteral(
+        "Helper failure did not retry once before falling back to wl-copy");
+    return false;
+  }
+
+  // 4a. Helper succeeds, wl-paste returns mismatched PNG on attempt 1 and
+  //     matching PNG on attempt 2: retries and succeeds without wl-copy.
+  resetState();
+  qputenv("OMASNAP_TEST_HELPER_MODE", "mismatch-once");
+  copyError.clear();
+  if (!copyPngFileToClipboard(pngPath, copyError)) {
+    error = QStringLiteral("Mismatch-once retry failed: %1").arg(copyError);
+    return false;
+  }
+  if (readLines(helperCallsPath) != QStringList{kServeArg, kServeArg} ||
+      readLines(wlPasteCallsPath) != QStringList{kWlPasteArgs, kWlPasteArgs} ||
+      !readLines(wlCopyCallsPath).isEmpty() ||
+      readBytes(clipboardBinPath) != expectedPng) {
+    error = QStringLiteral(
+        "Mismatched first verification did not retry and succeed via helper");
+    return false;
+  }
+
+  // 4b. Helper succeeds, wl-paste returns mismatched PNG on both attempts:
+  //     falls back to wl-copy --type image/png and succeeds.
+  resetState();
+  qputenv("OMASNAP_TEST_HELPER_MODE", "mismatch-always");
+  copyError.clear();
+  if (!copyPngFileToClipboard(pngPath, copyError)) {
+    error = QStringLiteral("Mismatch-always fallback failed: %1").arg(copyError);
+    return false;
+  }
+  if (readLines(helperCallsPath) != QStringList{kServeArg, kServeArg} ||
+      readLines(wlPasteCallsPath) !=
+          QStringList{kWlPasteArgs, kWlPasteArgs, kWlPasteArgs} ||
+      readLines(wlCopyCallsPath) != QStringList{kWlCopyArgs} ||
+      readBytes(clipboardBinPath) != expectedPng) {
+    error = QStringLiteral(
+        "Persistent verification mismatch did not fall back to wl-copy");
+    return false;
+  }
+
+  return true;
+}
 } // namespace
 
 bool runClipboardSmoke(QString &error) {
@@ -595,7 +845,8 @@ bool runClipboardSmoke(QString &error) {
          runReadFailureCheck(error) && runClipboardBmpEncodingCheck(error) &&
          runClipboardOfferAndTransferCheck(error) &&
          runClipboardLargeConcurrentTransferCheck(error) &&
-         runClipboardServerSubprocessCheck(error);
+         runClipboardServerSubprocessCheck(error) &&
+         runClipboardCopyCallerCheck(error);
 }
 
 bool runClipboardSizeLimitSmoke(QString &error) {
