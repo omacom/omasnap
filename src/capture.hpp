@@ -492,14 +492,35 @@ struct EncodedFrame {
 };
 /** Empty `png` when it can't be encoded. Call on a worker. */
 [[nodiscard]] EncodedFrame encodeLiftFrame(const QImage &image);
+/** What reading a frame ahead of a lift came to. */
+struct LiftReading {
+  enum class Outcome { Ready, Failed, Cancelled };
+  Outcome outcome = Outcome::Failed;
+  QString message;
+};
+/** Reads `frame` with `omalift --save-reading` into `path` (8 MB), so a lift
+ *  from it needs only the quick half. Call on a worker; setting `cancelled`
+ *  kills it. */
+[[nodiscard]] LiftReading saveLiftReading(const EncodedFrame &frame, const QString &path,
+                                          const std::atomic_bool &cancelled);
+/** A new private directory for one overlay's reading, under Omasnap's runtime
+ *  directory, or empty. removeLiftScratch() takes it and what is in it away;
+ *  sweepLiftScratch() takes away those whose overlay is no longer running.
+ *  Neither follows a link. */
+[[nodiscard]] QString createLiftScratch();
+void removeLiftScratch(const QString &directory);
+void sweepLiftScratch();
 /** Lifts the subject under `at` (in the frame's pixels) with the external
  *  omalift command, as OCR runs tesseract: the picture goes in on stdin, the
  *  subject's mask comes back in a file and where it sits as JSON, and the
  *  cutout is made from the frame. Call on a worker: it waits about two
- *  seconds for the model. Setting `cancelled` kills omalift and returns
- *  Cancelled. A missing omalift fails just this action. */
+ *  seconds for the model, under half a second from `reading`
+ *  (saveLiftReading()'s file of these bytes) when given. Setting `cancelled`
+ *  kills omalift and returns Cancelled. A missing omalift fails just this
+ *  action. */
 [[nodiscard]] SubjectLift liftSubject(const EncodedFrame &frame, const QPoint &at,
-                                      const std::atomic_bool &cancelled);
+                                      const std::atomic_bool &cancelled,
+                                      const QString &reading = {});
 /** Whether saved captures are announced with Open and Edit buttons instead
  *  of a timed preview: set by --notify, which a caller passes once its
  *  omarchy-notification-send takes --action, and inherited by the pins and

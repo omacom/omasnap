@@ -45,7 +45,10 @@
 #include <utility>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <numbers>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -2826,8 +2829,136 @@ EncodedFrame encodeLiftFrame(const QImage &image) {
   return frame;
 }
 
+namespace {
+
+constexpr QLatin1StringView kLiftScratchPrefix("lift-");
+
+/// The process a scratch directory's name says made it, or 0.
+pid_t liftScratchOwner(const QString &name) {
+  if (!name.startsWith(kLiftScratchPrefix))
+    return 0;
+  bool ok = false;
+  const qint64 pid = name.mid(kLiftScratchPrefix.size())
+                         .section(QLatin1Char('-'), 0, 0)
+                         .toLongLong(&ok);
+  return ok && pid > 0 ? static_cast<pid_t>(pid) : 0;
+}
+
+/// Removes `name` under `parent` and what is directly in it, never following
+/// a link: a link in it goes as a link, a link or anything but a directory
+/// of this user's under its name is left alone, and so is a directory in it
+/// (omalift writes none), which then keeps it.
+void removeLiftScratchAt(int parent, const QByteArray &name) {
+  struct stat status {};
+  if (::fstatat(parent, name.constData(), &status, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !S_ISDIR(status.st_mode) || status.st_uid != ::getuid())
+    return;
+  const int folder =
+      ::openat(parent, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (folder < 0)
+    return;
+  if (DIR *entries = ::fdopendir(folder)) {
+    while (const dirent *entry = ::readdir(entries)) {
+      const char *child = entry->d_name;
+      if (std::strcmp(child, ".") == 0 || std::strcmp(child, "..") == 0)
+        continue;
+      struct stat inner {};
+      if (::fstatat(folder, child, &inner, AT_SYMLINK_NOFOLLOW) == 0 &&
+          !S_ISDIR(inner.st_mode))
+        ::unlinkat(folder, child, 0);
+    }
+    ::closedir(entries);  // closes `folder` too
+  } else {
+    ::close(folder);
+  }
+  ::unlinkat(parent, name.constData(), AT_REMOVEDIR);
+}
+
+}  // namespace
+
+QString createLiftScratch() {
+  const QString runtime = secureRuntimeDirectory();
+  if (runtime.isEmpty())
+    return {};
+  // Unique to this overlay: its process and a random part, made new (mkdir
+  // fails on anything already there, a link included).
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const QString path = QDir(runtime).filePath(
+        QStringLiteral("%1%2-%3")
+            .arg(kLiftScratchPrefix)
+            .arg(::getpid())
+            .arg(QRandomGenerator::system()->generate64(), 16, 16, QLatin1Char('0')));
+    if (::mkdir(QFile::encodeName(path).constData(), S_IRWXU) == 0)
+      return path;
+    if (errno != EEXIST)
+      return {};
+  }
+  return {};
+}
+
+void removeLiftScratch(const QString &directory) {
+  if (directory.isEmpty())
+    return;
+  const QFileInfo info(directory);
+  const int parent = ::open(QFile::encodeName(info.path()).constData(),
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0)
+    return;
+  removeLiftScratchAt(parent, QFile::encodeName(info.fileName()));
+  ::close(parent);
+}
+
+void sweepLiftScratch() {
+  // An overlay that crashed or was killed left its reading (8 MB) behind:
+  // whatever no running process owns goes.
+  const QString runtime = secureRuntimeDirectory();
+  if (runtime.isEmpty())
+    return;
+  const int parent =
+      ::open(QFile::encodeName(runtime).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0)
+    return;
+  QList<QByteArray> stale;
+  const int listing = ::dup(parent);
+  if (DIR *entries = listing >= 0 ? ::fdopendir(listing) : nullptr) {
+    while (const dirent *entry = ::readdir(entries)) {
+      const pid_t owner = liftScratchOwner(QFile::decodeName(entry->d_name));
+      if (owner > 0 && owner != ::getpid() && ::kill(owner, 0) != 0 && errno == ESRCH)
+        stale << QByteArray(entry->d_name);
+    }
+    ::closedir(entries);
+  } else if (listing >= 0) {
+    ::close(listing);
+  }
+  for (const QByteArray &name : stale)
+    removeLiftScratchAt(parent, name);
+  ::close(parent);
+}
+
+LiftReading saveLiftReading(const EncodedFrame &frame, const QString &path,
+                            const std::atomic_bool &cancelled) {
+  LiftReading reading;
+  if (frame.png.isEmpty() || path.isEmpty()) {
+    reading.message = QStringLiteral("Could not prepare the screenshot");
+    return reading;
+  }
+  // The slow half of a lift, about two seconds: the reading of the whole
+  // frame, which a click then lifts from in a fraction of a second.
+  const ProcessResult result =
+      runProcess(QStringLiteral("omalift"),
+                 {QStringLiteral("-"), QStringLiteral("--save-reading"), path},
+                 frame.png, 60000, {}, 1 << 20, &cancelled);
+  if (result.cancelled)
+    reading.outcome = LiftReading::Outcome::Cancelled;
+  else if (result.finished && !result.crashed && result.exitCode == 0)
+    reading.outcome = LiftReading::Outcome::Ready;
+  else
+    reading.message = QString::fromUtf8(result.error).trimmed();
+  return reading;
+}
+
 SubjectLift liftSubject(const EncodedFrame &frame, const QPoint &at,
-                        const std::atomic_bool &cancelled) {
+                        const std::atomic_bool &cancelled, const QString &reading) {
   SubjectLift lift;
   if (frame.png.isEmpty()) {
     lift.message = QStringLiteral("Could not prepare the screenshot");
@@ -2851,13 +2982,16 @@ SubjectLift liftSubject(const EncodedFrame &frame, const QPoint &at,
     return lift;
   }
   maskFile.close();
-  const ProcessResult result = runProcess(
-      QStringLiteral("omalift"),
-      {QStringLiteral("-"), QStringLiteral("--at"),
-       QStringLiteral("%1,%2").arg(at.x()).arg(at.y()), QStringLiteral("--mask"),
-       QStringLiteral("--json"), QStringLiteral("--screen"), QStringLiteral("-o"),
-       maskFile.fileName()},
-      frame.png, 60000, {}, 1 << 20, &cancelled);
+  QStringList arguments{QStringLiteral("-"), QStringLiteral("--at"),
+                        QStringLiteral("%1,%2").arg(at.x()).arg(at.y()),
+                        QStringLiteral("--mask"), QStringLiteral("--json"),
+                        QStringLiteral("--screen"), QStringLiteral("-o"),
+                        maskFile.fileName()};
+  // The frame already read, of these very bytes: the quick half alone.
+  if (!reading.isEmpty())
+    arguments << QStringLiteral("--reading") << reading;
+  const ProcessResult result = runProcess(QStringLiteral("omalift"), arguments, frame.png,
+                                          60000, {}, 1 << 20, &cancelled);
   if (result.cancelled) {
     lift.outcome = SubjectLift::Outcome::Cancelled;
     return lift;
