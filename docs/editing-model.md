@@ -32,6 +32,13 @@ flatten or repaint the full capture. **Nothing is baked into the working
 image as you draw.** Add a rectangle, change your mind, delete it — the
 source pixels underneath were never touched.
 
+The annotator fits the image without enlarging it past its native source
+density. At one device pixel per source pixel, fractional selections show the
+outward-rounded source crop, with its origin aligned to the device-pixel grid.
+Cropping keeps the press-time document scale even when the visible frame was
+rounded. These display rules do not change export rendering, which may resample
+an annotated HiDPI capture to its logical output size.
+
 Completing a fresh capture copies it and shows a timed preview by default. The
 preview fades after 7 seconds of idle time; its pin button, Ctrl+P, or moving the
 preview keeps it, including a drag that only reorders the stack.

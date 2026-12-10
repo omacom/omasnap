@@ -2221,9 +2221,24 @@ QRectF CaptureEditor::baseImageRect() const {
                            ? kBackdropMargin
                            : 0.0;
   const QSizeF framedSize = canvasRect_.size() + QSizeF(2 * margin, 2 * margin);
+  // Never enlarge the capture past the pixels it actually carries. The screen
+  // is denser than the document whenever its device ratio exceeds the
+  // document's own density: a fractional-scale monitor whose surface ratio Qt
+  // still reports rounded up (1.5x reported as 2x until the compositor's
+  // scale arrives), or a capture taken on a coarser monitor and edited on a
+  // finer one. Fitting to the screen then stretches the source into invented
+  // pixels and reads as soft, while the exported PNG keeps every native one.
+  // One document pixel per device pixel is the floor: the frame stops
+  // growing and the chrome keeps its own size.
+  const QSizeF density = sourcePixelDensity(capture_);
+  const qreal deviceRatio = devicePixelRatioF();
+  const qreal nativeLimit =
+      deviceRatio > 0.0
+          ? std::min(density.width(), density.height()) / deviceRatio
+          : 1.0;
   const qreal scale =
       std::min<qreal>({1.0, available.width() / framedSize.width(),
-                       available.height() / framedSize.height()});
+                       available.height() / framedSize.height(), nativeLimit});
   const QSizeF shown = canvasRect_.size() * scale;
   // Snapped to the pixel grid: centering can land the origin on a half
   // pixel, which is needless blur at scale 1 (the common case, an
@@ -2367,7 +2382,9 @@ void CaptureEditor::resetView() {
 
 QVector<QRectF> CaptureEditor::cropHandleRects() const {
   const QRectF image = sourceFrameWidgetRect();
-  const QRectF visible = image.intersected(visibleEditImageRect());
+  // The native frame can round just past the canvas. Its outer handles are
+  // still visible unless the viewport itself clips that source edge.
+  const QRectF visible = image.intersected(editViewportRect());
   if (visible.isEmpty())
     return {};
   constexpr qreal outside = 7;
@@ -2419,26 +2436,55 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
   if (canvas.isEmpty() || canvasRect_.isEmpty())
     return {};
   const qreal scale = std::max<qreal>(editScale(), 0.001);
-  return {canvas.left() - canvasRect_.left() * scale,
-          canvas.top() - canvasRect_.top() * scale,
-          selection_.width() * scale, selection_.height() * scale};
+  // At one device pixel per source pixel the frame shows exactly the pixels the
+  // export carries. A selection that lands between source pixels rounds
+  // outward to whole ones in pixelSelection, so the native crop is up to a
+  // pixel wider than the selection itself — and a fractional selection is the
+  // normal case, not an edge one: Wayland pointer coordinates are fixed point.
+  // Drawing that fractional frame resamples the whole capture through a
+  // sub-pixel scale, which reads soft on screen while the export keeps every
+  // native pixel. Snap the frame to the grid the export crops on; the document
+  // keeps its own coordinates, and layers still map through editScale.
+  const QSizeF density = sourcePixelDensity(capture_);
+  const qreal deviceRatio = devicePixelRatioF();
+  const auto nativeAxis = [&](qreal origin, qreal length, qreal axisDensity) {
+    if (axisDensity <= 0.0 || deviceRatio <= 0.0 ||
+        !qFuzzyCompare(scale * deviceRatio, axisDensity))
+      return length * scale;
+    const qreal pixels = std::ceil((origin + length) * axisDensity) -
+                         std::floor(origin * axisDensity);
+    return pixels / axisDensity * scale;
+  };
+  const QSizeF shown(
+      nativeAxis(selection_.left(), selection_.width(), density.width()),
+      nativeAxis(selection_.top(), selection_.height(), density.height()));
+  QPointF origin = canvas.topLeft() - canvasRect_.topLeft() * scale;
+  // A native-sized image still blurs when its origin is between device pixels
+  // (for example an odd logical position on a 1.5x display).
+  if (deviceRatio > 0.0) {
+    if (qFuzzyCompare(scale * deviceRatio, density.width()))
+      origin.setX(std::round(origin.x() * deviceRatio) / deviceRatio);
+    if (qFuzzyCompare(scale * deviceRatio, density.height()))
+      origin.setY(std::round(origin.y() * deviceRatio) / deviceRatio);
+  }
+  return {origin, shown};
 }
 
 QPointF CaptureEditor::toAnnotationPoint(const QPointF &position) const {
-  const QRectF image = editImageRect();
+  const QRectF image = sourceFrameWidgetRect();
   const qreal scale = std::max<qreal>(editScale(), 0.001);
-  return {std::clamp((position.x() - image.left()) / scale + canvasRect_.left(),
+  return {std::clamp((position.x() - image.left()) / scale,
                      canvasRect_.left(), canvasRect_.right()),
-          std::clamp((position.y() - image.top()) / scale + canvasRect_.top(),
+          std::clamp((position.y() - image.top()) / scale,
                      canvasRect_.top(), canvasRect_.bottom())};
 }
 
 QPointF
 CaptureEditor::toUnclampedAnnotationPoint(const QPointF &position) const {
-  const QRectF image = editImageRect();
+  const QRectF image = sourceFrameWidgetRect();
   const qreal scale = std::max<qreal>(editScale(), 0.001);
-  return {(position.x() - image.left()) / scale + canvasRect_.left(),
-          (position.y() - image.top()) / scale + canvasRect_.top()};
+  return {(position.x() - image.left()) / scale,
+          (position.y() - image.top()) / scale};
 }
 
 QPointF CaptureEditor::markerPlacementPoint(const QPointF &position) const {
@@ -5862,7 +5908,10 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     const int cropHandle = cropHandleAt(cursor_);
     if (cropHandle >= 0) {
       originalSelection_ = selection_;
-      cropDragImageRect_ = sourceFrameWidgetRect();
+      // The visible frame rounds outward to native pixels. Keep the actual
+      // document scale for pointer mapping and painting during the crop.
+      cropDragImageRect_ = {sourceFrameWidgetRect().topLeft(),
+                            selection_.size() * editScale()};
       interaction_ = static_cast<Interaction>(
           static_cast<int>(Interaction::CropTopLeft) + cropHandle);
       dragStartState_ = editState();
@@ -5896,11 +5945,25 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       return;
   }
   if (tool_ == Tool::Eyedropper) {
-    if (!sourceFrameWidgetRect().contains(cursor_))
+    const QRectF frame = sourceFrameWidgetRect();
+    if (!frame.contains(cursor_))
       return;
+    const qreal scale = std::max<qreal>(editScale(), 0.001);
+    const QSizeF density = sourcePixelDensity(capture_);
+    QRectF shown = selection_;
+    // Sample the outward-rounded crop the native frame actually displays,
+    // rather than proportionally mapping through the fractional selection.
+    if (!qFuzzyCompare(frame.width(), selection_.width() * scale))
+      shown = QRectF(std::floor(selection_.left() * density.width()) /
+                         density.width(),
+                     shown.top(), frame.width() / scale, shown.height());
+    if (!qFuzzyCompare(frame.height(), selection_.height() * scale))
+      shown = QRectF(shown.left(),
+                     std::floor(selection_.top() * density.height()) /
+                         density.height(),
+                     shown.width(), frame.height() / scale);
     customColor_ = sampleSourceColor(capture_.source, capture_.previewSize,
-                                     selection_, sourceFrameWidgetRect(),
-                                     cursor_);
+                                     shown, frame, cursor_);
     usingCustomColor_ = true;
     if (customColor_.hsvHueF() >= 0)
       customHue_ = customColor_.hsvHueF();

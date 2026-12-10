@@ -123,6 +123,9 @@ public:
   [[nodiscard]] QRectF sourceFrameWidgetRectForTest() const {
     return sourceFrameWidgetRect();
   }
+  [[nodiscard]] bool croppingForTest() const {
+    return dragging_ && interaction_ >= Interaction::CropTopLeft;
+  }
   [[nodiscard]] QPointF annotationPointToWidgetForTest(
       const QPointF &point) const {
     return sourceFrameWidgetRect().topLeft() + point * editScale();
