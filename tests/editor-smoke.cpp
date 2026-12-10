@@ -10,6 +10,7 @@
 #include "clipboard-smoke.hpp"
 #include "png-smoke.hpp"
 #include "chrome-theme-smoke.hpp"
+#include "chrome-theme.hpp"
 #include "cut-mapping-smoke.hpp"
 #include "cut-smoke.hpp"
 #include "editor.hpp"
@@ -615,6 +616,46 @@ bool runRegionAspectCheck(QString &error) {
     return false;
   }
   editor.close();
+  return true;
+}
+
+/** A see-through picture edited on the overlay is backed by the editor's
+ *  surface, not the dimmed screen behind it. */
+bool runTransparentBackingSmoke(QApplication &application, QString &error) {
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = QRect(0, 0, 800, 600);
+  capture.monitor.pixelSize = QSize(800, 600);
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(QColor(QStringLiteral("#406080")));
+  capture.previewSize = capture.source.size();
+  // A red block with a clear notch in its corner, as a cutout has.
+  QImage picture(200, 120, QImage::Format_ARGB32_Premultiplied);
+  picture.fill(QColor(200, 40, 40));
+  {
+    QPainter painter(&picture);
+    painter.setCompositionMode(QPainter::CompositionMode_Clear);
+    painter.fillRect(QRect(0, 0, 40, 40), Qt::transparent);
+  }
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::Smart);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  editor.adoptStitchedForTest(picture);
+  application.processEvents();
+  const QRectF image = editor.editImageRectForTest();
+  const QImage ui = editor.grab().toImage();
+  const QPointF notch = image.topLeft() + QPointF(image.width() * 0.08,
+                                                  image.height() * 0.15);
+  if (!editor.editingForTest() ||
+      !colorNear(grabLogicalPixel(ui, editor, notch),
+                 chromeTheme().canvasSurface, 2)) {
+    error = QStringLiteral("A see-through picture on the overlay showed the "
+                           "screen through it");
+    return false;
+  }
   return true;
 }
 
@@ -12806,6 +12847,10 @@ int main(int argc, char **argv) {
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 136;
+  }
+  if (!runTransparentBackingSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 238;
   }
   if (!runPointerDamageRegionCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
