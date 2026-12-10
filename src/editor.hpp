@@ -432,6 +432,13 @@ public:
   [[nodiscard]] bool liftingForTest() const {
     return liftState_ == LiftState::Working || liftState_ == LiftState::Landed;
   }
+  /// Whether a click lifts (subject mode).
+  [[nodiscard]] bool subjectModeForTest() const { return subjectMode_; }
+  /// Whether subject mode's reading ahead has been started, and is running.
+  [[nodiscard]] bool liftReadingForTest() const { return readAhead_ != nullptr; }
+  [[nodiscard]] bool liftReadingRunningForTest() const {
+    return readAhead_ && !readAheadWatcher_.isFinished();
+  }
   /// Whether omalift was found, so a held press lifts.
   [[nodiscard]] bool liftAvailableForTest() const { return liftAvailable_; }
   [[nodiscard]] bool liftLookedUpForTest() const { return liftLookedUp_; }
@@ -1095,6 +1102,8 @@ private:
     LiftRest rest;
   };
   enum class LiftState { Idle, Holding, Working, Landed, Nothing };
+  /// Started by --capture-subject: a click lifts instead of picking.
+  bool subjectMode_ = false;
   LiftState liftState_ = LiftState::Idle;
   QTimer liftHoldTimer_;
   QTimer liftAnimTimer_;
@@ -1125,6 +1134,29 @@ private:
   /// Why it can't, from subjectLiftUnavailable(); empty when it can.
   QFutureWatcher<QString> liftLookup_;
   QTimer liftRestTimer_;
+  /** Subject mode reads the frame ahead (`omalift --save-reading`) as soon
+   *  as it opens, into a directory of its own under the runtime directory,
+   *  so a click lifts from the reading in a fraction of a second. */
+  struct LiftReadAhead {
+    std::atomic_bool cancel{false};
+    /// Set by the first of the worker and the overlay to let go of it; the
+    /// second takes `directory`, which the worker writes before, away.
+    std::atomic_bool released{false};
+    QString directory;
+  };
+  struct LiftReadAheadResult {
+    EncodedFrame frame;
+    LiftReading reading;
+    QString path;
+  };
+  std::shared_ptr<LiftReadAhead> readAhead_;
+  QFutureWatcher<LiftReadAheadResult> readAheadWatcher_;
+  /// A click came before the reading was done: the lift runs once it is.
+  bool liftWaitsForReading_ = false;
+  /** Starts the reading ahead, in subject mode, once there is a frame. */
+  void readAheadAtOpen();
+  /** Stops the reading ahead, if running, and takes its file away. */
+  void dropReadAhead();
   bool reopenPending_ = false;
   /// The region being read (annotation coordinates). While tesseract runs a
   /// scan band sweeps it; once done the recognized text sits over it for a

@@ -61,6 +61,7 @@
 #include <QLockFile>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPixmap>
 #include <QScrollBar>
 #include <QLocale>
@@ -795,20 +796,36 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
   const QString answerPath = bin.filePath(QStringLiteral("answer.png"));
   const QString wrongSizePath = bin.filePath(QStringLiteral("small.png"));
   const QString argsPath = bin.filePath(QStringLiteral("args"));
+  // Every run of the stand-in, one line of arguments each, and the process
+  // a slow reading ahead runs as.
+  const QString callsPath = bin.filePath(QStringLiteral("calls"));
+  const QString readPidPath = bin.filePath(QStringLiteral("read-pid"));
   QFile script(bin.filePath(QStringLiteral("omalift")));
   if (!answer.save(answerPath, "PNG") || !wrongSize.save(wrongSizePath, "PNG") ||
       !script.open(QIODevice::WriteOnly) ||
       script.write(QStringLiteral(
                        "#!/bin/sh\n"
+                       "printf '%s\\n' \"$*\" >> '%4'\n"
+                       "if [ \"$2\" = --save-reading ]; then\n"
+                       "  [ \"$OMASNAP_TEST_READ\" = slow ] && { echo $$ > '%5'; exec sleep 30; }\n"
+                       "  cat > \"$3\"; exit 0\n"
+                       "fi\n"
                        "if [ \"$1\" = --check ]; then\n"
                        "  [ \"$OMASNAP_TEST_CHECK\" = nomodel ] && "
                        "{ echo 'The MobileSAM model is not installed' >&2; exit 3; }\n"
                        "  exit 0\n"
                        "fi\n"
                        "printf '%s\\n' \"$@\" > '%1'\n"
-                       "prev=; out=\n"
-                       "for a; do [ \"$prev\" = -o ] && out=$a; prev=$a; done\n"
-                       "cat > /dev/null\n"
+                       "prev=; out=; reading=\n"
+                       "for a; do [ \"$prev\" = -o ] && out=$a; [ \"$prev\" = --reading ] && "
+                       "reading=$a; prev=$a; done\n"
+                       "if [ -n \"$reading\" ]; then\n"
+                       "  cat > '%6'\n"
+                       "  cmp -s '%6' \"$reading\" || { echo \"Can't lift from the reading $reading: it "
+                       "is of another picture.\" >&2; exit 3; }\n"
+                       "else\n"
+                       "  cat > /dev/null\n"
+                       "fi\n"
                        "echo 'onnxruntime: a warning' >&2\n"
                        "where='{\"lifted\": true, \"subject\": {\"x\": 300, \"y\": 200, "
                        "\"width\": 100, \"height\": 60}}'\n"
@@ -826,7 +843,8 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
                        "cp '%2' \"$out\"\n"
                        "echo \"$where\"\n"
                        "echo 'onnxruntime: done' >&2\n")
-                       .arg(argsPath, answerPath, wrongSizePath)
+                       .arg(argsPath, answerPath, wrongSizePath, callsPath, readPidPath,
+                            bin.filePath(QStringLiteral("stdin")))
                        .toUtf8()) < 0 ||
       !script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
                              QFileDevice::ExeOwner)) {
@@ -845,10 +863,38 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
     qputenv("XDG_RUNTIME_DIR", savedRuntime);
     qunsetenv("OMASNAP_TEST_LIFT");
     qunsetenv("OMASNAP_TEST_CHECK");
+    qunsetenv("OMASNAP_TEST_READ");
   });
   qputenv("PATH", withStandIn);
   qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeRoot.path()));
   const QString runtime = QDir(runtimeRoot.path()).filePath(QStringLiteral("omasnap"));
+  // What the stand-in was asked since the last look, and the readings kept.
+  const auto calls = [&callsPath] {
+    QFile file(callsPath);
+    const QStringList lines =
+        file.open(QIODevice::ReadOnly)
+            ? QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)
+            : QStringList();
+    file.close();
+    QFile::remove(callsPath);
+    return lines;
+  };
+  const auto count = [](const QStringList &lines, const QString &part) {
+    return static_cast<int>(std::count_if(lines.cbegin(), lines.cend(), [&](const QString &line) {
+      return line.contains(part);
+    }));
+  };
+  const auto scratch = [&runtime] {
+    return QDir(runtime).entryList({QStringLiteral("lift-*")},
+                                   QDir::AllEntries | QDir::System | QDir::Hidden);
+  };
+  const auto readingPid = [&readPidPath] {
+    QFile file(readPidPath);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed().toLongLong() : 0;
+  };
+  const auto gone = [](qint64 pid) {
+    return pid > 0 && !QFile::exists(QStringLiteral("/proc/%1").arg(pid));
+  };
   // Whether it can lift is omalift's own answer to --check, not its being
   // on PATH: without its model it can't.
   qputenv("OMASNAP_TEST_CHECK", "nomodel");
@@ -1222,6 +1268,155 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
     }
   }
   qputenv("PATH", withStandIn);
+
+  // Subject mode: main has asked --check, so the overlay doesn't. A click
+  // lifts; Esc stops the lift and keeps the overlay; Ctrl+A is not the
+  // mode's, and a picture taken over leaves the mode behind.
+  qputenv("OMASNAP_TEST_LIFT", "slow");
+  {
+    calls();
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::Subject);
+    const bool ready = prepare(editor);
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(350, 230));
+    const bool started = editor.liftingForTest();
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    if (!ready || !started || editor.liftingForTest() || !editor.isVisible() ||
+        !editor.selectingForTest() || count(calls(), QStringLiteral("--check")) != 0) {
+      error = QStringLiteral("In subject mode a click did not lift, Esc did not "
+                             "stop the lift and keep the overlay, or it asked --check");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+    const bool stayed = editor.selectingForTest() && editor.subjectModeForTest();
+    QImage other(300, 200, QImage::Format_ARGB32_Premultiplied);
+    other.fill(Qt::white);
+    editor.adoptStitchedForTest(other);
+    if (!stayed || !editor.editingForTest() || editor.subjectModeForTest()) {
+      error = QStringLiteral("Subject mode took Ctrl+A, or outlived the "
+                             "picture that replaced the screen");
+      return false;
+    }
+  }
+  // It reads the frame as it opens; a click lifts from that reading, of the
+  // very bytes it is given, and the reading goes with the overlay.
+  qunsetenv("OMASNAP_TEST_LIFT");
+  {
+    calls();
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::Subject);
+    const bool ready = prepare(editor);
+    const bool read = QTest::qWaitFor(
+        [&] { return editor.liftReadingForTest() && !editor.liftReadingRunningForTest(); },
+        3000);
+    QStringList asked = calls();
+    const bool atOpen = count(asked, QStringLiteral("--save-reading")) == 1;
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(350, 230));
+    const bool landed = QTest::qWaitFor([&] { return editor.editingForTest(); }, 8000);
+    asked = calls();
+    if (!ready || !read || !atOpen || !landed ||
+        editor.currentSelection() != QRectF(0, 0, 100, 60) ||
+        count(asked, QStringLiteral("--reading ") + runtime) != 1 || !scratch().isEmpty()) {
+      error = QStringLiteral("Subject mode did not read at open and lift from it, "
+                             "or left the reading (%1; left %2)")
+                  .arg(asked.join(QLatin1String(" | ")), scratch().join(QLatin1Char(' ')));
+      return false;
+    }
+  }
+  // A click before the reading is done waits for it; Esc stops the lift but
+  // not the reading, which the next click would use; closing stops it and
+  // takes its file away.
+  qputenv("OMASNAP_TEST_READ", "slow");
+  {
+    QFile::remove(readPidPath);
+    qint64 pid = 0;
+    bool waited = false;
+    {
+      calls();
+      CaptureEditor editor(capture, CaptureEditor::CaptureMode::Subject);
+      prepare(editor);
+      const bool reading = QTest::qWaitFor([&] { return readingPid() > 0; }, 3000);
+      pid = readingPid();
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(350, 230));
+      QTest::qWait(200);
+      waited = reading && editor.liftingForTest() &&
+               count(calls(), QStringLiteral("--at")) == 0;
+      QTest::keyClick(&editor, Qt::Key_Escape);
+      waited = waited && !editor.liftingForTest() && editor.liftReadingRunningForTest();
+      QTest::keyClick(&editor, Qt::Key_Escape);
+    }
+    if (!waited || !QTest::qWaitFor([&] { return gone(pid); }, 3000) ||
+        !scratch().isEmpty()) {
+      error = QStringLiteral("A click did not wait for subject mode's reading, or "
+                             "closing the overlay left omalift running or its "
+                             "reading (%1)")
+                  .arg(scratch().join(QLatin1Char(' ')));
+      return false;
+    }
+  }
+  qunsetenv("OMASNAP_TEST_READ");
+  // An overlay that died left its reading: the next subject mode takes it
+  // away, and follows no link doing it.
+  {
+    const QTemporaryDir outside;
+    QFile kept(QDir(outside.path()).filePath(QStringLiteral("kept")));
+    if (!kept.open(QIODevice::WriteOnly)) {
+      error = QStringLiteral("Could not write a file for the sweep to leave");
+      return false;
+    }
+    kept.close();
+    QDir().mkpath(runtime);
+    const QString stale = QDir(runtime).filePath(QStringLiteral("lift-2147483646-dead"));
+    QDir().mkpath(stale);
+    QFile reading(QDir(stale).filePath(QStringLiteral("reading")));
+    if (!reading.open(QIODevice::WriteOnly)) {
+      error = QStringLiteral("Could not write a stale reading");
+      return false;
+    }
+    reading.close();
+    QFile::link(kept.fileName(), QDir(stale).filePath(QStringLiteral("link")));
+    const QString linked = QDir(runtime).filePath(QStringLiteral("lift-2147483645-link"));
+    QFile::link(outside.path(), linked);
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::Subject);
+    const bool ready = prepare(editor);
+    const bool read = QTest::qWaitFor([&] { return !editor.liftReadingRunningForTest(); }, 3000);
+    const bool swept = !QFileInfo::exists(stale) && QFile::exists(kept.fileName()) &&
+                       QFileInfo(linked).isSymLink();
+    QFile::remove(linked);
+    if (!ready || !read || !swept) {
+      error = QStringLiteral("A dead overlay's reading was not swept, or the "
+                             "sweep followed a link");
+      return false;
+    }
+  }
+  if (!scratch().isEmpty()) {
+    error = QStringLiteral("A subject overlay closed with its reading left: %1")
+                .arg(scratch().join(QLatin1Char(' ')));
+    return false;
+  }
+  // `omasnap --capture-subject` (or `subject`) asks --check before it opens
+  // anything, and says why it can't lift with status 1.
+  qputenv("OMASNAP_TEST_CHECK", "nomodel");
+  for (const QString &target : {QStringLiteral("--capture-subject"), QStringLiteral("subject")}) {
+    QProcess omasnap;
+    // Qt sends qCritical to the journal, not stderr, when stderr isn't a
+    // terminal; the test reads what omasnap says.
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+    omasnap.setProcessEnvironment(environment);
+    omasnap.start(QStringLiteral(OMASNAP_BINARY), {target});
+    const bool ended = omasnap.waitForFinished(10000);
+    const QString said = QString::fromUtf8(omasnap.readAllStandardError());
+    if (!ended || omasnap.exitStatus() != QProcess::NormalExit || omasnap.exitCode() != 1 ||
+        !said.contains(QStringLiteral(
+            "Subject capture can't lift: The MobileSAM model is not installed"))) {
+      error = QStringLiteral("omasnap %1 without a model did not exit 1 with "
+                             "omalift's reason (exit %2: %3)")
+                  .arg(target)
+                  .arg(omasnap.exitCode())
+                  .arg(said.trimmed());
+      return false;
+    }
+  }
+  qunsetenv("OMASNAP_TEST_CHECK");
   return true;
 }
 

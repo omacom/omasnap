@@ -80,9 +80,17 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   const QCommandLineOption regionOption(
       QStringLiteral("capture-region"),
       QStringLiteral("Start in freeform region selection mode."));
+  const QCommandLineOption subjectOption(
+      QStringLiteral("capture-subject"),
+      QStringLiteral("Start in subject mode: click a thing on screen to lift "
+                     "it onto transparency, cropped to it. Needs omalift "
+                     "able to lift (omalift --check); otherwise prints why "
+                     "and exits with status 1. "
+                     "In the default mode, press and hold does the same."));
   parser.addOption(fullscreenOption);
   parser.addOption(windowOption);
   parser.addOption(regionOption);
+  parser.addOption(subjectOption);
   const QCommandLineOption copyOption(
       QStringLiteral("copy"),
       QStringLiteral("Copy the capture without opening an editor or pin."));
@@ -148,7 +156,7 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   parser.addOption(scrollOption);
   parser.addPositionalArgument(
       QStringLiteral("target"),
-      QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll) or the "
+      QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll, subject) or the "
                      "path of an image file to edit."),
       QStringLiteral("[target]"));
 }

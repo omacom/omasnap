@@ -1414,13 +1414,17 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             case CaptureMode::Region:
               setStatus(QStringLiteral("Drag to select an area"));
               break;
+            case CaptureMode::Subject:
+              subjectMode_ = true;
+              setStatus(QStringLiteral("Click a subject to lift it"));
+              readAheadAtOpen();
+              break;
             case CaptureMode::Scroll:
               scrollMode_ = true;
               setStatus(QStringLiteral("Drag to select a scrolling region · "
                                        "the page inside stays live"));
               break;
             case CaptureMode::File:
-            case CaptureMode::Subject:
               break;
             }
             updatePointerCursor();
@@ -1488,13 +1492,29 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     scrollMode_ = true;
     setStatus(QStringLiteral(
         "Drag to select a scrolling region · the page inside stays live"));
+  } else if (mode == CaptureMode::Subject) {
+    subjectMode_ = true;
+    setStatus(QStringLiteral("Click a subject to lift it"));
   }
+  // Subject mode opens only once main has heard `omalift --check` say it
+  // can lift, so it doesn't ask again; it reads the frame straight away.
+  if (mode == CaptureMode::Subject) {
+    liftAvailable_ = true;
+    liftLookedUp_ = true;
+    readAheadAtOpen();
+  }
+  connect(&readAheadWatcher_, &QFutureWatcher<LiftReadAheadResult>::finished, this, [this] {
+    if (liftWaitsForReading_ && liftState_ == LiftState::Working) {
+      liftWaitsForReading_ = false;
+      runLift();
+    }
+  });
   // omalift is optional, and being installed is not enough: `omalift
   // --check` says whether it can lift here (its model there too). Asked
   // once, off the UI thread; until it says yes a press is exactly what it
   // always was: no hold timer, no message. A file opened to edit never
   // selects on the screen, so it doesn't ask.
-  if (mode != CaptureMode::File) {
+  if (mode != CaptureMode::File && mode != CaptureMode::Subject) {
     connect(&liftLookup_, &QFutureWatcher<QString>::finished, this, [this] {
       liftAvailable_ = liftLookup_.result().isEmpty();
       liftLookedUp_ = true;
@@ -1572,7 +1592,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
       liftState_ = LiftState::Nothing;
       liftNotice_ = QStringLiteral("No subject here");
       liftNoticeTimer_.start();
-      setStatus({});
+      setStatus(subjectMode_ ? QStringLiteral("Click a subject to lift it")
+                             : QString());
       break;
     case SubjectLift::Outcome::Failed:
       // omalift is broken, not the picture: said in the status line, which
@@ -1641,10 +1662,14 @@ CaptureEditor::~CaptureEditor() {
   // end: a fraction of a second for a whole screen.
   disconnect(&liftWatcher_, nullptr, this, nullptr);
   disconnect(&liftLookup_, nullptr, this, nullptr);
+  disconnect(&readAheadWatcher_, nullptr, this, nullptr);
   if (liftCancel_)
     liftCancel_->store(true);
+  dropReadAhead();
   liftWatcher_.waitForFinished();
   liftLookup_.waitForFinished();
+  // The reading's worker takes its file away as it ends.
+  readAheadWatcher_.waitForFinished();
   // Output completion closes the window before history compression finishes.
   // Drain those value-only workers after the surface has gone; main releases
   // the instance lock first so another capture cannot terminate this save.
@@ -4108,6 +4133,8 @@ void CaptureEditor::enterEdit(QString status) {
 }
 
 void CaptureEditor::enterSelectedCapture(QString editStatus) {
+  // A capture is chosen: no lift will come from subject mode's reading.
+  dropReadAhead();
   if (quickOutputMode_ != QuickOutputMode::None) {
     if (configuredCustomDefaultPending_) {
       pendingSelectedCapture_ = std::move(editStatus);
@@ -4269,6 +4296,7 @@ void CaptureEditor::chooseWindow(int index) {
   redactionBaseStale_ = true;
   smartMode_ = false;
   windowMode_ = false;
+  subjectMode_ = false;
   editedMode_ = CaptureMode::Window;
   enterSelectedCapture(QStringLiteral(
       "Window selected · Select moves layers · Ctrl+wheel zooms · outer handles "
@@ -4994,6 +5022,7 @@ void CaptureEditor::handleToolbar(const QString &action) {
 void CaptureEditor::closeEvent(QCloseEvent *event) {
   cancelSaveAs();
   if (!event->spontaneous()) {
+    dropReadAhead();
     QWidget::closeEvent(event);
     return;
   }
@@ -5094,7 +5123,10 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       liftState_ = LiftState::Idle;
     }
     if (event->matches(QKeySequence::SelectAll)) {
-      selectFullscreen();
+      // Subject mode only lifts, like its R, S and Tab; its guide offers
+      // nothing else.
+      if (!subjectMode_)
+        selectFullscreen();
       return;
     }
     if ((event->key() == Qt::Key_E || event->key() == Qt::Key_A) &&
@@ -5133,7 +5165,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
         chooseWindow(hoveredWindow_);
       return;
     }
-    if (!windowMode_ && !dragging_ && event->key() == Qt::Key_R &&
+    if (!windowMode_ && !subjectMode_ && !dragging_ && event->key() == Qt::Key_R &&
         !event->modifiers()) {
       // R brings back the last region drawn this session, written for this
       // monitor at this size; anything else in the file is simply ignored.
@@ -5155,7 +5187,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       }
       return;
     }
-    if (event->key() == Qt::Key_S && !event->modifiers()) {
+    if (event->key() == Qt::Key_S && !event->modifiers() && !subjectMode_) {
       setScrollMode(!scrollMode_);
       return;
     }
@@ -5176,7 +5208,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       return;
     }
     if ((event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab) &&
-        !windowMode_ && !scrollMode_) {
+        !windowMode_ && !scrollMode_ && !subjectMode_) {
       cycleRegionAspect(event->key() == Qt::Key_Tab &&
                         !event->modifiers().testFlag(Qt::ShiftModifier));
       event->accept();
@@ -6398,6 +6430,12 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       chooseWindow(windowAt(cursor_));
       return;
     }
+    if (subjectMode_) {
+      // A recent being opened is the picture now, not the screen.
+      if (!reopenPending_)
+        startLift(cursor_);
+      return;
+    }
     dragStart_ = cursor_;
     selection_ = {};
     dragging_ = true;
@@ -7408,6 +7446,7 @@ bool CaptureEditor::hasLiveScreen() const {
 
 void CaptureEditor::setScrollMode(bool enabled) {
   smartMode_ = false;
+  subjectMode_ = false;
   scrollMode_ = enabled;
   if (enabled)
     windowMode_ = false;
@@ -7514,7 +7553,10 @@ void CaptureEditor::startLift(const QPointF &point) {
   if (liftCancel_)
     liftCancel_->store(true);
   liftCancel_ = std::make_shared<std::atomic_bool>(false);
-  runLift();
+  // Subject mode's reading still going: the lift runs from it once done.
+  liftWaitsForReading_ = readAhead_ && !readAheadWatcher_.isFinished();
+  if (!liftWaitsForReading_)
+    runLift();
   // Nothing is said while it reads: the patch of light at the press is
   // the sign, and Esc still stops it.
   setStatus({});
@@ -7545,15 +7587,24 @@ void CaptureEditor::runLift() {
   const QSizeF view = size();
   const qreal dpr = devicePixelRatioF();
   const QImage backdrop = dimmedBackdrop_.toImage();
+  // Subject mode's frame, encoded once, and its reading: the very bytes the
+  // reading is of go to the lift.
+  LiftReadAheadResult ahead;
+  if (readAhead_ && readAheadWatcher_.isFinished() &&
+      readAheadWatcher_.future().resultCount() > 0)
+    ahead = readAheadWatcher_.result();
+  const QString reading =
+      ahead.reading.outcome == LiftReading::Outcome::Ready ? ahead.path : QString();
   liftWatcher_.setFuture(QtConcurrent::run(
       [source, pixel, density, turn, shadowSigma, view, dpr, backdrop,
-       cancel = liftCancel_] {
+       frame = ahead.frame, reading, cancel = liftCancel_] {
         LiftJob job;
         if (cancel->load()) {
           job.lift.outcome = SubjectLift::Outcome::Cancelled;
           return job;
         }
-        job.lift = liftSubject(encodeLiftFrame(source), pixel, *cancel);
+        job.lift = liftSubject(frame.png.isEmpty() ? encodeLiftFrame(source) : frame,
+                               pixel, *cancel, reading);
         if (job.lift.outcome != SubjectLift::Outcome::Lifted || cancel->load())
           return job;
         job.light = liftLight(job.lift.cutout, density,
@@ -7566,6 +7617,7 @@ void CaptureEditor::runLift() {
 
 void CaptureEditor::cancelLift() {
   liftHoldTimer_.stop();
+  liftWaitsForReading_ = false;
   liftBreathTimer_.stop();
   liftAnimTimer_.stop();
   liftRestTimer_.stop();
@@ -7581,9 +7633,47 @@ void CaptureEditor::cancelLift() {
   selection_ = {};
   if (smartMode_)
     hoveredWindow_ = windowAt(cursor_);
-  setStatus({});
+  setStatus(subjectMode_ ? QStringLiteral("Click a subject to lift it")
+                         : QString());
   updatePointerCursor();
   update();
+}
+
+void CaptureEditor::readAheadAtOpen() {
+  if (!subjectMode_ || !liftAvailable_ || phase_ != Phase::Select ||
+      capture_.source.isNull() || readAhead_)
+    return;
+  auto ahead = std::make_shared<LiftReadAhead>();
+  readAhead_ = ahead;
+  readAheadWatcher_.setFuture(QtConcurrent::run([ahead, image = capture_.source] {
+    // Readings an overlay that crashed or was killed left behind go first.
+    sweepLiftScratch();
+    LiftReadAheadResult result;
+    result.reading.outcome = LiftReading::Outcome::Cancelled;
+    if (!ahead->cancel.load()) {
+      ahead->directory = createLiftScratch();
+      // Encoded once, and the same bytes go to the lift.
+      result.frame = encodeLiftFrame(image);
+    }
+    if (!ahead->cancel.load() && !ahead->directory.isEmpty()) {
+      result.path = QDir(ahead->directory).filePath(QStringLiteral("reading"));
+      result.reading = saveLiftReading(result.frame, result.path, ahead->cancel);
+    }
+    if (ahead->released.exchange(true))
+      removeLiftScratch(ahead->directory);
+    return result;
+  }));
+}
+
+void CaptureEditor::dropReadAhead() {
+  if (!readAhead_)
+    return;
+  // Kills omalift if it is still reading; whichever of this and its worker
+  // ends last takes the file away.
+  readAhead_->cancel.store(true);
+  if (readAhead_->released.exchange(true))
+    removeLiftScratch(readAhead_->directory);
+  readAhead_.reset();
 }
 
 void CaptureEditor::landLift() {
@@ -7796,6 +7886,8 @@ void CaptureEditor::paintLift(QPainter &painter) {
 
 void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
                                const QString &status) {
+  // Another picture: the reading of the screen is of no use any more.
+  dropReadAhead();
   // Another picture taken over (a reopened recent) while omalift reads:
   // its answer would replace this one, so it is stopped. A lift that lands
   // comes here itself, already Idle.
@@ -7835,6 +7927,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   scrollMode_ = false;
   smartMode_ = false;
   windowMode_ = false;
+  subjectMode_ = false;
   hoveredWindow_ = -1;
   handedImage_ = true;
   editedMode_ = kind;
@@ -7891,6 +7984,7 @@ void CaptureEditor::returnToSelect() {
   selection_ = {};
   smartMode_ = false;
   windowMode_ = false;
+  subjectMode_ = false;
   hoveredWindow_ = -1;
   redactionBaseStale_ = true;
   scheduleSnapshot();
@@ -8181,6 +8275,7 @@ void CaptureEditor::completeReopenRecent(const ReopenResult &result) {
 void CaptureEditor::selectFullscreen() {
   smartMode_ = false;
   windowMode_ = false;
+  subjectMode_ = false;
   dragging_ = false;
   hoveredWindow_ = -1;
   selection_ = QRectF(QPointF(), capture_.previewSize);
@@ -8199,6 +8294,9 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
         {QStringLiteral("R"), QStringLiteral("Last region")},
         {QStringLiteral("S"), QStringLiteral("Scrolling region")},
         {QStringLiteral("Esc"), QStringLiteral("Close")}};
+  else if (subjectMode_)
+    hotkeys = {{QStringLiteral("Click"), QStringLiteral("Subject")},
+               {QStringLiteral("Esc"), QStringLiteral("Close")}};
   else
     hotkeys = {{QStringLiteral("Drag"), QStringLiteral("Area")},
                {QStringLiteral("Ctrl+A"), QStringLiteral("Fullscreen")},
@@ -8207,7 +8305,7 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
                {QStringLiteral("Esc"), QStringLiteral("Close")}};
   if (smartMode_ && liftAvailable_)
     hotkeys.insert(2, {QStringLiteral("Hold"), QStringLiteral("Subject")});
-  if (!scrollMode_ && !windowMode_)
+  if (!scrollMode_ && !windowMode_ && !subjectMode_)
     hotkeys.insert(hotkeys.size() - 1,
                    {QStringLiteral("Tab"),
                     QStringLiteral("Aspect: %1").arg(regionAspectLabel())});

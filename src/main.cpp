@@ -203,7 +203,8 @@ int main(int argc, char **argv) {
   CaptureEditor::CaptureMode captureMode = CaptureEditor::CaptureMode::Smart;
   int requestedModes = parser.isSet(QStringLiteral("capture-fullscreen")) +
                        parser.isSet(QStringLiteral("capture-window")) + parser.isSet(QStringLiteral("capture-region")) +
-                       parser.isSet(QStringLiteral("scroll"));
+                       parser.isSet(QStringLiteral("scroll")) +
+                       parser.isSet(QStringLiteral("capture-subject"));
   if (parser.isSet(QStringLiteral("capture-fullscreen")))
     captureMode = CaptureEditor::CaptureMode::Fullscreen;
   else if (parser.isSet(QStringLiteral("capture-window")))
@@ -212,6 +213,8 @@ int main(int argc, char **argv) {
     captureMode = CaptureEditor::CaptureMode::Scroll;
   else if (parser.isSet(QStringLiteral("capture-region")))
     captureMode = CaptureEditor::CaptureMode::Region;
+  else if (parser.isSet(QStringLiteral("capture-subject")))
+    captureMode = CaptureEditor::CaptureMode::Subject;
 
   const QStringList positional = parser.positionalArguments();
   if (parser.isSet(QStringLiteral("pin")) || parser.isSet(QStringLiteral("preview"))) {
@@ -251,6 +254,8 @@ int main(int argc, char **argv) {
         captureMode = CaptureEditor::CaptureMode::Region;
       else if (mode == QStringLiteral("scroll"))
         captureMode = CaptureEditor::CaptureMode::Scroll;
+      else if (mode == QStringLiteral("subject"))
+        captureMode = CaptureEditor::CaptureMode::Subject;
       else {
         qCritical().noquote()
             << QStringLiteral("Unknown capture target: %1").arg(mode);
@@ -269,6 +274,18 @@ int main(int argc, char **argv) {
   if (clipboardInput && (!filePath.isEmpty() || requestedModes > 0)) {
     qCritical() << "Clipboard input cannot be combined with another target";
     return 2;
+  }
+  // Subject mode is all lifting; with an omalift that can't lift (missing,
+  // without its model, too old) it would be an overlay that can do nothing,
+  // so say why instead of opening it. Asked before the overlay exists, so
+  // waiting for the answer (a few milliseconds) holds nothing up.
+  if (filePath.isEmpty() && !clipboardInput &&
+      captureMode == CaptureEditor::CaptureMode::Subject) {
+    if (const QString why = subjectLiftUnavailable(); !why.isEmpty()) {
+      qCritical().noquote()
+          << QStringLiteral("Subject capture can't lift: %1").arg(why);
+      return 1;
+    }
   }
   // A --notify toast's Edit reopens its capture's layers from the recent
   // shelf, like the overlay's recent cards; the image given alongside is the

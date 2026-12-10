@@ -181,7 +181,15 @@ Explicit starting modes:
 omasnap --capture-region
 omasnap --capture-window
 omasnap --capture-fullscreen
+omasnap --capture-subject
 ```
+
+In subject mode a click lifts the thing under the pointer out of its
+background, as press and hold does in smart selection. The mode starts
+reading the screen as it opens, so a click a couple of seconds in lifts
+almost at once; a click before then waits for the reading. It needs
+`omalift` able to lift (`omalift --check`); otherwise `--capture-subject`
+prints omalift's reason and exits with status 1.
 
 Scroll capture stitches a region that is taller (or wider) than the screen:
 
@@ -432,8 +440,9 @@ for the rest of an overlay once a lift has failed.
 Press `S` before drawing to select a scrolling region; once drawn, the page
 inside it goes live and the scroll controls appear in place. A small **Scroll
 capture** button under an image already open in the editor turns that region
-into a scrolling capture. Explicit `region`, `windows`, `fullscreen`, and
-`scroll` command-line targets remain available for scripts and keybindings.
+into a scrolling capture. Explicit `region`, `windows`, `fullscreen`,
+`scroll`, and `subject` command-line targets remain available for scripts
+and keybindings.
 While scrolling, use the on-screen Done and Cancel buttons, or `Enter` and
 `Esc` when the overlay has keyboard focus. Move the pointer back over the
 controls to return focus from the live page.
@@ -442,7 +451,7 @@ controls to return focus from the live page.
 |---|---|
 | Click | In smart mode, capture the window under the pointer, or the full monitor outside any window |
 | Drag | Select a region, with its native pixel size shown at the pointer |
-| Hold | With `omalift` able to lift, in smart mode, press and hold still for half a second to lift the subject under the pointer |
+| Hold | With `omalift` able to lift, in smart mode, press and hold still for half a second to lift the subject under the pointer (a click, in subject mode) |
 | `Tab` / `Shift+Tab` | Cycle the region's shape: free (default), square, 3:4, 16:9; works mid-drag |
 | `S` | Toggle scrolling-region mode |
 | `E` / `A` | Toggle annotation after capture; the capture guide shows on/off, and the choice also applies to scrolling captures |
