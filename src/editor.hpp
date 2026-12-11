@@ -882,9 +882,9 @@ private:
   bool adjustingSelection_ = false;
   QTimer adjustSettleTimer_;
   int textSizeIndex_ = 1;
+  /// Style and typeface for the next label. T and Shift+T cycle them, and
+  /// the last choice is remembered for later captures.
   TextBackground textBackground_ = TextBackground::Pill;
-  /// Typeface for the next label; Shift+T cycles it without changing Neucha's
-  /// role as the session default.
   TextFont textFont_ = TextFont::Neucha;
   qreal spotlightMagnification_ = 2.0;
   /// Ring drawn around a spotlight's opening; 0 draws none.

@@ -9398,10 +9398,25 @@ bool runCenteredCreationSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+/** Forgets the remembered next-text style and font now and again when the
+ *  returned guard leaves scope, so a check that cycles them starts from
+ *  Neucha on a pill and leaves no choice behind for later checks. */
+[[nodiscard]] auto forgetTextChoicesAround() {
+  const auto forget = [] {
+    setStateMarker(QStringLiteral("text-style"), false);
+    setStateMarker(QStringLiteral("text-font"), false);
+    finishSavingStateMarkers();
+  };
+  forget();
+  return qScopeGuard(forget);
+}
+
 /** Bundled fonts resolve without system dependencies, render as distinct
- *  faces, cycle for the next/selected label, and survive the operation log. */
+ *  faces, cycle for the next/selected label, survive the operation log, and
+ *  are remembered for a later capture. */
 bool runTextFontSmoke(QApplication &application, QString &error) {
   error = QStringLiteral("Text font smoke failed");
+  const auto forgetTextChoices = forgetTextChoicesAround();
   const std::array<std::pair<TextFont, QString>, 3> fonts{{
       {TextFont::Neucha, QStringLiteral("Neucha")},
       {TextFont::JetBrainsMono, QStringLiteral("JetBrains Mono")},
@@ -9569,6 +9584,45 @@ bool runTextFontSmoke(QApplication &application, QString &error) {
   if (!editor.statusForTest().contains(QStringLiteral("Neucha"))) {
     error = QStringLiteral("Shift+T did not cycle Inter back to Neucha");
     return false;
+  }
+
+  // The next-text style and font carry over to a later capture.
+  QTest::keyClick(&editor, Qt::Key_T);
+  QTest::keyClick(&editor, Qt::Key_T, Qt::ShiftModifier);
+  if (!editor.statusForTest().contains(QStringLiteral("JetBrains Mono"))) {
+    error = QStringLiteral("Shift+T did not cycle Neucha to JetBrains Mono");
+    return false;
+  }
+  finishSavingStateMarkers();
+  {
+    CaptureEditor next(capture);
+    next.resize(800, 600);
+    next.show();
+    application.processEvents();
+    QTest::mousePress(&next, Qt::LeftButton, Qt::NoModifier, QPoint(100, 100));
+    QTest::mouseMove(&next, QPoint(700, 500), 20);
+    QTest::mouseRelease(&next, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(700, 500));
+    application.processEvents();
+    QTest::keyClick(&next, Qt::Key_T);
+    if (next.armedToolForTest() != CaptureEditor::Tool::Text) {
+      error = QStringLiteral("T did not arm Text in a later capture");
+      return false;
+    }
+    QTest::mouseClick(&next, Qt::LeftButton, Qt::NoModifier, QPoint(250, 250));
+    application.processEvents();
+    QTest::keyClicks(QApplication::focusWidget(), QStringLiteral("Again"));
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Return,
+                    Qt::ControlModifier);
+    application.processEvents();
+    const QVector<Annotation> &placed = next.currentAnnotationsForTest();
+    if (placed.isEmpty() || placed.constLast().kind != Annotation::Kind::Text ||
+        placed.constLast().textFont != TextFont::JetBrainsMono ||
+        placed.constLast().textBackground != TextBackground::Outline) {
+      error = QStringLiteral("A later capture forgot the text style and font");
+      return false;
+    }
+    next.close();
   }
 
   QTemporaryDir directory;
@@ -9811,6 +9865,7 @@ bool runTextPillRenderingCheck(QString &error) {
 }
 
 bool runTextPillSmoke(QApplication &application, QString &error) {
+  const auto forgetTextChoices = forgetTextChoicesAround();
   CaptureData capture;
   capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = {0, 0, 800, 600};
