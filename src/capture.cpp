@@ -35,6 +35,7 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QtTypes>
 
 #include <QUrl>
@@ -44,7 +45,10 @@
 #include <utility>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <numbers>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -322,22 +326,33 @@ struct ProcessResult {
   int exitCode = -1;
   bool finished = false;
   bool outputTooLarge = false;
+  bool started = true;
+  bool cancelled = false;
+  /// It ended, but by a signal rather than an exit of its own.
+  bool crashed = false;
 };
 
 /// Runs `program` and collects its output. With `maxOutputBytes` set, stdout
 /// is read as it arrives and the process is stopped as soon as it exceeds
-/// that size, so a large or endless stream is never buffered in full.
+/// that size, so a large or endless stream is never buffered in full. With
+/// `cancelled` as well, the flag is checked between waits of at most 50 ms
+/// each (two to a pass, so about every 100 ms at worst) and setting it kills
+/// the process.
 ProcessResult runProcess(const QString &program, const QStringList &arguments,
                          const QByteArray &input = {}, int timeoutMs = 10000,
                          const QProcessEnvironment &environment = {},
-                         qint64 maxOutputBytes = -1) {
+                         qint64 maxOutputBytes = -1,
+                         const std::atomic_bool *cancelled = nullptr) {
   QProcess process;
   process.setProcessChannelMode(QProcess::SeparateChannels);
   if (!environment.isEmpty())
     process.setProcessEnvironment(environment);
   process.start(program, arguments);
-  if (!process.waitForStarted(2000))
-    return {{}, process.errorString().toUtf8(), -1, false};
+  if (!process.waitForStarted(2000)) {
+    ProcessResult failed{{}, process.errorString().toUtf8(), -1, false};
+    failed.started = false;
+    return failed;
+  }
 
   if (!input.isEmpty())
     process.write(input);
@@ -345,20 +360,29 @@ ProcessResult runProcess(const QString &program, const QStringList &arguments,
   if (maxOutputBytes >= 0) {
     QByteArray output;
     const QDeadlineTimer deadline(timeoutMs);
-    while (process.state() != QProcess::NotRunning && !deadline.hasExpired()) {
-      const int remaining =
-          static_cast<int>(std::max<qint64>(1, deadline.remainingTime()));
-      const bool ready = process.waitForReadyRead(remaining);
+    const auto slice = [&deadline, cancelled] {
+      const qint64 remaining = std::max<qint64>(1, deadline.remainingTime());
+      return static_cast<int>(cancelled ? std::min<qint64>(remaining, 50)
+                                        : remaining);
+    };
+    while (process.state() != QProcess::NotRunning && !deadline.hasExpired() &&
+           !(cancelled && cancelled->load())) {
+      const bool ready = process.waitForReadyRead(slice());
       output += process.readAllStandardOutput();
       if (output.size() > maxOutputBytes)
         break;
       // Once the child closes stdout before exiting, waitForReadyRead()
       // returns false immediately; wait for exit instead of busy-spinning.
-      if (!ready && process.state() != QProcess::NotRunning) {
-        const qint64 waitMs = deadline.remainingTime();
-        if (waitMs > 0)
-          process.waitForFinished(static_cast<int>(waitMs));
-      }
+      if (!ready && process.state() != QProcess::NotRunning &&
+          !deadline.hasExpired())
+        process.waitForFinished(slice());
+    }
+    if (cancelled && cancelled->load()) {
+      process.kill();
+      process.waitForFinished(1000);
+      ProcessResult stopped;
+      stopped.cancelled = true;
+      return stopped;
     }
     output += process.readAllStandardOutput();
     if (output.size() > maxOutputBytes) {
@@ -375,8 +399,10 @@ ProcessResult runProcess(const QString &program, const QStringList &arguments,
     }
     const bool normalExit =
         finished && process.exitStatus() == QProcess::NormalExit;
-    return {output, process.readAllStandardError(),
-            normalExit ? process.exitCode() : -1, normalExit};
+    ProcessResult result{output, process.readAllStandardError(),
+                         normalExit ? process.exitCode() : -1, normalExit};
+    result.crashed = finished && !normalExit;
+    return result;
   }
   const bool finished = process.waitForFinished(timeoutMs);
   if (!finished) {
@@ -2774,6 +2800,295 @@ QString recognizeText(const QImage &image, QString &error) {
   if (text.isEmpty())
     error = QStringLiteral("No text found in selection");
   return text;
+}
+
+QString subjectLiftUnavailable() {
+  // Installed is not enough: without its model omalift can only fail.
+  // `omalift --check` says, in a few milliseconds, without a picture.
+  const ProcessResult checked =
+      runProcess(QStringLiteral("omalift"), {QStringLiteral("--check")}, {}, 3000);
+  if (!checked.started)
+    return QStringLiteral("omalift was not found");
+  if (!checked.finished)
+    return QStringLiteral("omalift --check did not answer");
+  if (checked.exitCode == 0)
+    return {};
+  const QStringList lines = QString::fromUtf8(checked.error)
+                                .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  return lines.isEmpty() ? QStringLiteral("omalift can't lift here")
+                         : lines.first().trimmed();
+}
+
+EncodedFrame encodeLiftFrame(const QImage &image) {
+  EncodedFrame frame;
+  QBuffer buffer(&frame.png);
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer))
+    frame.png.clear();
+  else
+    frame.image = image;
+  return frame;
+}
+
+namespace {
+
+constexpr QLatin1StringView kLiftScratchPrefix("lift-");
+
+/// The process a scratch directory's name says made it, or 0.
+pid_t liftScratchOwner(const QString &name) {
+  if (!name.startsWith(kLiftScratchPrefix))
+    return 0;
+  bool ok = false;
+  const qint64 pid = name.mid(kLiftScratchPrefix.size())
+                         .section(QLatin1Char('-'), 0, 0)
+                         .toLongLong(&ok);
+  return ok && pid > 0 ? static_cast<pid_t>(pid) : 0;
+}
+
+/// Removes `name` under `parent` and what is directly in it, never following
+/// a link: a link in it goes as a link, a link or anything but a directory
+/// of this user's under its name is left alone, and so is a directory in it
+/// (omalift writes none), which then keeps it.
+void removeLiftScratchAt(int parent, const QByteArray &name) {
+  struct stat status {};
+  if (::fstatat(parent, name.constData(), &status, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !S_ISDIR(status.st_mode) || status.st_uid != ::getuid())
+    return;
+  const int folder =
+      ::openat(parent, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (folder < 0)
+    return;
+  if (DIR *entries = ::fdopendir(folder)) {
+    while (const dirent *entry = ::readdir(entries)) {
+      const char *child = entry->d_name;
+      if (std::strcmp(child, ".") == 0 || std::strcmp(child, "..") == 0)
+        continue;
+      struct stat inner {};
+      if (::fstatat(folder, child, &inner, AT_SYMLINK_NOFOLLOW) == 0 &&
+          !S_ISDIR(inner.st_mode))
+        ::unlinkat(folder, child, 0);
+    }
+    ::closedir(entries);  // closes `folder` too
+  } else {
+    ::close(folder);
+  }
+  ::unlinkat(parent, name.constData(), AT_REMOVEDIR);
+}
+
+}  // namespace
+
+QString createLiftScratch() {
+  const QString runtime = secureRuntimeDirectory();
+  if (runtime.isEmpty())
+    return {};
+  // Unique to this overlay: its process and a random part, made new (mkdir
+  // fails on anything already there, a link included).
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const QString path = QDir(runtime).filePath(
+        QStringLiteral("%1%2-%3")
+            .arg(kLiftScratchPrefix)
+            .arg(::getpid())
+            .arg(QRandomGenerator::system()->generate64(), 16, 16, QLatin1Char('0')));
+    if (::mkdir(QFile::encodeName(path).constData(), S_IRWXU) == 0)
+      return path;
+    if (errno != EEXIST)
+      return {};
+  }
+  return {};
+}
+
+void removeLiftScratch(const QString &directory) {
+  if (directory.isEmpty())
+    return;
+  const QFileInfo info(directory);
+  const int parent = ::open(QFile::encodeName(info.path()).constData(),
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0)
+    return;
+  removeLiftScratchAt(parent, QFile::encodeName(info.fileName()));
+  ::close(parent);
+}
+
+void sweepLiftScratch() {
+  // An overlay that crashed or was killed left its reading (8 MB) behind:
+  // whatever no running process owns goes.
+  const QString runtime = secureRuntimeDirectory();
+  if (runtime.isEmpty())
+    return;
+  const int parent =
+      ::open(QFile::encodeName(runtime).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parent < 0)
+    return;
+  QList<QByteArray> stale;
+  const int listing = ::dup(parent);
+  if (DIR *entries = listing >= 0 ? ::fdopendir(listing) : nullptr) {
+    while (const dirent *entry = ::readdir(entries)) {
+      const pid_t owner = liftScratchOwner(QFile::decodeName(entry->d_name));
+      if (owner > 0 && owner != ::getpid() && ::kill(owner, 0) != 0 && errno == ESRCH)
+        stale << QByteArray(entry->d_name);
+    }
+    ::closedir(entries);
+  } else if (listing >= 0) {
+    ::close(listing);
+  }
+  for (const QByteArray &name : stale)
+    removeLiftScratchAt(parent, name);
+  ::close(parent);
+}
+
+LiftReading saveLiftReading(const EncodedFrame &frame, const QString &path,
+                            const std::atomic_bool &cancelled) {
+  LiftReading reading;
+  if (frame.png.isEmpty() || path.isEmpty()) {
+    reading.message = QStringLiteral("Could not prepare the screenshot");
+    return reading;
+  }
+  // The slow half of a lift, about two seconds: the reading of the whole
+  // frame, which a click then lifts from in a fraction of a second.
+  const ProcessResult result =
+      runProcess(QStringLiteral("omalift"),
+                 {QStringLiteral("-"), QStringLiteral("--save-reading"), path},
+                 frame.png, 60000, {}, 1 << 20, &cancelled);
+  if (result.cancelled)
+    reading.outcome = LiftReading::Outcome::Cancelled;
+  else if (result.finished && !result.crashed && result.exitCode == 0)
+    reading.outcome = LiftReading::Outcome::Ready;
+  else
+    reading.message = QString::fromUtf8(result.error).trimmed();
+  return reading;
+}
+
+SubjectLift liftSubject(const EncodedFrame &frame, const QPoint &at,
+                        const std::atomic_bool &cancelled, const QString &reading) {
+  SubjectLift lift;
+  if (frame.png.isEmpty()) {
+    lift.message = QStringLiteral("Could not prepare the screenshot");
+    return lift;
+  }
+  if (cancelled.load()) {
+    lift.outcome = SubjectLift::Outcome::Cancelled;
+    return lift;
+  }
+  // The mask, cropped to the subject, goes to a file of its own, so standard
+  // output carries omalift's JSON alone, whatever a library logs on standard
+  // error; the cutout is made here from the frame Omasnap already holds.
+  // --screen: a press on a picture in a page means the thing in it, not the
+  // picture's rectangle. The model takes about two seconds on a laptop; a
+  // minute is a hang.
+  const QString runtime = secureRuntimeDirectory();
+  QTemporaryFile maskFile(QDir(runtime.isEmpty() ? QDir::tempPath() : runtime)
+                              .filePath(QStringLiteral("lift-mask-XXXXXX.png")));
+  if (!maskFile.open()) {
+    lift.message = QStringLiteral("Could not make a file for omalift's mask");
+    return lift;
+  }
+  maskFile.close();
+  QStringList arguments{QStringLiteral("-"), QStringLiteral("--at"),
+                        QStringLiteral("%1,%2").arg(at.x()).arg(at.y()),
+                        QStringLiteral("--mask"), QStringLiteral("--json"),
+                        QStringLiteral("--screen"), QStringLiteral("-o"),
+                        maskFile.fileName()};
+  // The frame already read, of these very bytes: the quick half alone.
+  if (!reading.isEmpty())
+    arguments << QStringLiteral("--reading") << reading;
+  const ProcessResult result = runProcess(QStringLiteral("omalift"), arguments, frame.png,
+                                          60000, {}, 1 << 20, &cancelled);
+  if (result.cancelled) {
+    lift.outcome = SubjectLift::Outcome::Cancelled;
+    return lift;
+  }
+  if (!result.started) {
+    lift.message = QStringLiteral("omalift could not start: %1")
+                       .arg(QString::fromUtf8(result.error));
+    return lift;
+  }
+  if (result.outputTooLarge) {
+    lift.message = QStringLiteral("omalift said more than its answer");
+    return lift;
+  }
+  if (result.crashed) {
+    lift.message = QStringLiteral("omalift crashed");
+    return lift;
+  }
+  if (!result.finished) {
+    lift.message = QStringLiteral("omalift did not finish");
+    return lift;
+  }
+  // Lifted or not, its answer is the JSON on standard output. Without one it
+  // failed, and its reason is its last line on standard error before it
+  // exited; a usage line follows only a command line it could not use.
+  const QJsonDocument document = QJsonDocument::fromJson(result.output);
+  const QJsonObject answer = document.isObject() ? document.object() : QJsonObject();
+  QString said = answer.value(QStringLiteral("reason")).toString();
+  if (said.isEmpty()) {
+    const QStringList lines =
+        QString::fromUtf8(result.error).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (auto line = lines.crbegin(); line != lines.crend(); ++line) {
+      const QString trimmed = line->trimmed();
+      if (!trimmed.isEmpty() && !trimmed.startsWith(QStringLiteral("Usage:"))) {
+        said = trimmed;
+        break;
+      }
+    }
+  }
+  // omalift's contract: 0 lifted, 1 nothing there, anything else failed.
+  if (result.exitCode == 1) {
+    lift.outcome = SubjectLift::Outcome::Nothing;
+    lift.message = said;
+    return lift;
+  }
+  if (result.exitCode != 0) {
+    lift.message = said.isEmpty()
+                       ? QStringLiteral("omalift exited with %1").arg(result.exitCode)
+                       : said;
+    return lift;
+  }
+  // Exit 0 promises the subject's mask and where it is in the frame sent;
+  // anything else is omalift failing, not an empty picture.
+  const QJsonObject subject = answer.value(QStringLiteral("subject")).toObject();
+  const QRect bounds(subject.value(QStringLiteral("x")).toInt(-1),
+                     subject.value(QStringLiteral("y")).toInt(-1),
+                     subject.value(QStringLiteral("width")).toInt(),
+                     subject.value(QStringLiteral("height")).toInt());
+  if (!answer.value(QStringLiteral("lifted")).toBool() || bounds.isEmpty() ||
+      !frame.image.rect().contains(bounds)) {
+    lift.message = QStringLiteral("omalift did not say where the subject is");
+    return lift;
+  }
+  const QImage mask =
+      QImage(maskFile.fileName(), "PNG").convertToFormat(QImage::Format_Grayscale8);
+  if (mask.isNull()) {
+    lift.message = QStringLiteral("omalift wrote no mask");
+    return lift;
+  }
+  if (mask.size() != bounds.size()) {
+    lift.message = QStringLiteral("omalift sent a %1 × %2 mask for a %3 × %4 subject")
+                       .arg(mask.width())
+                       .arg(mask.height())
+                       .arg(bounds.width())
+                       .arg(bounds.height());
+    return lift;
+  }
+  // The frame through the mask: a picture that was see-through already
+  // stays so, as omalift's own cutout keeps it.
+  QImage cutout = frame.image.copy(bounds).convertToFormat(QImage::Format_ARGB32);
+  bool any = false;
+  for (int y = 0; y < cutout.height(); ++y) {
+    auto *line = reinterpret_cast<QRgb *>(cutout.scanLine(y));
+    const uchar *alpha = mask.constScanLine(y);
+    for (int x = 0; x < cutout.width(); ++x) {
+      const int a = (qAlpha(line[x]) * alpha[x] + 127) / 255;
+      any = any || a > 0;
+      line[x] = qRgba(qRed(line[x]), qGreen(line[x]), qBlue(line[x]), a);
+    }
+  }
+  if (!any) {
+    lift.message = QStringLiteral("omalift sent an empty mask");
+    return lift;
+  }
+  lift.outcome = SubjectLift::Outcome::Lifted;
+  lift.bounds = bounds;
+  lift.cutout = cutout.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  return lift;
 }
 
 bool notifySavedCaptures() {

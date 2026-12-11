@@ -21,6 +21,7 @@
 
 #include <optional>
 #include <memory>
+#include <vector>
 
 class QFileDialog;
 class QKeyEvent;
@@ -54,10 +55,58 @@ class Window;
 /// windowed layout that reserves room for the guide.
 [[nodiscard]] QVector<QPair<QString, QString>> editorHotkeyEntries();
 
+/** The light a lift draws with, worked out on the worker from the cutout's
+ *  alpha: a grid over the cutout, padded on every side, at no more than
+ *  1024 pixels across. */
+struct LiftLight {
+  QSize size;
+  /// Grid pixels per cutout pixel, and the padding in grid pixels.
+  qreal scale = 1.0;
+  qreal pad = 0.0;
+  /// Per grid pixel, what the run's band reads: how far it is from the
+  /// press along the run's lumpy front, in `step`s (the high 16 bits); how
+  /// much of it is subject and the edge the band lights, 0 to 255 (a byte
+  /// each). Zero where the run lights nothing.
+  std::vector<quint32> run;
+  float step = 1.0F;
+  /// The first and last step each grid row holds, so a row the band is
+  /// nowhere near is cleared without being read.
+  std::vector<std::pair<quint16, quint16>> rows;
+  /// Farthest subject pixel from the press, in the same measure as step.
+  float reach = 0.0F;
+  /// The soft light on the edge at rest, on the same grid.
+  QImage edge;
+  /// The raised subject's shadow, small and blurred; it spans the cutout
+  /// and `shadowPad` cutout pixels past it on every side.
+  QImage shadow;
+  qreal shadowPad = 0.0;
+};
+
+/** Where a landed cutout, its light's grid and its shadow sit on the
+ *  overlay, in its logical pixels. */
+struct LiftFrame {
+  QRectF cutout;
+  QRectF grid;
+  QRectF shadow;
+};
+
+/** The cutout and its edge's light as they rest, scaled once on the worker
+ *  to the screen's own pixels, so a frame draws them unscaled, with the
+ *  shadow (small, a blur, drawn stretched); and the overlay's dimmed
+ *  backdrop with the shadow and the cutout already on it, which a frame
+ *  starts from once the subject has risen. */
+struct LiftRest {
+  LiftFrame frame;
+  QImage cutout;
+  QImage shadow;
+  QImage edge;
+  QImage stage;
+};
+
 class CaptureEditor final : public QWidget {
   Q_OBJECT
 public:
-  enum class CaptureMode { Smart, Region, Scroll, Window, Fullscreen, File };
+  enum class CaptureMode { Smart, Region, Scroll, Window, Fullscreen, File, Subject };
 
   /// windowedHandoff applies to fresh captures once they enter the edit phase.
   explicit CaptureEditor(CaptureData capture,
@@ -379,6 +428,26 @@ public:
   }
   /// Current status line. Test accessor.
   [[nodiscard]] QString statusForTest() const { return status_; }
+  /// Whether omalift is running for a held press, or its cutout is landing.
+  [[nodiscard]] bool liftingForTest() const {
+    return liftState_ == LiftState::Working || liftState_ == LiftState::Landed;
+  }
+  /// Whether a click lifts (subject mode).
+  [[nodiscard]] bool subjectModeForTest() const { return subjectMode_; }
+  /// Whether subject mode's reading ahead has been started, and is running.
+  [[nodiscard]] bool liftReadingForTest() const { return readAhead_ != nullptr; }
+  [[nodiscard]] bool liftReadingRunningForTest() const {
+    return readAhead_ && !readAheadWatcher_.isFinished();
+  }
+  /// Whether omalift was found, so a held press lifts.
+  [[nodiscard]] bool liftAvailableForTest() const { return liftAvailable_; }
+  [[nodiscard]] bool liftLookedUpForTest() const { return liftLookedUp_; }
+  [[nodiscard]] QVector<QPair<QString, QString>>
+  captureHotkeyEntriesForTest() const {
+    return captureHotkeyEntries();
+  }
+  /// The short note by the pointer after a lift found nothing, if showing.
+  [[nodiscard]] QString liftNoticeForTest() const { return liftNotice_; }
   /// Text-height I-beam in annotation coordinates, or an empty rect when the
   /// Snap highlighter has no text row near the pointer. Test accessor.
   [[nodiscard]] QRectF highlighterPreviewRectForTest() const;
@@ -682,6 +751,31 @@ private:
   void dismissOcrOverlay();
   void paintOcrOverlay(QPainter &painter, const QRectF &image, qreal scale);
   void setStatus(QString status);
+  /** Subject lifting: omalift runs on a worker for the point pressed and
+   *  held (or clicked, in subject mode); its cutout lands on the frozen
+   *  screen and then goes out as an ordinary capture. */
+  void startLift(const QPointF &point);
+  /** Runs omalift for the lift at liftPoint_ on a worker. */
+  void runLift();
+  void cancelLift();
+  void landLift();
+  void finishLift();
+  void paintLift(QPainter &painter);
+  [[nodiscard]] QRect liftSignRect() const;
+  /** The patch of light that breathes at the press while omalift reads. */
+  [[nodiscard]] QRect liftPatchRect() const;
+  void paintLiftPatch(QPainter &painter, qreal opacity) const;
+  /** Everything the landing paints, from the run to rest. */
+  [[nodiscard]] QRectF liftPaintedRect() const;
+  /** Where the landed cutout, its light's grid and its shadow sit, raised
+   *  by `rise` (1 is not raised; liftRaiseTo() at rest). */
+  [[nodiscard]] LiftFrame liftFrame(qreal rise) const;
+  [[nodiscard]] qreal liftRaiseTo() const;
+  /** Whether the landed subject has risen and its stage is drawn instead of
+   *  the backdrop, its shadow and itself. */
+  [[nodiscard]] bool liftStaged() const;
+  /** The run's band of light at `progress` (0 to 1) into liftRun_. */
+  void renderLiftRun(qreal progress);
   /** Default-layer annotations as the edit view shows them right now. */
   struct LiveLayers {
     /// Committed layers, minus the one being typed into, plus `preview`.
@@ -1001,6 +1095,68 @@ private:
   QString pendingClipboardHex_;
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
+  struct LiftJob {
+    SubjectLift lift;
+    /// Its light and shadow, built on the worker, and how it rests.
+    LiftLight light;
+    LiftRest rest;
+  };
+  enum class LiftState { Idle, Holding, Working, Landed, Nothing };
+  /// Started by --capture-subject: a click lifts instead of picking.
+  bool subjectMode_ = false;
+  LiftState liftState_ = LiftState::Idle;
+  QTimer liftHoldTimer_;
+  QTimer liftAnimTimer_;
+  /// Steps the patch of light while omalift reads.
+  QTimer liftBreathTimer_;
+  QTimer liftNoticeTimer_;
+  QElapsedTimer liftClock_;
+  /// Where the press was, in widget coordinates.
+  QPointF liftPoint_;
+  /// The press that started a lift is spent: its release picks nothing.
+  bool liftPressSpent_ = false;
+  std::shared_ptr<std::atomic_bool> liftCancel_;
+  QFutureWatcher<LiftJob> liftWatcher_;
+  LiftJob liftJob_;
+  /// The run's band of light this frame, on the light's grid.
+  QImage liftRun_;
+  QString liftNotice_;
+  /// The landed frame, kept on screen while the cutout is written out.
+  struct LiftScene {
+    QPixmap backdrop;
+    LiftRest rest;
+  };
+  std::optional<LiftScene> liftScene_;
+  /// Whether omalift can lift here (`omalift --check`), asked once off the
+  /// UI thread, and false again after a lift it could not run.
+  bool liftAvailable_ = false;
+  bool liftLookedUp_ = false;
+  /// Why it can't, from subjectLiftUnavailable(); empty when it can.
+  QFutureWatcher<QString> liftLookup_;
+  QTimer liftRestTimer_;
+  /** Subject mode reads the frame ahead (`omalift --save-reading`) as soon
+   *  as it opens, into a directory of its own under the runtime directory,
+   *  so a click lifts from the reading in a fraction of a second. */
+  struct LiftReadAhead {
+    std::atomic_bool cancel{false};
+    /// Set by the first of the worker and the overlay to let go of it; the
+    /// second takes `directory`, which the worker writes before, away.
+    std::atomic_bool released{false};
+    QString directory;
+  };
+  struct LiftReadAheadResult {
+    EncodedFrame frame;
+    LiftReading reading;
+    QString path;
+  };
+  std::shared_ptr<LiftReadAhead> readAhead_;
+  QFutureWatcher<LiftReadAheadResult> readAheadWatcher_;
+  /// A click came before the reading was done: the lift runs once it is.
+  bool liftWaitsForReading_ = false;
+  /** Starts the reading ahead, in subject mode, once there is a frame. */
+  void readAheadAtOpen();
+  /** Stops the reading ahead, if running, and takes its file away. */
+  void dropReadAhead();
   bool reopenPending_ = false;
   /// The region being read (annotation coordinates). While tesseract runs a
   /// scan band sweeps it; once done the recognized text sits over it for a
