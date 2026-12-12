@@ -1529,6 +1529,20 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   applyRedactions(cropped, annotations, resized ? scaleX : sourceScaleX,
                   resized ? scaleY : sourceScaleY,
                   resized ? QPointF{} : sourceOriginOffset);
+  // Marks use selection-relative coordinates. The rounded bitmap starts
+  // earlier. Map both its fractional origin and density through the resize.
+  const qreal sourceToOutputX = static_cast<qreal>(cropped.width()) / pixels.width();
+  const qreal sourceToOutputY = static_cast<qreal>(cropped.height()) / pixels.height();
+  const QPointF annotationOffset(sourceOriginOffset.x() * sourceToOutputX,
+                                 sourceOriginOffset.y() * sourceToOutputY);
+  const qreal layerScaleX = sourceScaleX * sourceToOutputX;
+  const qreal layerScaleY = sourceScaleY * sourceToOutputY;
+  const auto imageInAnnotationSpace = [layerScaleX, layerScaleY](
+                                          const QPointF &origin,
+                                          const QSize &size) {
+    return QRectF(-origin.x() / layerScaleX, -origin.y() / layerScaleY,
+                  size.width() / layerScaleX, size.height() / layerScaleY);
+  };
   const QRectF sourceFrame(QPointF(), selection.size());
   const QRectF canvas =
       captureCanvasRect(selection.size(), annotations, boundaryMode);
@@ -1590,13 +1604,16 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
     // full grown image for the common case where annotations only paint over
     // it, and never copy an image while a painter is active on that device.
     const QImage layerSource = hasSpotlight ? output.copy() : cropped;
-    const QRectF layerBounds = hasSpotlight ? canvas : sourceFrame;
+    const QPointF layerOrigin = QPointF(growLeft, growTop) + annotationOffset;
+    const QRectF layerBounds = hasSpotlight
+                                   ? imageInAnnotationSpace(layerOrigin, output.size())
+                                   : sourceFrame;
     QPainter layerPainter(&output);
     layerPainter.setRenderHints(QPainter::Antialiasing |
                                 QPainter::SmoothPixmapTransform |
                                 QPainter::TextAntialiasing);
-    layerPainter.translate(growLeft, growTop);
-    layerPainter.scale(scaleX, scaleY);
+    layerPainter.translate(layerOrigin);
+    layerPainter.scale(layerScaleX, layerScaleY);
     layerPainter.setClipRect(canvas);
     paintDefaultLayer(layerPainter, layerSource, layerBounds, annotations);
     layerPainter.end();
@@ -1640,8 +1657,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   }
 
   painter.save();
-  painter.translate(marginX, marginY);
-  painter.scale(scaleX, scaleY);
+  painter.translate(QPointF(marginX, marginY) + annotationOffset);
+  painter.scale(layerScaleX, layerScaleY);
   if (framedBackground) {
     QPainterPath cardClip;
     cardClip.addRoundedRect(QRectF(QPointF(), selection.size()),
@@ -1650,7 +1667,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   } else {
     painter.setClipRect(QRectF(QPointF(), selection.size()));
   }
-  paintDefaultLayer(painter, cropped, QRectF(QPointF(), selection.size()),
+  paintDefaultLayer(painter, cropped,
+                    imageInAnnotationSpace(annotationOffset, cropped.size()),
                     annotations);
   painter.restore();
   painter.end();

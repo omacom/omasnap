@@ -827,14 +827,37 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   }
 
   // Input must share the snapped painting origin, including at 1.5x scale.
-  const QPointF arrowStart(90, 80), arrowEnd(150, 120);
-  QTest::keyClick(&editor, Qt::Key_A);
-  drag(editor, editor.annotationPointToWidgetForTest(arrowStart),
-        editor.annotationPointToWidgetForTest(arrowEnd));
+  const QPointF lineStart(90, 80), lineEnd(150, 120);
+  QTest::keyClick(&editor, Qt::Key_L);
+  drag(editor, editor.annotationPointToWidgetForTest(lineStart),
+        editor.annotationPointToWidgetForTest(lineEnd));
   if (editor.currentAnnotationsForTest().size() != 1 ||
-      QLineF(editor.currentAnnotationsForTest().first().start, arrowStart).length() > 0.000001 ||
-      QLineF(editor.currentAnnotationsForTest().first().end, arrowEnd).length() > 0.000001) {
+      QLineF(editor.currentAnnotationsForTest().first().start, lineStart).length() > 0.000001 ||
+      QLineF(editor.currentAnnotationsForTest().first().end, lineEnd).length() > 0.000001) {
     error = QStringLiteral("Annotation input drifted from the native preview pixels");
+    return false;
+  }
+  // Compare through the middle of the stroke, away from editor handles.
+  // Its antialiased edge catches a subpixel move even if its bounds round
+  // to the same whole pixels.
+  const QImage markedPreview = editor.grab().toImage();
+  const QImage markedOutput = editor.renderCurrentOutput();
+  const QRect stroke(108, 88, 25, 26);
+  bool foundLineInk = false;
+  for (int y = stroke.top(); y <= stroke.bottom(); ++y) {
+    for (int x = stroke.left(); x <= stroke.right(); ++x) {
+      const QPoint pixel(x, y);
+      const QColor onScreen = markedPreview.pixelColor(deviceOrigin.toPoint() + pixel);
+      const QColor exported = markedOutput.pixelColor(pixel);
+      if (!colorNear(onScreen, exported, 3)) {
+        error = QStringLiteral("Line position differs on export at %1,%2").arg(x).arg(y);
+        return false;
+      }
+      foundLineInk |= exported != reference.pixelColor(pixel);
+    }
+  }
+  if (!foundLineInk) {
+    error = QStringLiteral("No line pixels were compared in the native preview");
     return false;
   }
 
@@ -922,11 +945,11 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   const QRectF eyedropperFrame = eyedropper.sourceFrameWidgetRectForTest();
   const QImage pixels = eyedropper.renderCurrentOutput();
   QTest::keyClick(&eyedropper, Qt::Key_A);
-  drag(eyedropper, eyedropper.annotationPointToWidgetForTest(arrowStart),
-        eyedropper.annotationPointToWidgetForTest(arrowEnd));
+  drag(eyedropper, eyedropper.annotationPointToWidgetForTest(lineStart),
+        eyedropper.annotationPointToWidgetForTest(lineEnd));
   QTest::keyClick(&eyedropper, Qt::Key_V);
   QTest::mouseClick(&eyedropper, Qt::LeftButton, Qt::NoModifier,
-                    eyedropper.annotationPointToWidgetForTest((arrowStart + arrowEnd) / 2).toPoint());
+                    eyedropper.annotationPointToWidgetForTest((lineStart + lineEnd) / 2).toPoint());
   for (int x = 4; x < pixels.width() - 4; x += 7) {
     const QPointF at = eyedropperFrame.topLeft() +
                         QPointF(x + 0.5, 60.5) / eyedropper.devicePixelRatioF();
@@ -13092,6 +13115,70 @@ bool runNativeExportCheck(QString &error) {
   return true;
 }
 
+bool runResampledMarkAlignmentCheck(QString &error) {
+  constexpr qreal density = 1.5;
+  CaptureData capture;
+  capture.monitor.scale = density;
+  capture.previewSize = {600, 400};
+  capture.source = QImage(900, 600, QImage::Format_RGB32);
+  capture.monitor.pixelSize = capture.source.size();
+  const QRectF selection(33.9, 47.15, 250.4, 190.9);
+  const QSize outputSize(376, 286);
+  // Align a mark near the far edge with the center of a source pixel.
+  // Downsampling the rounded crop changes both its origin and density.
+  const QPoint sourcePixel(366, 311);
+  const QPointF mark = (QPointF(sourcePixel) + QPointF(0.5, 0.5)) / density -
+                       selection.topLeft();
+  for (const bool vertical : {true, false}) {
+    capture.source.fill(Qt::white);
+    {
+      QPainter painter(&capture.source);
+      const QRect stripe = vertical
+                               ? QRect(sourcePixel.x(), 0, 1, capture.source.height())
+                               : QRect(0, sourcePixel.y(), capture.source.width(), 1);
+      painter.fillRect(stripe, Qt::red);
+    }
+    Annotation line;
+    line.kind = Annotation::Kind::Line;
+    line.size = 2;
+    line.start = vertical ? QPointF(mark.x(), 0) : QPointF(0, mark.y());
+    line.end = vertical ? QPointF(mark.x(), selection.height())
+                        : QPointF(selection.width(), mark.y());
+    const auto render = [&](const QColor &color) {
+      line.color = color;
+      return renderCapture(capture, selection, {line}, BackgroundStyle::None,
+                           false, CanvasBoundaryMode::Image);
+    };
+    // Both exports contain a line annotation, so both resample the bitmap.
+    const QImage sourceOnly = render(Qt::transparent);
+    const QImage marked = render(Qt::blue);
+    if (sourceOnly.size() != outputSize || marked.size() != outputSize) {
+      error = QStringLiteral("The marked HiDPI crop did not resample to 376x286");
+      return false;
+    }
+    const auto stripeCenter = [&](const QImage &image, bool blue) {
+      qreal weightedPosition = 0;
+      int totalWeight = 0;
+      for (int i = 0; i < (vertical ? image.width() : image.height()); ++i) {
+        const QColor pixel = vertical ? image.pixelColor(i, image.height() / 2)
+                                      : image.pixelColor(image.width() / 2, i);
+        const int weight = qMax(0, (blue ? pixel.blue() : pixel.red()) - pixel.green());
+        weightedPosition += (i + 0.5) * weight;
+        totalWeight += weight;
+      }
+      return totalWeight > 0 ? weightedPosition / totalWeight : -1.0;
+    };
+    const qreal sourceCenter = stripeCenter(sourceOnly, false);
+    const qreal markCenter = stripeCenter(marked, true);
+    if (sourceCenter < 0 || markCenter < 0 || std::abs(markCenter - sourceCenter) > 0.2) {
+      error = QStringLiteral("HiDPI mark is at %1 but the source stripe is at %2")
+                  .arg(markCenter).arg(sourceCenter);
+      return false;
+    }
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   if (qEnvironmentVariableIsSet(kPinSmokeEditorChild)) {
     QSaveFile arguments(qEnvironmentVariable(kPinSmokeEditorChild));
@@ -13222,7 +13309,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   QString snapshotError;
-  if (!runNativeExportCheck(snapshotError)) {
+  if (!runNativeExportCheck(snapshotError) || !runResampledMarkAlignmentCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 232;
   }
