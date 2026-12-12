@@ -1078,6 +1078,12 @@ QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
   return QRect(QPoint(left, top), QPoint(right - 1, bottom - 1));
 }
 
+QPointF sourceOffsetInCrop(const QRectF &selection, const QSizeF &density,
+                           const QRect &crop) {
+  return {selection.left() * density.width() - crop.left(),
+          selection.top() * density.height() - crop.top()};
+}
+
 } // namespace
 
 QSizeF sourcePixelDensity(const CaptureData &capture) {
@@ -1087,6 +1093,14 @@ QSizeF sourcePixelDensity(const CaptureData &capture) {
               static_cast<qreal>(capture.previewSize.width()),
           capture.source.height() /
               static_cast<qreal>(capture.previewSize.height())};
+}
+
+QPointF selectionSourcePixelOffset(const CaptureData &capture,
+                                   const QRectF &selection) {
+  if (capture.source.isNull() || capture.previewSize.isEmpty() || selection.isEmpty())
+    return {};
+  return sourceOffsetInCrop(selection, sourcePixelDensity(capture),
+                            pixelSelection(capture, selection));
 }
 
 QRectF arrowVisualBounds(const Annotation &annotation, qreal displayScale) {
@@ -1495,9 +1509,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   const QSizeF outputScale = captureOutputScale(capture);
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
-  const QPointF sourceOriginOffset(
-      selection.left() * sourceScaleX - pixels.left(),
-      selection.top() * sourceScaleY - pixels.top());
+  const QPointF sourceOriginOffset =
+      sourceOffsetInCrop(selection, QSizeF(sourceScaleX, sourceScaleY), pixels);
   bool resized = false;
   if (highDpi) {
     const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
@@ -1669,15 +1682,20 @@ QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
 }
 
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &selection, const QSizeF &targetSize) {
-  if (image.isNull() || redactions.isEmpty() || selection.isEmpty() ||
-      targetSize.isEmpty())
+                             const CaptureData &capture, const QRectF &selection) {
+  if (image.isNull() || redactions.isEmpty() || capture.previewSize.isEmpty())
     return image;
-  const qreal scaleX = targetSize.width() / selection.width();
-  const qreal scaleY = targetSize.height() / selection.height();
-  // The image already starts at the selection origin and redactions are
-  // selection-relative, so scaling alone maps them onto the layer.
-  applyRedactions(image, redactions, scaleX, scaleY);
+  const QRect crop = pixelSelection(capture, selection);
+  if (crop.isEmpty())
+    return image;
+  const QSizeF density = sourcePixelDensity(capture);
+  const QPointF sourceOffset = sourceOffsetInCrop(selection, density, crop);
+  const qreal displayPerSourceX = image.width() / static_cast<qreal>(crop.width());
+  const qreal displayPerSourceY = image.height() / static_cast<qreal>(crop.height());
+  applyRedactions(image, redactions, density.width() * displayPerSourceX,
+                  density.height() * displayPerSourceY,
+                  QPointF(sourceOffset.x() * displayPerSourceX,
+                          sourceOffset.y() * displayPerSourceY));
   return image;
 }
 

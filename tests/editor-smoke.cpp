@@ -640,18 +640,18 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   editor.show();
   QApplication::processEvents();
 
-  const auto drag = [](CaptureEditor &target, const QPointF &from,
-                       const QPointF &to) {
-    const auto send = [&target](QEvent::Type type, const QPointF &point,
-                                Qt::MouseButton button,
-                                Qt::MouseButtons buttons) {
-      QMouseEvent event(type, point, target.mapToGlobal(point.toPoint()),
-                        button, buttons, Qt::NoModifier);
-      QApplication::sendEvent(&target, &event);
-    };
-    send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
-    send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
-    send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+  const auto send = [](CaptureEditor &target, QEvent::Type type,
+                       const QPointF &point, Qt::MouseButton button,
+                       Qt::MouseButtons buttons) {
+    QMouseEvent event(type, point, target.mapToGlobal(point.toPoint()), button,
+                      buttons, Qt::NoModifier);
+    QApplication::sendEvent(&target, &event);
+  };
+  const auto drag = [&](CaptureEditor &target, const QPointF &from,
+                        const QPointF &to) {
+    send(target, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    send(target, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+    send(target, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
     QApplication::processEvents();
   };
 
@@ -776,6 +776,56 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   };
   if (!checkCropHandles(editor))
     return false;
+
+  // Drag the top-left handle within the first source pixel, out across its
+  // left edge, then across both inward edges. A retained pixel must stay
+  // under the same screen point until release.
+  const QRectF initialCrop = editor.currentSelection();
+  const int initialHistory = editor.operationIndex();
+  const QPoint sample = deviceOrigin.toPoint() + QPoint(250, 150);
+  const std::array<QPointF, 3> cropMoves{
+      QPointF(0.55, 0.2), QPointF(-0.46, 0.2), QPointF(0.8, 0.65)};
+  const std::array<QPoint, 3> pixelMoves{
+      QPoint(0, 0), QPoint(-1, 0), QPoint(1, 1)};
+  send(editor, QEvent::MouseButtonPress, frame.topLeft() - QPointF(7, 7),
+       Qt::LeftButton, Qt::LeftButton);
+  QPointF cropPointer;
+  for (size_t index = 0; index < cropMoves.size(); ++index) {
+    cropPointer = frame.topLeft() + cropMoves[index] / frameRatio;
+    send(editor, QEvent::MouseMove, cropPointer, Qt::NoButton, Qt::LeftButton);
+    const QRectF moved = editor.sourceFrameWidgetRectForTest();
+    const QPointF pixelMove = (moved.topLeft() - frame.topLeft()) * frameRatio;
+    if (!editor.croppingForTest() ||
+        QLineF(editor.currentSelection().topLeft(),
+               initialCrop.topLeft() + cropMoves[index]).length() > 0.000001 ||
+        QLineF(pixelMove, pixelMoves[index]).length() > 0.000001 ||
+        QLineF(moved.bottomRight(), frame.bottomRight()).length() > 0.000001) {
+      error = QStringLiteral("Native crop move %1 shifted the frame by %2,%3 "
+                             "with an expected shift of %4,%5 pixels")
+                  .arg(index).arg(pixelMove.x()).arg(pixelMove.y())
+                  .arg(pixelMoves[index].x()).arg(pixelMoves[index].y());
+      return false;
+    }
+    if (editor.operationIndex() != initialHistory ||
+        editor.grab().toImage().pixelColor(sample) != ui.pixelColor(sample)) {
+      error = QStringLiteral("Native crop drag moved a retained pixel or committed before release");
+      return false;
+    }
+  }
+  send(editor, QEvent::MouseButtonRelease, cropPointer, Qt::LeftButton,
+       Qt::NoButton);
+  if (editor.operationIndex() != initialHistory + 1 ||
+      editor.renderCurrentOutput() != reference.copy(1, 1, 300, 180)) {
+    error = QStringLiteral("Native crop release did not commit the moved pixel bounds");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.sourceFrameWidgetRectForTest() != frame ||
+      editor.renderCurrentOutput() != reference) {
+    error = QStringLiteral("Undo did not restore the fractional preview crop");
+    return false;
+  }
+
   // Input must share the snapped painting origin, including at 1.5x scale.
   const QPointF arrowStart(90, 80), arrowEnd(150, 120);
   QTest::keyClick(&editor, Qt::Key_A);
@@ -786,6 +836,57 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
       QLineF(editor.currentAnnotationsForTest().first().end, arrowEnd).length() > 0.000001) {
     error = QStringLiteral("Annotation input drifted from the native preview pixels");
     return false;
+  }
+
+  // Fractional pointer edges straddle different pixels if scaled by the
+  // rounded 301 x 181 raster instead of the annotation view transform.
+  QTest::keyClick(&editor, Qt::Key_D);
+  QTest::keyClick(&editor, Qt::Key_D);
+  const QPointF redactStart =
+      frame.topLeft() + QPointF(230.7, 120.8) / frameRatio;
+  const QPointF redactEnd = frame.topLeft() + QPointF(270.8, 150.8) / frameRatio;
+  const QRect mask(230, 120, 41, 31);
+  const QColor solid(QStringLiteral("#121216"));
+  const auto checkRedaction = [&](const QString &phase) {
+    const QImage preview = editor.grab().toImage();
+    const QRect inspect = mask.adjusted(-1, -1, 1, 1);
+    for (int y = inspect.top(); y <= inspect.bottom(); ++y) {
+      for (int x = inspect.left(); x <= inspect.right(); ++x) {
+        const QPoint pixel(x, y);
+        const QColor expected =
+            mask.contains(pixel) ? solid : reference.pixelColor(pixel);
+        const QColor actual = preview.pixelColor(deviceOrigin.toPoint() + pixel);
+        if (actual != expected) {
+          error = QStringLiteral("%1 redaction at %2,%3 reads %4, expected %5")
+                      .arg(phase).arg(x).arg(y).arg(actual.name(), expected.name());
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  send(editor, QEvent::MouseButtonPress, redactStart, Qt::LeftButton,
+       Qt::LeftButton);
+  send(editor, QEvent::MouseMove, redactEnd, Qt::NoButton, Qt::LeftButton);
+  if (!checkRedaction(QStringLiteral("Live preview")))
+    return false;
+  send(editor, QEvent::MouseButtonRelease, redactEnd, Qt::LeftButton,
+       Qt::NoButton);
+  if (!checkRedaction(QStringLiteral("Committed preview")))
+    return false;
+  // The preview and export must cover the same source pixels on all four
+  // edges: a pixel that appears hidden must never ship in the PNG.
+  const QImage redactedOutput = editor.renderCurrentOutput();
+  const QRect inspect = mask.adjusted(-1, -1, 1, 1);
+  for (int y = inspect.top(); y <= inspect.bottom(); ++y) {
+    for (int x = inspect.left(); x <= inspect.right(); ++x) {
+      const QPoint pixel(x, y);
+      const QColor expected = mask.contains(pixel) ? solid : reference.pixelColor(pixel);
+      if (redactedOutput.pixelColor(pixel) != expected) {
+        error = QStringLiteral("Export and preview masks disagree at %1,%2").arg(x).arg(y);
+        return false;
+      }
+    }
   }
   editor.close();
 
@@ -5567,26 +5668,6 @@ bool runAnnotationLayerChecks(QApplication &application, QString &error) {
           AnnotationLayer::Default ||
       annotationLayer(Annotation::Kind::Text) != AnnotationLayer::Default) {
     error = QStringLiteral("Annotation kinds did not map onto two layers");
-    return false;
-  }
-
-  // Selection-relative redactions must stay put when the crop is not at the
-  // origin. The old applyRedactionsScaled offset subtracted selection.topLeft()
-  // and slid the block off the secret.
-  QImage scaledBase(100, 80, QImage::Format_ARGB32_Premultiplied);
-  scaledBase.fill(secret);
-  Annotation scaledRedaction;
-  scaledRedaction.kind = Annotation::Kind::Redaction;
-  scaledRedaction.start = {10, 10};
-  scaledRedaction.end = {40, 40};
-  scaledRedaction.redactionStyle = RedactionStyle::Solid;
-  const QImage scaled = applyRedactionsScaled(
-      scaledBase, {scaledRedaction}, QRectF(200, 150, 100, 80), QSizeF(100, 80));
-  if (scaled.pixelColor(20, 20) != solid ||
-      scaled.pixelColor(2, 2) != secret) {
-    error = QStringLiteral(
-        "Scaled redaction layer used capture coordinates instead of "
-        "selection-relative ones");
     return false;
   }
 
