@@ -1,4 +1,3 @@
-#include <functional>
 #pragma once
 
 #include "background-config.hpp"
@@ -19,8 +18,9 @@
 #include <QTimer>
 #include <QWidget>
 
-#include <optional>
+#include <functional>
 #include <memory>
+#include <optional>
 
 class QFileDialog;
 class QKeyEvent;
@@ -28,6 +28,7 @@ class QCloseEvent;
 class QEnterEvent;
 class QMouseEvent;
 class QPaintEvent;
+class QShowEvent;
 class QWheelEvent;
 
 class QPainter;
@@ -35,6 +36,8 @@ class QPainter;
 class InlineTextEdit;
 class ShortcutGuide;
 class ScrollCapturePanel;
+class DelayedCapturePanel;
+class OverlayToastPanel;
 class PinSnapshotFile;
 namespace LayerShellQt {
 class Window;
@@ -65,7 +68,8 @@ public:
                          QuickOutputMode quickOutput = QuickOutputMode::None,
                          OperationLog log = {},
                          QWidget *parent = nullptr,
-                         bool windowedHandoff = false);
+                         bool windowedHandoff = false,
+                         int captureDelaySeconds = 0);
   ~CaptureEditor() override;
 
 signals:
@@ -163,6 +167,7 @@ protected:
   void mouseReleaseEvent(QMouseEvent *event) override;
   void paintEvent(QPaintEvent *event) override;
   void resizeEvent(QResizeEvent *event) override;
+  void showEvent(QShowEvent *event) override;
   void wheelEvent(QWheelEvent *event) override;
 
 public:
@@ -224,6 +229,7 @@ private:
     QString label;
     QString tooltip;
     QColor color;
+    bool separatorBefore = false;
   };
 
   struct OcrResult {
@@ -239,6 +245,11 @@ private:
     QString error;
     bool snapshotsSuppressed = false;
     bool savedPreview = false;
+    bool showOverlayToast = false;
+    QString toastTitle;
+    QString toastSubtitle;
+    QString toastRecentId;
+    QImage toastThumbnail;
   };
   /// What reopening a shelved capture reads off disk: the full-resolution
   /// source plus its operation log. Loaded on the worker pool, not the UI
@@ -355,6 +366,24 @@ public:
   /// The layer surface this editor lives on. The scroll state toggles its
   /// keyboard interactivity and input mask while the page underneath is live.
   void setLayerWindow(LayerShellQt::Window *layer) { layer_ = layer; }
+  /// Starts any constructor-deferred fullscreen delay before mapping.
+  void startPendingFullscreenDelay();
+  /// Releases active scroll/delayed/toast child panels without re-enabling focus.
+  void releasePanels();
+  /// Registers a guarded once-only callback invoked before entering the
+  /// occlusion toast state to release the single-instance lock early.
+  void setReleaseInstanceLockCallback(std::function<void()> callback) {
+    releaseInstanceLock_ = std::move(callback);
+  }
+  void setForceOverlayToastForTest(bool force) {
+    forceOverlayToastForTest_ = force;
+  }
+  [[nodiscard]] bool toastPanelActiveForTest() const {
+    return toastPanel_ != nullptr;
+  }
+  [[nodiscard]] OverlayToastPanel *toastPanelForTest() const {
+    return toastPanel_;
+  }
   /// Whether the select phase is in scroll mode. Test accessor.
   [[nodiscard]] bool scrollModeForTest() const { return scrollMode_; }
   /// Hands a stitched image to the editor as the scroll panel would. Test hook.
@@ -363,6 +392,25 @@ public:
   [[nodiscard]] bool scrollPanelActiveForTest() const {
     return scrollPanel_ != nullptr;
   }
+  /// Arms a capture delay in seconds (0 = instant, up to 60s). When > 0,
+  /// selecting a region, window, or screen hides the overlay so popups/menus
+  /// can be opened before grabbing live pixels.
+  void setCaptureDelaySeconds(int seconds);
+  [[nodiscard]] int captureDelaySeconds() const { return captureDelaySeconds_; }
+  /// Whether the delayed countdown panel is currently active. Test accessor.
+  [[nodiscard]] bool delayedPanelActiveForTest() const {
+    return delayedPanel_ != nullptr;
+  }
+  [[nodiscard]] DelayedCapturePanel *delayedPanelForTest() const {
+    return delayedPanel_;
+  }
+  void setDelayedCaptureRunnerForTest(
+      std::function<bool(const MonitorInfo &, CaptureData &, QString &)> runner) {
+    delayedCaptureRunner_ = std::move(runner);
+  }
+  void setDelayedTickIntervalForTest(int ms) { delayedTickIntervalMs_ = ms; }
+  void setDelayedSettleDelayForTest(int ms) { delayedSettleDelayMs_ = ms; }
+  [[nodiscard]] QRectF selectToolbarButtonRectForTest(const QString &action) const;
   [[nodiscard]] QRectF scrollPillRectForTest() const {
     return scrollPillRect();
   }
@@ -552,6 +600,7 @@ private:
   [[nodiscard]] QRectF mapWidgetToPreview(const QRectF &widgetRect) const;
   [[nodiscard]] QRectF mapPreviewToWidget(const QRectF &previewRect) const;
   [[nodiscard]] int windowAt(const QPointF &position) const;
+  [[nodiscard]] int hoveredSelectWindowAt(const QPointF &point) const;
   [[nodiscard]] int windowInDirection(int current, int key) const;
   /// Toolbar buttons laid out left to right in their logical groups
   /// (history, style, tools, actions). When `groupDividers` is non-null, the
@@ -592,6 +641,28 @@ private:
   void startScrollCapture(const QRect &region);
   /// Tears the scroll panel down; the surface is whole again.
   void endScrollCapture();
+  /// Deferred live capture takes over the surface with a click-through
+  /// countdown, then replaces `capture_` with fresh pixels on completion.
+  void startDelayedCapture(const QRectF &region, CaptureMode mode,
+                           QString editStatus, bool preSmartMode = false,
+                           bool preWindowMode = false);
+  void finishSelectionOrDelay(const QRectF &region, CaptureMode mode,
+                              QString editStatus, bool preSmartMode,
+                              bool preWindowMode);
+  void endDelayedCapture();
+  void cycleCaptureDelay(bool reset = false);
+  void toggleAnnotateAfterCapture();
+  void loadStoredCaptureRegion();
+  void applyLoadedStoredRegion();
+  void saveStoredCaptureRegion();
+  void restoreLastRegion();
+  [[nodiscard]] bool hasStoredCaptureRegion() const;
+  [[nodiscard]] QPair<QRectF, QString>
+  activeToolTooltipTarget(const QVector<ToolbarButton> &buttons) const;
+  [[nodiscard]] QVector<ToolbarButton> selectToolbarButtons() const;
+  [[nodiscard]] QRectF selectToolbarRect() const;
+  void paintSelectToolbar(QPainter &painter);
+  bool handleSelectToolbar(const QString &action, bool rightClick = false);
   /// A stitched scroll capture becomes the image being edited.
   void adoptStitched(const QImage &image);
   /// The editor's other mode of working: not a region of the frozen screen
@@ -671,6 +742,8 @@ private:
   void saveAsToPath(const QString &path);
   void finish(OutputMode mode);
   void completeFinish(const FinishResult &result);
+  void presentOverlayToast(const FinishResult &result);
+  void endOverlayToast();
   void handleEscape();
   void handleToolbar(const QString &action);
   void paintEdit(QPainter &painter);
@@ -993,6 +1066,37 @@ private:
   bool saveAsActive_ = false;
   quint64 saveAsRequest_ = 0;
   QPointer<QFileDialog> saveAsDialog_;
+  DelayedCapturePanel *delayedPanel_ = nullptr;
+  OverlayToastPanel *toastPanel_ = nullptr;
+  bool forceOverlayToastForTest_ = false;
+  std::function<void()> releaseInstanceLock_;
+  int captureDelaySeconds_ = 0;
+  QRectF pendingDelayedRegion_;
+  QSize pendingDelayedPreviewSize_;
+  CaptureMode pendingDelayedMode_ = CaptureMode::Region;
+  QString pendingDelayedStatus_;
+  bool pendingDelayedSmartMode_ = false;
+  bool pendingDelayedWindowMode_ = false;
+  bool pendingFullscreenDelay_ = false;
+  QString pendingFullscreenStatus_;
+  struct StoredRegionLoad {
+    quint64 generation = 0;
+    QString monitor;
+    QSize surface;
+    QRect rect;
+  };
+  std::optional<QRect> storedRegion_;
+  QString storedRegionMonitor_;
+  QSize storedRegionSurface_;
+  QFutureWatcher<StoredRegionLoad> storedRegionLoadWatcher_;
+  QFuture<void> storedRegionSaveFuture_;
+  quint64 storedRegionLoadGeneration_ = 0;
+  quint64 storedRegionLoadPendingGeneration_ = 0;
+  bool pendingRestoreLastRegion_ = false;
+  std::function<bool(const MonitorInfo &, CaptureData &, QString &)>
+      delayedCaptureRunner_;
+  int delayedTickIntervalMs_ = 1000;
+  int delayedSettleDelayMs_ = 60;
   QString saveAsDirectory_;
   QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;

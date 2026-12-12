@@ -1,5 +1,3 @@
-#include <QFutureWatcher>
-#include <QtConcurrent/QtConcurrentRun>
 #include "capture.hpp"
 #include "chrome-theme.hpp"
 #include "cli-path.hpp"
@@ -16,37 +14,39 @@
 
 #include <LayerShellQt/Window>
 
+#include <QtConcurrent/QtConcurrentRun>
 
-#include <QFileInfo>
-#include <QImageReader>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QTimer>
 #include <QApplication>
-
-#include <algorithm>
-#include <memory>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
 #include <QGuiApplication>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLockFile>
+#include <QProcess>
 #include <QScreen>
 #include <QSocketNotifier>
+#include <QTimer>
 #include <QUrl>
 #include <QWindow>
 
-#include <csignal>
-#include <optional>
+#include <algorithm>
 #include <cerrno>
+#include <csignal>
+#include <memory>
+#include <optional>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
 class PosixSignalNotifier final : public QObject {
+  Q_OBJECT
 public:
   explicit PosixSignalNotifier(QObject *parent = nullptr) : QObject(parent) {
     if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
@@ -57,6 +57,7 @@ public:
     struct sigaction sa{};
     sa.sa_handler = [](int) {
       const int savedErrno = errno;
+      signalReceived_ = 1;
       const char byte = 1;
       const int fd = signalFd_;
       if (fd >= 0)
@@ -78,6 +79,8 @@ public:
       char bytes[32];
       while (::read(fds_[1], bytes, sizeof(bytes)) > 0) {
       }
+      quitRequested_ = true;
+      emit quitRequested();
       QCoreApplication::quit();
     });
   }
@@ -90,9 +93,17 @@ public:
     closeSockets();
   }
 
+  [[nodiscard]] bool isQuitRequested() const {
+    return quitRequested_ || signalReceived_ != 0;
+  }
+
+signals:
+  void quitRequested();
+
 private:
   void closeSockets() {
     signalFd_ = -1;
+    signalReceived_ = 0;
     for (int &fd : fds_) {
       if (fd >= 0) {
         ::close(fd);
@@ -103,10 +114,12 @@ private:
 
   static inline int fds_[2]{-1, -1};
   static inline volatile sig_atomic_t signalFd_ = -1;
+  static inline volatile sig_atomic_t signalReceived_ = 0;
   struct sigaction previousSigint_{};
   struct sigaction previousSigterm_{};
   bool sigintInstalled_ = false;
   bool sigtermInstalled_ = false;
+  bool quitRequested_ = false;
   QSocketNotifier *notifier_ = nullptr;
 };
 // All compositor IPC runs on a worker, including the pre-map rules. A
@@ -200,6 +213,12 @@ int main(int argc, char **argv) {
   else if (parser.isSet(QStringLiteral("save")))
     quickOutputMode = QuickOutputMode::Save;
 
+  if (parser.isSet(QStringLiteral("editor")) &&
+      quickOutputMode != QuickOutputMode::None) {
+    qCritical() << "--editor cannot be combined with --copy or --save";
+    return 2;
+  }
+
   CaptureEditor::CaptureMode captureMode = CaptureEditor::CaptureMode::Smart;
   int requestedModes = parser.isSet(QStringLiteral("capture-fullscreen")) +
                        parser.isSet(QStringLiteral("capture-window")) + parser.isSet(QStringLiteral("capture-region")) +
@@ -217,6 +236,7 @@ int main(int argc, char **argv) {
   if (parser.isSet(QStringLiteral("pin")) || parser.isSet(QStringLiteral("preview"))) {
     if (!filePath.isEmpty() || clipboardInput || requestedModes > 0 ||
         !positional.isEmpty() || quickOutputMode != QuickOutputMode::None ||
+        parser.isSet(QStringLiteral("delay")) ||
         (parser.isSet(QStringLiteral("pin")) && parser.isSet(QStringLiteral("preview")))) {
       qCritical()
           << "Pinned mode cannot be combined with capture or edit targets";
@@ -266,7 +286,9 @@ int main(int argc, char **argv) {
     qCritical() << "An image file cannot be combined with a capture mode";
     return 2;
   }
-  if (clipboardInput && (!filePath.isEmpty() || requestedModes > 0)) {
+  if (clipboardInput &&
+      (!filePath.isEmpty() || requestedModes > 0 ||
+       parser.isSet(QStringLiteral("recent")))) {
     qCritical() << "Clipboard input cannot be combined with another target";
     return 2;
   }
@@ -278,8 +300,26 @@ int main(int argc, char **argv) {
     reopenedRecent = findRecentSnap(parser.value(QStringLiteral("recent")));
     if (reopenedRecent)
       filePath = reopenedRecent->sourcePath;
+    else if (filePath.isEmpty()) {
+      qCritical() << "Requested recent capture was not found";
+      return 1;
+    }
   }
   const bool editingImage = clipboardInput || !filePath.isEmpty();
+  int delaySeconds = 0;
+  if (parser.isSet(QStringLiteral("delay"))) {
+    bool ok = false;
+    delaySeconds = parser.value(QStringLiteral("delay")).trimmed().toInt(&ok);
+    if (!ok || delaySeconds < 0 || delaySeconds > 60) {
+      qCritical() << "--delay takes an integer from 0 to 60 seconds";
+      return 2;
+    }
+    if (editingImage || captureMode == CaptureEditor::CaptureMode::Scroll) {
+      qCritical() << "--delay cannot be combined with file, clipboard, or "
+                     "scroll mode";
+      return 2;
+    }
+  }
   if (editingImage && quickOutputMode != QuickOutputMode::None) {
     qCritical()
         << "Quick output options cannot be combined with an image input";
@@ -398,15 +438,44 @@ int main(int argc, char **argv) {
       !editingImage && captureMode == CaptureEditor::CaptureMode::Fullscreen &&
       quickOutputMode != QuickOutputMode::None &&
       quickOutputMode != QuickOutputMode::CopyAndPreview;
-  if (!editingImage &&
-      !captureMonitorPixels(capture.monitor, capture,
-                            !instantFullscreenOutput, error)) {
+  const bool delayedFullscreenOverlay =
+      !editingImage && captureMode == CaptureEditor::CaptureMode::Fullscreen &&
+      delaySeconds > 0 && !instantFullscreenOutput;
+  if (instantFullscreenOutput && delaySeconds > 0) {
+    if (signalNotifier.isQuitRequested()) {
+      instanceLock.unlock();
+      return 0;
+    }
+    QEventLoop delayLoop;
+    QTimer delayTimer;
+    delayTimer.setSingleShot(true);
+    QObject::connect(&delayTimer, &QTimer::timeout, &delayLoop,
+                     &QEventLoop::quit);
+    QObject::connect(&signalNotifier, &PosixSignalNotifier::quitRequested,
+                     &delayLoop, &QEventLoop::quit);
+    delayTimer.start(delaySeconds * 1000);
+    delayLoop.exec();
+    if (delayTimer.isActive() || signalNotifier.isQuitRequested()) {
+      instanceLock.unlock();
+      return 0;
+    }
+  }
+  if (!editingImage)
+    static_cast<void>(dismissActiveToast());
+  if (delayedFullscreenOverlay) {
+    capture.previewSize = capture.monitor.geometry.size();
+    if (capture.previewSize.isEmpty())
+      capture.previewSize = capture.monitor.pixelSize;
+  } else if (!editingImage &&
+             !captureMonitorPixels(capture.monitor, capture,
+                                   !instantFullscreenOutput, error)) {
     qCritical().noquote() << error;
     sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
     return 1;
   }
-  startupTimingMark(editingImage ? "pixel capture skipped"
-                                 : "monitor pixels captured");
+  startupTimingMark(editingImage || delayedFullscreenOverlay
+                        ? "pixel capture skipped"
+                        : "monitor pixels captured");
 
   if (instantFullscreenOutput) {
     QString outputError;
@@ -434,7 +503,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (!editingImage) {
+  if (!editingImage && !delayedFullscreenOverlay) {
     qInfo().noquote() << QStringLiteral(
                              "Captured %1 workspace %2 with %3 selectable "
                              "windows")
@@ -445,7 +514,8 @@ int main(int argc, char **argv) {
 
   const QSize editingPreview = capture.previewSize;
   CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
-                       restoredLog, nullptr, editorWindowMode && !editingImage);
+                       restoredLog, nullptr, editorWindowMode && !editingImage,
+                       delaySeconds);
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));
@@ -553,6 +623,7 @@ int main(int argc, char **argv) {
     const int result = application.exec();
     // The closed editor may still be retaining its recent document. A fresh
     // capture must not mistake that background save for an active overlay.
+    editor.releasePanels();
     editor.hide();
     finishSavingStateMarkers();
     instanceLock.unlock();
@@ -577,18 +648,44 @@ int main(int argc, char **argv) {
   layerWindow->setAnchors(anchors);
   layerWindow->setExclusiveZone(-1);
   layerWindow->setKeyboardInteractivity(
-      LayerShellQt::Window::KeyboardInteractivityExclusive);
-  layerWindow->setActivateOnShow(true);
+      delayedFullscreenOverlay
+          ? LayerShellQt::Window::KeyboardInteractivityNone
+          : LayerShellQt::Window::KeyboardInteractivityExclusive);
+  layerWindow->setActivateOnShow(!delayedFullscreenOverlay);
   editor.setLayerWindow(layerWindow);
+  if (delayedFullscreenOverlay)
+    editor.startPendingFullscreenDelay();
   OverlayDismissal overlayDismissal(editor);
+  auto instanceLockReleased = std::make_shared<bool>(false);
+  auto releaseSingleInstance =
+      [&instanceLock, &overlayDismissal, instanceLockReleased]() {
+        if (*instanceLockReleased)
+          return;
+        *instanceLockReleased = true;
+        overlayDismissal.stop();
+        finishSavingStateMarkers();
+        instanceLock.unlock();
+      };
+  editor.setReleaseInstanceLockCallback(releaseSingleInstance);
   startupTimingMark("layer surface configured");
+  if (signalNotifier.isQuitRequested()) {
+    editor.releasePanels();
+    editor.hide();
+    editor.setReleaseInstanceLockCallback({});
+    releaseSingleInstance();
+    return 0;
+  }
   editor.show();
-  editor.setFocus(Qt::ActiveWindowFocusReason);
+  if (!delayedFullscreenOverlay)
+    editor.setFocus(Qt::ActiveWindowFocusReason);
   startupTimingMark("show requested; entering event loop");
 
   const int result = application.exec();
+  editor.releasePanels();
   editor.hide();
-  finishSavingStateMarkers();
-  instanceLock.unlock();
+  editor.setReleaseInstanceLockCallback({});
+  releaseSingleInstance();
   return result;
 }
+
+#include "main.moc"

@@ -3,30 +3,42 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QObject>
 #include <QSocketNotifier>
 #include <QString>
+#include <QThread>
 #include <QWidget>
 #include <Qt>
 #include <QtLogging>
 #include <QtTypes>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
-QString socketPath() {
+QString runtimeSocketPath(const QString &fileName) {
   const QString runtime = secureRuntimeDirectory();
-  return runtime.isEmpty()
-             ? QString()
-             : QDir(runtime).filePath(QStringLiteral("overlay-close.sock"));
+  return runtime.isEmpty() ? QString() : QDir(runtime).filePath(fileName);
+}
+
+QString overlaySocketPath() {
+  return runtimeSocketPath(QStringLiteral("overlay-close.sock"));
+}
+
+QString toastSocketPath() {
+  return runtimeSocketPath(QStringLiteral("toast-close.sock"));
 }
 
 bool socketAddress(const QString &path, sockaddr_un &address) {
@@ -35,55 +47,74 @@ bool socketAddress(const QString &path, sockaddr_un &address) {
       encoded.size() >= static_cast<qsizetype>(sizeof(address.sun_path)))
     return false;
   address.sun_family = AF_UNIX;
-  std::memcpy(address.sun_path, encoded.constData(), encoded.size() + 1);
+  std::memcpy(address.sun_path, encoded.constData(),
+              static_cast<size_t>(encoded.size()) + 1);
   return true;
+}
+
+bool connectDismissSocket(const QString &path) {
+  sockaddr_un address{};
+  if (!socketAddress(path, address))
+    return false;
+  const int fd =
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return false;
+  const int result = ::connect(
+      fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address));
+  // A full accept queue still belongs to a live overlay/toast.
+  const bool requested = result == 0 || errno == EAGAIN;
+  ::close(fd);
+  return requested;
 }
 } // namespace
 
-OverlayDismissal::OverlayDismissal(QWidget &overlay)
-    : QObject(&overlay), overlay_(overlay), path_(socketPath()) {
-  overlay_.installEventFilter(this);
-  if (overlay_.isVisible())
+DismissSocket::DismissSocket(QWidget &target, QString path,
+                             std::function<void()> onDismiss, QObject *parent)
+    : QObject(parent), target_(target), path_(std::move(path)),
+      onDismiss_(std::move(onDismiss)) {
+  target_.installEventFilter(this);
+  if (target_.isVisible())
     listen();
 }
 
-OverlayDismissal::~OverlayDismissal() { stop(); }
+DismissSocket::~DismissSocket() { disable(); }
 
-bool OverlayDismissal::eventFilter(QObject *watched, QEvent *event) {
-  if (watched == &overlay_) {
+bool DismissSocket::eventFilter(QObject *watched, QEvent *event) {
+  if (!disabled_ && watched == &target_) {
     if (event->type() == QEvent::Show)
       listen();
     else if (event->type() == QEvent::Hide)
-      stop();
+      closeSocket();
   }
   return QObject::eventFilter(watched, event);
 }
 
-void OverlayDismissal::listen() {
-  if (fd_ >= 0)
+void DismissSocket::listen() {
+  if (disabled_ || fd_ >= 0)
     return;
   sockaddr_un address{};
   if (!socketAddress(path_, address))
     return;
   fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd_ < 0) {
-    qWarning("Could not open the overlay close socket: %s", std::strerror(errno));
+    qWarning("Could not open dismiss socket %s: %s",
+             qUtf8Printable(path_), std::strerror(errno));
     return;
   }
-  // The instance lock guarantees the preceding overlay has exited. Remove
-  // its socket if it crashed before cleanup; the private directory owns it.
   ::unlink(address.sun_path);
   if (::bind(fd_, reinterpret_cast<const sockaddr *>(&address),
              sizeof(address)) != 0 ||
       ::listen(fd_, 8) != 0) {
-    qWarning("Could not listen for overlay close requests: %s", std::strerror(errno));
-    stop();
+    qWarning("Could not listen on dismiss socket %s: %s",
+             qUtf8Printable(path_), std::strerror(errno));
+    ::close(fd_);
+    fd_ = -1;
     return;
   }
   notifier_ = new QSocketNotifier(fd_, QSocketNotifier::Read, this);
   connect(notifier_, &QSocketNotifier::activated, this, [this] {
-    // Coalesce requests already queued, so one key cannot cancel a selection
-    // drag and then dismiss the overlay as a second Escape would.
+    // Coalesce requests already queued so one burst triggers at most once.
     bool requested = false;
     for (;;) {
       const int client =
@@ -93,14 +124,12 @@ void OverlayDismissal::listen() {
       ::close(client);
       requested = true;
     }
-    if (requested && overlay_.isVisible()) {
-      QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-      QCoreApplication::sendEvent(&overlay_, &escape);
-    }
+    if (requested && target_.isVisible() && onDismiss_)
+      onDismiss_();
   });
 }
 
-void OverlayDismissal::stop() {
+void DismissSocket::closeSocket() {
   if (notifier_) {
     notifier_->setEnabled(false);
     notifier_->deleteLater();
@@ -113,18 +142,45 @@ void OverlayDismissal::stop() {
   }
 }
 
+void DismissSocket::disable() {
+  disabled_ = true;
+  target_.removeEventFilter(this);
+  closeSocket();
+}
+
+OverlayDismissal::OverlayDismissal(QWidget &overlay)
+    : QObject(&overlay),
+      socket_(
+          overlay, overlaySocketPath(),
+          [&overlay] {
+            QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QCoreApplication::sendEvent(&overlay, &escape);
+          },
+          this) {}
+
+ToastDismissal::ToastDismissal(QWidget &toast, std::function<void()> onDismiss)
+    : QObject(&toast),
+      socket_(toast, toastSocketPath(), std::move(onDismiss), this) {}
+
 bool dismissActiveOverlay() {
-  sockaddr_un address{};
-  if (!socketAddress(socketPath(), address))
+  return connectDismissSocket(overlaySocketPath());
+}
+
+bool dismissActiveToast(int waitMs) {
+  const QString path = toastSocketPath();
+  if (!connectDismissSocket(path))
     return false;
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0)
-    return false;
-  const int result = ::connect(fd, reinterpret_cast<const sockaddr *>(&address),
-                                sizeof(address));
-  // A full accept queue still belongs to a live overlay. Keep the pin while
-  // that overlay handles the requests already queued, including a slow save.
-  const bool requested = result == 0 || errno == EAGAIN;
-  ::close(fd);
-  return requested;
+  if (waitMs <= 0)
+    return true;
+  QDeadlineTimer deadline(waitMs);
+  while (QFileInfo::exists(path) && !deadline.hasExpired()) {
+    if (QCoreApplication *app = QCoreApplication::instance();
+        app && QThread::currentThread() == app->thread()) {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    }
+    const qint64 remaining = deadline.remainingTime();
+    if (remaining > 0 && QFileInfo::exists(path))
+      QThread::msleep(static_cast<unsigned long>(std::min<qint64>(remaining, 5)));
+  }
+  return true;
 }

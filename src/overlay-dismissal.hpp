@@ -1,11 +1,38 @@
-/** @fileoverview Routes a pin's compositor close to the active overlay. */
+/** @fileoverview Routes external close requests to the active overlay or toast. */
 #pragma once
 
 #include <QObject>
 #include <QString>
 
+#include <functional>
+
 class QSocketNotifier;
 class QWidget;
+
+/** Nonblocking local AF_UNIX socket server bound while `target` is visible. */
+class DismissSocket final : public QObject {
+public:
+  DismissSocket(QWidget &target, QString path, std::function<void()> onDismiss,
+                QObject *parent = nullptr);
+  ~DismissSocket() override;
+
+  void disable();
+  [[nodiscard]] bool isListening() const { return fd_ >= 0; }
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+  void listen();
+  void closeSocket();
+
+  QWidget &target_;
+  QString path_;
+  std::function<void()> onDismiss_;
+  int fd_ = -1;
+  bool disabled_ = false;
+  QSocketNotifier *notifier_ = nullptr;
+};
 
 /** Own only in the overlay process, after acquiring the instance lock. The
  * private socket exists while the overlay is shown, never for a normal editor
@@ -13,19 +40,32 @@ class QWidget;
 class OverlayDismissal final : public QObject {
 public:
   explicit OverlayDismissal(QWidget &overlay);
-  ~OverlayDismissal() override;
+  ~OverlayDismissal() override = default;
 
-  bool eventFilter(QObject *watched, QEvent *event) override;
+  void stop() { socket_.disable(); }
 
 private:
-  void listen();
-  void stop();
+  DismissSocket socket_;
+};
 
-  QWidget &overlay_;
-  QString path_;
-  int fd_ = -1;
-  QSocketNotifier *notifier_ = nullptr;
+/** Own while the top-center occlusion toast is visible on the overlay surface.
+ * Listening on toast-close.sock allows a rapid subsequent capture to dismiss
+ * the toast before grabbing screen pixels. */
+class ToastDismissal final : public QObject {
+public:
+  ToastDismissal(QWidget &toast, std::function<void()> onDismiss);
+  ~ToastDismissal() override = default;
+
+  void stop() { socket_.disable(); }
+  [[nodiscard]] bool isListening() const { return socket_.isListening(); }
+
+private:
+  DismissSocket socket_;
 };
 
 /** Nonblocking local IPC. False means no overlay accepted the close request. */
 [[nodiscard]] bool dismissActiveOverlay();
+
+/** Signals any active overlay toast to close immediately and waits up to
+ * `waitMs` for its socket/overlay to disappear. False means none was active. */
+[[nodiscard]] bool dismissActiveToast(int waitMs = 150);

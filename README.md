@@ -208,9 +208,23 @@ previews and pins are ordinary compositor windows and remain visible in later
 screen captures; close or move them aside when they cover the next capture area.
 
 For annotation before any output, add `--editor overlay` or `--editor window`.
-You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
-the annotator open after the capture. Press either key again to turn it off.
-The editor then controls whether the result is copied, saved, or both.
+You can also press `E` (edit) or `A` (annotate) — or click **Edit** in the top
+select bar — to keep the annotator open after the capture. Press either key again
+to turn it off. The editor then controls whether the result is copied, saved, or both.
+
+To capture popups, menus, or hover states that close when the overlay takes focus,
+arm a capture delay with `--delay <seconds>` (`0`–`60`), press `D`, or click
+**Delay** (`3s` / `5s` / `10s`, right-click resets) in the select bar before
+choosing a region, window, or full monitor. Once you select the area, the overlay
+steps out of the way (click-through and unfocused) with a target outline (or a
+solid full-monitor border with corner brackets for fullscreen captures) and a
+floating countdown pill (**Now** to snap early, **×** to cancel), then captures
+live pixels of that exact region when the timer fires. Combine with **Last**
+(`R`) to capture multi-step UI tabs in the exact same box (cancelling a delayed
+capture preserves the previous `Last` region). With `--capture-fullscreen` plus
+`--copy` or `--save`, `--delay` waits headlessly without mapping an outline or
+countdown pill. `--delay` cannot be combined with `--scroll`, `--file`,
+`--clipboard`, `--pin`, or an image path.
 
 Fresh captures automatically save as well as copying to the clipboard and
 showing a preview. Set `[output] autosave = false` to opt out. Preview expiry leaves the saved PNG intact. Explicit
@@ -425,6 +439,7 @@ controls to return focus from the live page.
 | Click | In smart mode, capture the window under the pointer, or the full monitor outside any window |
 | Drag | Select a region, with its native pixel size shown at the pointer |
 | `Tab` / `Shift+Tab` | Cycle the region's shape: free (default), square, 3:4, 16:9; works mid-drag |
+| `D` | Cycle capture delay (off, 3s, 5s, 10s) before selecting a region, window, or monitor |
 | `S` | Toggle scrolling-region mode |
 | `E` / `A` | Toggle annotation after capture; the capture guide shows on/off, and the choice also applies to scrolling captures |
 | `R` | Restore the last drawn region, including from a previous Omasnap launch in this login session (same monitor and overlay size) |
@@ -616,6 +631,7 @@ Use `--output-dir <directory>` to choose another artifact directory; positional
 paths and unknown flags are rejected.
 
 The smoke executable exercises smart/region/window/fullscreen startup modes, capture selection,
+the select-phase control bar and delayed live capture,
 working-document persistence (source plus op-log JSON), annotation tools, undo/redo
 replay, vector movement and scaling, text editing, OCR, native-DPI output,
 endpoint-only line selection, annotation-driven canvas growth and clipping policies,

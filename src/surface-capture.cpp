@@ -11,6 +11,7 @@
 #include <wayland-client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -214,10 +215,14 @@ constexpr ext_image_copy_capture_frame_v1_listener kFrameListener{
     frameTransform, frameDamage, framePresentation, frameReady, frameFailed};
 
 bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
-                   QString &error) {
+                   QString &error, const std::atomic<bool> *cancel = nullptr) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   while (!*done) {
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+      error = QStringLiteral("Wayland surface capture cancelled");
+      return false;
+    }
     if (wl_display_dispatch_pending(state.display) < 0) {
       error = QStringLiteral("Wayland surface capture dispatch failed");
       return false;
@@ -226,6 +231,10 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
       return true;
 
     while (wl_display_prepare_read(state.display) != 0) {
+      if (cancel && cancel->load(std::memory_order_acquire)) {
+        error = QStringLiteral("Wayland surface capture cancelled");
+        return false;
+      }
       if (wl_display_dispatch_pending(state.display) < 0) {
         error = QStringLiteral("Wayland surface capture dispatch failed");
         return false;
@@ -246,7 +255,13 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
     pollfd descriptor{wl_display_get_fd(state.display),
                       static_cast<short>(POLLIN | (needFlush ? POLLOUT : 0)), 0};
     int result = 0;
+    bool sliceTimedOut = false;
     for (;;) {
+      if (cancel && cancel->load(std::memory_order_acquire)) {
+        wl_display_cancel_read(state.display);
+        error = QStringLiteral("Wayland surface capture cancelled");
+        return false;
+      }
       const auto remaining =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               deadline - std::chrono::steady_clock::now());
@@ -255,11 +270,20 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
         error = QStringLiteral("Wayland surface capture timed out");
         return false;
       }
+      int waitMs = static_cast<int>(remaining.count());
+      if (cancel)
+        waitMs = std::min(waitMs, 25);
       descriptor.revents = 0;
-      result = poll(&descriptor, 1, static_cast<int>(remaining.count()));
+      result = poll(&descriptor, 1, waitMs);
       if (result < 0 && errno == EINTR)
         continue;
+      if (result == 0 && cancel && std::chrono::steady_clock::now() < deadline)
+        sliceTimedOut = true;
       break;
+    }
+    if (sliceTimedOut) {
+      wl_display_cancel_read(state.display);
+      continue;
     }
     if (result <= 0) {
       wl_display_cancel_read(state.display);
@@ -376,7 +400,8 @@ void destroyShmBuffer(CaptureState &state) {
 }
 
 /** Captures one frame from the open session into the shm buffer. */
-bool captureFrame(CaptureState &state, QString &error, int timeoutMs) {
+bool captureFrame(CaptureState &state, QString &error, int timeoutMs,
+                  const std::atomic<bool> *cancel = nullptr) {
   StartupTimingScope timing("request + await composited frame");
   if (!state.buffer) {
     error = QStringLiteral("No capture buffer is available");
@@ -394,7 +419,8 @@ bool captureFrame(CaptureState &state, QString &error, int timeoutMs) {
       state.frame, 0, 0, static_cast<int32_t>(state.bufferWidth),
       static_cast<int32_t>(state.bufferHeight));
   ext_image_copy_capture_frame_v1_capture(state.frame);
-  const bool done = dispatchUntil(state, &state.frameDone, timeoutMs, error);
+  const bool done =
+      dispatchUntil(state, &state.frameDone, timeoutMs, error, cancel);
   ext_image_copy_capture_frame_v1_destroy(state.frame);
   state.frame = nullptr;
   return done && state.frameReady;
@@ -510,13 +536,14 @@ QImage normalizeWaylandCapture(const QImage &image, std::uint32_t transform) {
  *  Frames are captured without the cursor: scroll-capture frames are
  *  stitched, and a painted cursor would become a moving artefact. */
 static bool openCaptureSession(CaptureState &state, QString &error,
-                               const QString &stoppedError) {
+                               const QString &stoppedError,
+                               const std::atomic<bool> *cancel = nullptr) {
   StartupTimingScope timing("open capture session + constraints");
   state.session = ext_image_copy_capture_manager_v1_create_session(
       state.captureManager, state.source, 0);
   ext_image_copy_capture_session_v1_add_listener(state.session,
                                                  &kSessionListener, &state);
-  if (!dispatchUntil(state, &state.constraintsDone, 2000, error))
+  if (!dispatchUntil(state, &state.constraintsDone, 2000, error, cancel))
     return false;
   if (state.stopped) {
     error = stoppedError;
@@ -529,10 +556,11 @@ static bool captureCurrentSource(CaptureState &state, QImage &image, QString &er
                           const QString &stoppedError,
                           const QString &failedError,
                           const QString &decodeError,
-                          const QString &transformError) {
-  if (!openCaptureSession(state, error, stoppedError))
+                          const QString &transformError,
+                          const std::atomic<bool> *cancel = nullptr) {
+  if (!openCaptureSession(state, error, stoppedError, cancel))
     return false;
-  if (!captureFrame(state, error, 2000)) {
+  if (!captureFrame(state, error, 2000, cancel)) {
     if (state.stopped)
       error = stoppedError;
     else if (error.isEmpty())
@@ -576,8 +604,12 @@ static bool connectOutputCaptureDisplay(CaptureState &state, QString &error) {
 }
 
 bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
-                          QString &error) {
+                          QString &error, const std::atomic<bool> *cancel) {
   StartupTimingScope timing("native output capture total");
+  if (cancel && cancel->load(std::memory_order_acquire)) {
+    error = QStringLiteral("Wayland surface capture cancelled");
+    return false;
+  }
   if (monitor.name.isEmpty()) {
     error = QStringLiteral("Focused monitor has no output name");
     return false;
@@ -586,6 +618,10 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
   CaptureState state;
   if (!connectOutputCaptureDisplay(state, error))
     return false;
+  if (cancel && cancel->load(std::memory_order_acquire)) {
+    error = QStringLiteral("Wayland surface capture cancelled");
+    return false;
+  }
 
   const auto match =
       std::ranges::find_if(state.outputs, [&](const auto &output) {
@@ -604,7 +640,7 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
       QStringLiteral("Compositor stopped native output capture"),
       QStringLiteral("Compositor could not capture the focused output"),
       QStringLiteral("Could not decode native output capture"),
-      QStringLiteral("Unsupported transform in native output capture"));
+      QStringLiteral("Unsupported transform in native output capture"), cancel);
 }
 
 struct OutputCapture::State : capture_detail::CaptureState {};

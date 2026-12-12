@@ -14,9 +14,13 @@
 #include "palette-config.hpp"
 #include "recent-snaps.hpp"
 #include "scroll-capture.hpp"
+#include "delayed-capture.hpp"
+#include "overlay-toast.hpp"
 #include "startup-timing.hpp"
 #include "state-marker.hpp"
 #include "text-band.hpp"
+
+#include <LayerShellQt/Window>
 
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -38,6 +42,8 @@
 #include <QKeyEvent>
 #include <QLinearGradient>
 #include <QMouseEvent>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPainterPathStroker>
@@ -47,6 +53,7 @@
 #include <QScreen>
 #include <QScopeGuard>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QTextBlock>
 #include <QTextLayout>
 #include <QTextDocument>
@@ -247,16 +254,19 @@ QString formatStoredRegion(const QString &monitor, const QSize &surface,
       .arg(region.height());
 }
 
-/// The region in `line`, or a null rect when it was written for a different
-/// monitor or surface size, does not fit, or is not what we wrote. Anything
-/// unreadable is simply not offered; there is nothing to migrate.
-QRect parseStoredRegion(const QString &line, const QString &monitor,
-                        const QSize &surface) {
+/// Parses the 7-field `capture-region` line when it matches `monitor` and
+/// has valid dimensions inside its stored surface. Anything unreadable is
+/// simply not offered; there is nothing to migrate.
+bool parseStoredRegionLine(const QString &line, const QString &monitor,
+                           QString &monitorOut, QSize &surfaceOut,
+                           QRect &regionOut) {
   const QStringList fields = line.trimmed().split(QLatin1Char(' '));
   if (fields.size() != 7)
-    return {};
-  if (fields.at(0) != (monitor.isEmpty() ? QStringLiteral("?") : monitor))
-    return {};
+    return false;
+  const QString expectedMonitor =
+      monitor.isEmpty() ? QStringLiteral("?") : monitor;
+  if (fields.at(0) != expectedMonitor)
+    return false;
   bool ok = true;
   int values[6] = {};
   for (int index = 0; index < 6; ++index) {
@@ -264,13 +274,17 @@ QRect parseStoredRegion(const QString &line, const QString &monitor,
     values[index] = fields.at(index + 1).toInt(&field);
     ok = ok && field;
   }
-  if (!ok || QSize(values[0], values[1]) != surface)
-    return {};
+  if (!ok)
+    return false;
+  const QSize surface(values[0], values[1]);
   const QRect region(values[2], values[3], values[4], values[5]);
   if (region.width() < 32 || region.height() < 32 ||
       !QRect(QPoint(), surface).contains(region))
-    return {};
-  return region;
+    return false;
+  monitorOut = expectedMonitor;
+  surfaceOut = surface;
+  regionOut = region;
+  return true;
 }
 constexpr qreal kNudgeStep = 1.0;
 constexpr qreal kNudgeStepShift = 10.0;
@@ -663,19 +677,27 @@ QPointF constrainedRedactionEndpoint(const QPointF &candidate,
 /// One top-to-bottom pass of the OCR scan band.
 constexpr qint64 kOcrSweepMs = 1200;
 
+QRectF instantTooltipRect(const QRect &bounds, const QRectF &anchor,
+                          const QString &text) {
+  if (text.isEmpty())
+    return {};
+  const QFontMetricsF metrics(chromeFont(12));
+  const qreal width = metrics.horizontalAdvance(text) + 20.0;
+  constexpr qreal height = 28.0;
+  const qreal x = std::clamp(anchor.center().x() - width / 2.0, 8.0,
+                             std::max(8.0, bounds.width() - width - 8.0));
+  qreal y = anchor.top() - height - 7.0;
+  if (y < 6.0)
+    y = anchor.bottom() + 7.0;
+  return QRectF(x, y, width, height);
+}
+
 void drawInstantTooltip(QPainter &painter, const QRect &bounds,
                         const QRectF &anchor, const QString &text) {
-  if (text.isEmpty())
+  const QRectF pill = instantTooltipRect(bounds, anchor, text);
+  if (pill.isEmpty())
     return;
   painter.setFont(chromeFont(12));
-  const qreal width = painter.fontMetrics().horizontalAdvance(text) + 20;
-  const qreal height = 28;
-  qreal x = std::clamp(anchor.center().x() - width / 2.0, 8.0,
-                       std::max(8.0, bounds.width() - width - 8.0));
-  qreal y = anchor.top() - height - 7;
-  if (y < 6)
-    y = anchor.bottom() + 7;
-  const QRectF pill(x, y, width, height);
   painter.setPen(QPen(chromeTheme().tooltipBorder, 1));
   painter.setBrush(chromeTheme().tooltipBackground);
   painter.drawRoundedRect(pill, 7, 7);
@@ -814,9 +836,11 @@ bool rememberCapture(RecentSnapWriter &writer, const QImage &source,
 
 CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
                              QuickOutputMode quickOutput, OperationLog log,
-                             QWidget *parent, bool windowedHandoff)
+                             QWidget *parent, bool windowedHandoff,
+                             int captureDelaySeconds)
     : QWidget(parent), capture_(std::move(capture)),
-      quickOutputMode_(quickOutput) {
+      quickOutputMode_(quickOutput),
+      captureDelaySeconds_(std::clamp(captureDelaySeconds, 0, 60)) {
   windowedHandoffOnEdit_ = windowedHandoff;
   startupTimingMark("CaptureEditor constructor entered");
   pristineSource_ = capture_.source;
@@ -985,19 +1009,21 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             switch (pendingMode_) {
             case CaptureMode::Smart:
               smartMode_ = true;
-              hoveredWindow_ = windowAt(cursor_);
+              hoveredWindow_ = hoveredSelectWindowAt(cursor_);
               setStatus({});
               break;
             case CaptureMode::Fullscreen:
               selection_ = QRectF(QPointF(), capture_.previewSize);
               editedMode_ = CaptureMode::Fullscreen;
-              enterSelectedCapture(QStringLiteral(
-                  "Full screen selected · native resolution · outer handles "
-                  "crop"));
+              finishSelectionOrDelay(
+                  selection_, CaptureMode::Fullscreen,
+                  QStringLiteral("Full screen selected · native resolution · "
+                                 "outer handles crop"),
+                  false, false);
               break;
             case CaptureMode::Window:
               windowMode_ = true;
-              hoveredWindow_ = windowAt(cursor_);
+              hoveredWindow_ = hoveredSelectWindowAt(cursor_);
               setStatus(QStringLiteral(
                   "Window mode · click or Super+Arrows then Enter"));
               break;
@@ -1029,10 +1055,21 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     close();
   });
 
+  connect(&storedRegionLoadWatcher_,
+          &QFutureWatcher<StoredRegionLoad>::finished, this,
+          [this] { applyLoadedStoredRegion(); });
+
   captureMode_ = mode;
   smartMode_ = mode == CaptureMode::Smart;
   liveMonitor_ = capture_.monitor;
-  if (capture_.source.isNull()) {
+  if (mode == CaptureMode::Fullscreen && captureDelaySeconds_ > 0 &&
+      hasLiveScreen() && capture_.source.isNull()) {
+    editedMode_ = CaptureMode::Fullscreen;
+    selection_ = QRectF(QPointF(), capture_.previewSize);
+    pendingFullscreenDelay_ = true;
+    pendingFullscreenStatus_ = QStringLiteral(
+        "Full screen selected · native resolution · outer handles crop");
+  } else if (capture_.source.isNull()) {
     // The pixel capture has not landed yet; the overlay shows a Capturing…
     // state until startCapture() completes.
     capturePending_ = true;
@@ -1063,14 +1100,18 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
                              "outer handles crop");
     if (mode == CaptureMode::File)
       enterEdit(editStatus);
-    else
-      enterSelectedCapture(editStatus);
+    else if (captureDelaySeconds_ > 0 && hasLiveScreen()) {
+      pendingFullscreenDelay_ = true;
+      pendingFullscreenStatus_ = editStatus;
+    } else
+      finishSelectionOrDelay(selection_, CaptureMode::Fullscreen, editStatus,
+                             false, false);
   } else if (mode == CaptureMode::Smart) {
-    hoveredWindow_ = windowAt(cursor_);
+    hoveredWindow_ = hoveredSelectWindowAt(cursor_);
     setStatus({});
   } else if (mode == CaptureMode::Window) {
     windowMode_ = true;
-    hoveredWindow_ = windowAt(cursor_);
+    hoveredWindow_ = hoveredSelectWindowAt(cursor_);
     setStatus(QStringLiteral(
         "Window mode · click or Super+Arrows then Enter"));
   } else if (mode == CaptureMode::Scroll) {
@@ -1113,17 +1154,25 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     loadRecents();
     startupTimingMark("recent shelf load dispatched");
   }
+  if (hasLiveScreen() &&
+      (quickOutputMode_ == QuickOutputMode::None ||
+       quickOutputMode_ == QuickOutputMode::CopyAndPreview))
+    loadStoredCaptureRegion();
   updatePointerCursor();
 }
 
 CaptureEditor::~CaptureEditor() {
+  releasePanels();
   cancelSaveAs();
   // Output completion closes the window before history compression finishes.
   // Drain those value-only workers after the surface has gone; main releases
   // the instance lock first so another capture cannot terminate this save.
+  disconnect(&storedRegionLoadWatcher_, nullptr, this, nullptr);
   disconnect(&finishWatcher_, nullptr, this, nullptr);
   disconnect(&pinWatcher_, nullptr, this, nullptr);
   disconnect(&clipboardCopyWatcher_, nullptr, this, nullptr);
+  storedRegionLoadWatcher_.waitForFinished();
+  storedRegionSaveFuture_.waitForFinished();
   finishWatcher_.waitForFinished();
   pinWatcher_.waitForFinished();
   dismissFuture_.waitForFinished();
@@ -2314,6 +2363,12 @@ void CaptureEditor::clampViewOffset() {
 
 void CaptureEditor::resizeEvent(QResizeEvent *event) {
   QWidget::resizeEvent(event);
+  if (delayedPanel_)
+    delayedPanel_->setGeometry(rect());
+  if (toastPanel_)
+    toastPanel_->setGeometry(rect());
+  if (phase_ == Phase::Select && (smartMode_ || windowMode_) && !dragging_)
+    hoveredWindow_ = hoveredSelectWindowAt(cursor_);
   if (phase_ != Phase::Edit)
     return;
   viewZoom_ = std::min(viewZoom_, maxViewZoom());
@@ -2322,6 +2377,39 @@ void CaptureEditor::resizeEvent(QResizeEvent *event) {
     layoutTextEditor();
   updatePointerCursor();
   update();
+}
+
+void CaptureEditor::showEvent(QShowEvent *event) {
+  QWidget::showEvent(event);
+  if (pendingFullscreenDelay_)
+    startPendingFullscreenDelay();
+}
+
+void CaptureEditor::startPendingFullscreenDelay() {
+  if (!pendingFullscreenDelay_)
+    return;
+  pendingFullscreenDelay_ = false;
+  const QString editStatus = std::exchange(pendingFullscreenStatus_, {});
+  finishSelectionOrDelay(QRectF(QPointF(), capture_.previewSize),
+                         CaptureMode::Fullscreen, editStatus, false, false);
+}
+
+void CaptureEditor::releasePanels() {
+  if (delayedPanel_) {
+    delayedPanel_->release();
+    delayedPanel_->deleteLater();
+    delayedPanel_ = nullptr;
+  }
+  if (scrollPanel_) {
+    scrollPanel_->release();
+    scrollPanel_->deleteLater();
+    scrollPanel_ = nullptr;
+  }
+  if (toastPanel_) {
+    toastPanel_->release();
+    toastPanel_->deleteLater();
+    toastPanel_ = nullptr;
+  }
 }
 
 void CaptureEditor::setViewZoom(qreal zoom, const QPointF &focus) {
@@ -2620,6 +2708,12 @@ int CaptureEditor::windowAt(const QPointF &position) const {
       return index;
   }
   return -1;
+}
+
+int CaptureEditor::hoveredSelectWindowAt(const QPointF &point) const {
+  return (!recentsOpen_ && !selectToolbarRect().contains(point))
+             ? windowAt(point)
+             : -1;
 }
 
 int CaptureEditor::windowInDirection(int current, int key) const {
@@ -3587,9 +3681,11 @@ void CaptureEditor::enterSelectedCapture(QString editStatus) {
       setStatus(QStringLiteral("Loading custom backdrop…"));
       return;
     }
+    saveStoredCaptureRegion();
     enterExport();
     return;
   }
+  saveStoredCaptureRegion();
   enterEdit(std::move(editStatus));
 }
 
@@ -3628,7 +3724,7 @@ void CaptureEditor::handleEscape() {
     dragging_ = false;
     selection_ = {};
     if (smartMode_)
-      hoveredWindow_ = windowAt(cursor_);
+      hoveredWindow_ = hoveredSelectWindowAt(cursor_);
     if (smartMode_)
       setStatus({});
     else if (windowMode_)
@@ -3681,6 +3777,8 @@ void CaptureEditor::dismissEditor(bool remember) {
   // Keep the completed capture even if no Copy/Save action was used. An
   // originating pin also receives its preview and editable log as before.
   endNudgeRun();
+  if (textEditing())
+    acceptText();
   busy_ = true;
   setEnabled(false);
   setStatus(pinDocument_ ? QStringLiteral("Returning to pinned capture…")
@@ -3734,14 +3832,19 @@ void CaptureEditor::dismissEditor(bool remember) {
 void CaptureEditor::chooseWindow(int index) {
   if (index < 0 || index >= capture_.windows.size())
     return;
+  pendingRestoreLastRegion_ = false;
+  const bool preSmart = smartMode_;
+  const bool preWindow = windowMode_;
   selection_ = QRectF(capture_.windows.at(index).rect);
   redactionBaseStale_ = true;
   smartMode_ = false;
   windowMode_ = false;
   editedMode_ = CaptureMode::Window;
-  enterSelectedCapture(QStringLiteral(
+  const QString editStatus = QStringLiteral(
       "Window selected · Select moves layers · Ctrl+wheel zooms · outer handles "
-      "crop"));
+      "crop");
+  finishSelectionOrDelay(selection_, CaptureMode::Window, editStatus, preSmart,
+                         preWindow);
 }
 
 void CaptureEditor::ensureTextEditor() {
@@ -4182,6 +4285,8 @@ void CaptureEditor::finish(OutputMode mode) {
       selection_.isEmpty())
     return;
   endNudgeRun();
+  if (textEditing())
+    acceptText();
   busy_ = true;
   const bool snapshotsSuppressed = suppressSnapshots_;
   suppressSnapshots_ = true;
@@ -4210,6 +4315,8 @@ void CaptureEditor::finish(OutputMode mode) {
       appFilenameSlug(dominantAppClass(capture_.windows, selection_));
   const auto launcher = processLauncher_;
   const bool savedPreview = phase_ == Phase::Edit;
+  const bool forceOverlayToast = forceOverlayToastForTest_;
+  const bool allowOverlayToast = !windowedPresentation_;
   QFuture<void> pendingClipboardCopy;
   if (mode != OutputMode::Save) {
     pendingClipboardHex_.clear();
@@ -4219,6 +4326,7 @@ void CaptureEditor::finish(OutputMode mode) {
                                               annotations, background,
                                               imageShadow, canvasBoundary,
                                               backdrop, appSlug, mode, launcher, savedPreview,
+                                              forceOverlayToast, allowOverlayToast,
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
@@ -4303,6 +4411,20 @@ void CaptureEditor::finish(OutputMode mode) {
                                     ? QStringLiteral("Screenshot saved")
                                     : QStringLiteral("Screenshot saved and copied"),
                                 result.saved, log.recentId, launcher);
+        if (notifySavedCaptures() && allowOverlayToast &&
+            (forceOverlayToast ||
+             isNotificationLayerOccluded(captureCopy.monitor.name))) {
+          result.showOverlayToast = true;
+          result.toastTitle =
+              mode == OutputMode::Save
+                  ? QStringLiteral("Screenshot saved")
+                  : QStringLiteral("Screenshot saved and copied");
+          result.toastSubtitle = formatCaptureSizeSummary(
+              image.size(), QFileInfo(result.saved).size());
+          result.toastRecentId = log.recentId;
+          result.toastThumbnail = image.scaled(
+              96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
       }
       if (savedPreview || autosave) {
         result.savedPreview = true;
@@ -4329,6 +4451,10 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
     return;
   }
   snapshotPath_.clear();
+  if (result.showOverlayToast && !windowedPresentation_) {
+    presentOverlayToast(result);
+    return;
+  }
   if (result.savedPreview) {
     // The worker's toast or saved preview is the completion UI, and the
     // originating preview already records the saved path.
@@ -4340,6 +4466,58 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
   if (result.mode == OutputMode::Copy)
     sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
   dismissEditor(false);
+}
+
+void CaptureEditor::presentOverlayToast(const FinishResult &result) {
+  if (releaseInstanceLock_)
+    std::exchange(releaseInstanceLock_, {})();
+  if (shortcutGuide_)
+    shortcutGuide_->hide();
+  if (textEditor_) {
+    textEditor_->clear();
+    textEditor_->hide();
+  }
+  textCaretTimer_.stop();
+  editingAnnotation_ = -1;
+  if (toastPanel_) {
+    toastPanel_->release();
+    toastPanel_->deleteLater();
+    toastPanel_ = nullptr;
+  }
+  busy_ = false;
+  phase_ = Phase::Export;
+  OverlayToastPanel::Data data;
+  data.title = result.toastTitle;
+  data.subtitle = result.toastSubtitle;
+  data.savedPath = result.saved;
+  data.recentId = result.toastRecentId;
+  data.thumbnail = result.toastThumbnail;
+  data.launcher = processLauncher_;
+  auto *panel = new OverlayToastPanel(std::move(data), layer_, this);
+  toastPanel_ = panel;
+  connect(panel, &OverlayToastPanel::dismissed, this,
+          [this] { endOverlayToast(); });
+  if (layer_) {
+    layer_->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityNone);
+    layer_->setActivateOnShow(false);
+  }
+  if (isVisible()) {
+    hide();
+    show();
+  }
+  panel->present();
+  update();
+}
+
+void CaptureEditor::endOverlayToast() {
+  if (!toastPanel_)
+    return;
+  OverlayToastPanel *panel = std::exchange(toastPanel_, nullptr);
+  panel->stopCountdown();
+  close();
+  panel->release();
+  panel->deleteLater();
 }
 
 void CaptureEditor::handleToolbar(const QString &action) {
@@ -4465,6 +4643,11 @@ void CaptureEditor::closeEvent(QCloseEvent *event) {
     QWidget::closeEvent(event);
     return;
   }
+  if (toastPanel_) {
+    event->ignore();
+    QTimer::singleShot(0, this, [this] { endOverlayToast(); });
+    return;
+  }
   // A compositor close of the normal editor window must return its edits to
   // the pin too. Wait until Qt has left its close handler before Escape can
   // call close() again; programmatic completion and handoff still close normally.
@@ -4484,14 +4667,28 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     if (!modifierOnly)
       dismissOcrOverlay();
   }
+  const bool dismiss = event->key() == Qt::Key_Escape ||
+      (event->key() == Qt::Key_W && event->modifiers() == Qt::MetaModifier);
+  if (toastPanel_) {
+    if (dismiss)
+      endOverlayToast();
+    event->accept();
+    return;
+  }
+  if (delayedPanel_) {
+    if (dismiss) {
+      releasePanels();
+      close();
+    }
+    event->accept();
+    return;
+  }
   if (phase_ == Phase::Export || busy_) {
     event->accept();
     return;
   }
   const Tool toolBefore = tool_;
   const QString statusBefore = status_;
-  const bool dismiss = event->key() == Qt::Key_Escape ||
-      (event->key() == Qt::Key_W && event->modifiers() == Qt::MetaModifier);
   if (capturePending_) {
     if (dismiss)
       handleEscape();
@@ -4549,18 +4746,14 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     }
     if ((event->key() == Qt::Key_E || event->key() == Qt::Key_A) &&
         !event->modifiers()) {
-      if (!event->isAutoRepeat()) {
-        if (quickOutputMode_ == QuickOutputMode::None) {
-          quickOutputMode_ = captureOutputBeforeEdit_;
-        } else {
-          captureOutputBeforeEdit_ = quickOutputMode_;
-          quickOutputMode_ = QuickOutputMode::None;
-        }
-        setStatus(quickOutputMode_ == QuickOutputMode::None
-                      ? QStringLiteral("Annotate after capture enabled")
-                      : QStringLiteral("Annotate after capture disabled"));
-        update();
-      }
+      if (!event->isAutoRepeat())
+        toggleAnnotateAfterCapture();
+      event->accept();
+      return;
+    }
+    if (event->key() == Qt::Key_D && !event->modifiers() && !scrollMode_) {
+      if (!event->isAutoRepeat())
+        cycleCaptureDelay();
       event->accept();
       return;
     }
@@ -4585,24 +4778,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     }
     if (!windowMode_ && !dragging_ && event->key() == Qt::Key_R &&
         !event->modifiers()) {
-      // R brings back the last region drawn this session, written for this
-      // monitor at this size; anything else in the file is simply ignored.
-      const QString path = storedCaptureRegionPath();
-      if (!path.isEmpty()) {
-        QFile file(path);
-        if (file.open(QIODevice::ReadOnly)) {
-          const QRect region =
-              parseStoredRegion(QString::fromUtf8(file.readLine(256)),
-                                capture_.monitor.name, size());
-          if (!region.isEmpty()) {
-            commitRegion(QRectF(region),
-                         QStringLiteral("Last area restored · Select moves "
-                                        "layers · Ctrl+wheel zooms · outer handles "
-                                        "crop"));
-            update();
-          }
-        }
-      }
+      restoreLastRegion();
       return;
     }
     if (event->key() == Qt::Key_S && !event->modifiers()) {
@@ -4912,10 +5088,30 @@ void CaptureEditor::keyReleaseEvent(QKeyEvent *event) {
   QWidget::keyReleaseEvent(event);
 }
 
+namespace {
+struct SelectBarHover {
+  bool newOverBar = false;
+  bool smartFullscreenToggled = false;
+};
+
+SelectBarHover evaluateSelectBarHover(bool smartMode, bool dragging,
+                                      bool recentsOpen, const QRectF &bar,
+                                      const QPointF &oldCursor,
+                                      const QPointF &newCursor) {
+  if (dragging || recentsOpen || bar.isEmpty())
+    return {};
+  const bool oldOver = bar.contains(oldCursor);
+  const bool newOver = bar.contains(newCursor);
+  return {newOver, smartMode && oldOver != newOver};
+}
+} // namespace
+
 void CaptureEditor::enterEvent(QEnterEvent *event) {
   QWidget::enterEvent(event);
-  if (phase_ != Phase::Select || dragging_)
+  if (delayedPanel_ || scrollPanel_ || toastPanel_ ||
+      phase_ != Phase::Select || dragging_)
     return;
+  const QPointF oldCursor = cursor_;
   const QRegion oldVisual = pointerMotionRegion(cursor_);
   const int oldHoveredWindow = hoveredWindow_;
   // The constructor runs before Wayland gives the overlay pointer focus.
@@ -4924,16 +5120,25 @@ void CaptureEditor::enterEvent(QEnterEvent *event) {
   if (capturePending_)
     return;
   trackRecentsHover();
+  const SelectBarHover barHover = evaluateSelectBarHover(
+      smartMode_, false, recentsOpen_, selectToolbarRect(), oldCursor, cursor_);
   if (smartMode_ || windowMode_)
-    hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
+    hoveredWindow_ = hoveredSelectWindowAt(cursor_);
   updatePointerCursor();
   QRegion damage = oldVisual | pointerMotionRegion(cursor_);
   if ((smartMode_ || windowMode_) && oldHoveredWindow != hoveredWindow_)
     damage |= windowHoverDamage(oldHoveredWindow, hoveredWindow_);
+  if (barHover.smartFullscreenToggled && oldHoveredWindow < 0 &&
+      hoveredWindow_ < 0)
+    damage |= QRegion(rect());
   update(damage);
 }
 
 void CaptureEditor::leaveEvent(QEvent *event) {
+  if (toastPanel_) {
+    QWidget::leaveEvent(event);
+    return;
+  }
   highlighterPreview_.reset();
   QWidget::leaveEvent(event);
   update();
@@ -5156,9 +5361,21 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
   add(QRectF(point.x() - 230, point.y() - 70, 460, 140));
 
   if (phase_ == Phase::Select) {
-    if (!windowMode_ && !dragging_ && !recentsOpen_) {
+    const QRectF bar = selectToolbarRect();
+    const bool overSelectBar =
+        !dragging_ && !recentsOpen_ && !bar.isEmpty() && bar.contains(point);
+    if (!windowMode_ && !dragging_ && !recentsOpen_ && !overSelectBar) {
       add(QRectF(point.x() - 3, 0, 7, height()));
       add(QRectF(0, point.y() - 3, width(), 7));
+    }
+    if (!dragging_ && !recentsOpen_) {
+      for (const ToolbarButton &button : selectToolbarButtons()) {
+        if (button.rect.contains(point)) {
+          add(button.rect);
+          add(instantTooltipRect(widgetBounds, button.rect, button.tooltip));
+          break;
+        }
+      }
     }
     if (!selection_.isEmpty())
       addFrame(selection_);
@@ -5169,10 +5386,14 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
   if (phase_ != Phase::Edit)
     return damage;
 
-  for (const ToolbarButton &button : toolbarButtons()) {
+  const QVector<ToolbarButton> buttons = toolbarButtons();
+  for (const ToolbarButton &button : buttons) {
     if (button.rect.contains(point)) {
-      // Includes the hover button and its longest tooltip above/below it.
-      add(button.rect.adjusted(-260, -45, 260, 75));
+      add(button.rect);
+      add(instantTooltipRect(widgetBounds, button.rect, button.tooltip));
+      const auto activeTip = activeToolTooltipTarget(buttons);
+      if (!activeTip.first.isEmpty() && !activeTip.second.isEmpty())
+        add(instantTooltipRect(widgetBounds, activeTip.first, activeTip.second));
       break;
     }
   }
@@ -5382,12 +5603,15 @@ void CaptureEditor::queuePointerRepaint(const QRegion &damage) {
 }
 
 void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
+  if (delayedPanel_ || toastPanel_)
+    return;
   if (panning_) {
     panView(event->position() - panAnchor_);
     panAnchor_ = event->position();
     return;
   }
   LiveCanvas oldCanvas;
+  const QPointF oldCursor = cursor_;
   const QRegion oldPointerVisual = pointerMotionRegion(cursor_, &oldCanvas);
   const QRectF oldSelection = selection_;
   const int oldHoveredWindow = hoveredWindow_;
@@ -5396,17 +5620,22 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
     return;
   if (capturePending_)
     return;
+  bool smartBarChanged = false;
   if (phase_ == Phase::Select) {
     if (!dragging_)
       trackRecentsHover();
+    const SelectBarHover barHover =
+        evaluateSelectBarHover(smartMode_, dragging_, recentsOpen_,
+                               selectToolbarRect(), oldCursor, cursor_);
+    smartBarChanged = barHover.smartFullscreenToggled;
     if (smartMode_) {
       if (dragging_)
         selection_ = normalizedSelection(dragStart_, cursor_);
       else
-        hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
-    } else if (windowMode_)
-      hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
-    else if (dragging_)
+        hoveredWindow_ = hoveredSelectWindowAt(cursor_);
+    } else if (windowMode_) {
+      hoveredWindow_ = hoveredSelectWindowAt(cursor_);
+    } else if (dragging_)
       selection_ = normalizedSelection(dragStart_, cursor_);
     if (!dragging_)
       updatePointerCursor();
@@ -5722,6 +5951,8 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
       oldHoveredWindow != hoveredWindow_) {
     damage |= windowHoverDamage(oldHoveredWindow, hoveredWindow_);
   }
+  if (smartBarChanged && oldHoveredWindow < 0 && hoveredWindow_ < 0)
+    damage |= QRegion(rect());
   queuePointerRepaint(damage);
 }
 
@@ -5740,7 +5971,8 @@ void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mousePressEvent(QMouseEvent *event) {
-  if (phase_ == Phase::Export || busy_ || capturePending_)
+  if (phase_ == Phase::Export || busy_ || capturePending_ || delayedPanel_ ||
+      toastPanel_)
     return;
   if (!ocrResultText_.isEmpty())
     dismissOcrOverlay();
@@ -5750,8 +5982,15 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         dragging_ = false;
         selection_ = {};
         if (smartMode_)
-          hoveredWindow_ = windowAt(cursor_);
+          hoveredWindow_ = hoveredSelectWindowAt(cursor_);
         update();
+      } else if (!recentsOpen_) {
+        for (const ToolbarButton &button : selectToolbarButtons()) {
+          if (button.rect.contains(event->position())) {
+            handleSelectToolbar(button.action, true);
+            return;
+          }
+        }
       }
     } else if (phase_ == Phase::Edit) {
       if (textEditing())
@@ -5784,7 +6023,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (phase_ == Phase::Edit && scrollPillRect().contains(cursor_)) {
     if (textEditing())
       acceptText();
-    const QRect region = selection_.toRect();
+    const QRect region = mapPreviewToWidget(selection_).toRect();
     returnToSelect();
     setScrollMode(true);
     startScrollCapture(region);
@@ -5797,10 +6036,17 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         reopenRecent(recent);
       return; // a click in the shelf's margin is not the start of a drag
     }
+    for (const ToolbarButton &button : selectToolbarButtons()) {
+      if (button.rect.contains(cursor_)) {
+        handleSelectToolbar(button.action, false);
+        return;
+      }
+    }
     if (windowMode_) {
       chooseWindow(windowAt(cursor_));
       return;
     }
+    pendingRestoreLastRegion_ = false;
     dragStart_ = cursor_;
     selection_ = {};
     dragging_ = true;
@@ -6133,6 +6379,8 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
+  if (delayedPanel_ || toastPanel_)
+    return;
   if (event->button() == Qt::MiddleButton && panning_) {
     panning_ = false;
     updatePointerCursor();
@@ -6157,16 +6405,6 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       return;
     }
     if (selection_.width() >= 2 && selection_.height() >= 2) {
-      // Remember the drawn region for this session, so R can bring it back
-      // on the next capture. A convenience, so failing to write is no error.
-      const QString path = storedCaptureRegionPath();
-      if (!path.isEmpty()) {
-        QFile file(path);
-        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-          file.write(formatStoredRegion(capture_.monitor.name, size(),
-                                        selection_.toRect())
-                         .toUtf8());
-      }
       commitRegion(selection_,
                    QStringLiteral("Area selected · Select moves layers · wheel "
                                   "zooms · outer handles crop"));
@@ -6429,7 +6667,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::wheelEvent(QWheelEvent *event) {
-  if (busy_) {
+  if (busy_ || delayedPanel_ || toastPanel_) {
     event->accept();
     return;
   }
@@ -6624,6 +6862,11 @@ void CaptureEditor::updatePointerCursor() {
     ++highlighterProbeGeneration_; // invalidate an in-flight image probe
   };
 
+  if (delayedPanel_ || scrollPanel_ || toastPanel_) {
+    clearHighlighterPreview();
+    applyCursor(Qt::ArrowCursor);
+    return;
+  }
   if (phase_ == Phase::Export) {
     clearHighlighterPreview();
     applyCursor(Qt::WaitCursor);
@@ -6631,8 +6874,17 @@ void CaptureEditor::updatePointerCursor() {
   }
   if (phase_ == Phase::Select) {
     clearHighlighterPreview();
+    bool overSelectBar = false;
+    if (!dragging_ && !recentsOpen_) {
+      for (const ToolbarButton &button : selectToolbarButtons()) {
+        if (button.rect.contains(cursor_)) {
+          overSelectBar = true;
+          break;
+        }
+      }
+    }
     const bool pointing =
-        windowMode_ || (recentsOpen_ && recentAt(cursor_) >= 0);
+        overSelectBar || windowMode_ || (recentsOpen_ && recentAt(cursor_) >= 0);
     applyCursor(pointing ? Qt::PointingHandCursor
                          : recentsOpen_ ? Qt::ArrowCursor : Qt::CrossCursor);
     return;
@@ -6791,6 +7043,7 @@ bool CaptureEditor::hasLiveScreen() const {
 }
 
 void CaptureEditor::setScrollMode(bool enabled) {
+  pendingRestoreLastRegion_ = false;
   smartMode_ = false;
   scrollMode_ = enabled;
   if (enabled)
@@ -6807,17 +7060,595 @@ void CaptureEditor::setScrollMode(bool enabled) {
 
 void CaptureEditor::commitRegion(const QRectF &region,
                                  const QString &editStatus) {
+  pendingRestoreLastRegion_ = false;
+  const bool preSmart = smartMode_;
+  const bool preWindow = windowMode_;
   smartMode_ = false;
-  selection_ = region;
   if (scrollMode_) {
+    selection_ = region;
     startScrollCapture(region.toRect());
     return;
   }
   editedMode_ = CaptureMode::Region;
-  enterSelectedCapture(editStatus);
+  if (captureDelaySeconds_ > 0 && hasLiveScreen()) {
+    selection_ = region;
+    finishSelectionOrDelay(region, CaptureMode::Region, editStatus, preSmart,
+                           preWindow);
+    return;
+  }
+  selection_ = mapWidgetToPreview(region);
+  finishSelectionOrDelay(selection_, CaptureMode::Region, editStatus, preSmart,
+                         preWindow);
+}
+
+void CaptureEditor::setCaptureDelaySeconds(int seconds) {
+  captureDelaySeconds_ = std::clamp(seconds, 0, 60);
+  update();
+}
+
+void CaptureEditor::cycleCaptureDelay(bool reset) {
+  if (reset) {
+    captureDelaySeconds_ = 0;
+  } else {
+    static constexpr int kDelaySteps[] = {0, 3, 5, 10};
+    int next = 0;
+    for (const int step : kDelaySteps) {
+      if (step > captureDelaySeconds_) {
+        next = step;
+        break;
+      }
+    }
+    captureDelaySeconds_ = next;
+  }
+  setStatus(captureDelaySeconds_ > 0
+                ? QStringLiteral("Delay: %1s · select region, window, or screen")
+                      .arg(captureDelaySeconds_)
+                : QStringLiteral("Capture delay off"));
+  update();
+}
+
+void CaptureEditor::toggleAnnotateAfterCapture() {
+  if (quickOutputMode_ == QuickOutputMode::None) {
+    quickOutputMode_ = captureOutputBeforeEdit_;
+  } else {
+    captureOutputBeforeEdit_ = quickOutputMode_;
+    quickOutputMode_ = QuickOutputMode::None;
+  }
+  setStatus(quickOutputMode_ == QuickOutputMode::None
+                ? QStringLiteral("Annotate after capture enabled")
+                : QStringLiteral("Annotate after capture disabled"));
+  update();
+}
+
+void CaptureEditor::loadStoredCaptureRegion() {
+  pendingRestoreLastRegion_ = false;
+  if (!hasLiveScreen())
+    return;
+  const QString monitor = capture_.monitor.name;
+  const quint64 generation = ++storedRegionLoadGeneration_;
+  storedRegionLoadPendingGeneration_ = generation;
+  QFuture<void> pendingSave = storedRegionSaveFuture_;
+  storedRegionLoadWatcher_.setFuture(
+      QtConcurrent::run([monitor, generation, pendingSave]() mutable {
+        if (pendingSave.isRunning())
+          pendingSave.waitForFinished();
+        StoredRegionLoad loaded;
+        loaded.generation = generation;
+        const QString path = storedCaptureRegionPath();
+        if (path.isEmpty())
+          return loaded;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+          return loaded;
+        const QString line = QString::fromUtf8(file.readLine(256));
+        parseStoredRegionLine(line, monitor, loaded.monitor, loaded.surface,
+                              loaded.rect);
+        return loaded;
+      }));
+}
+
+void CaptureEditor::applyLoadedStoredRegion() {
+  const StoredRegionLoad loaded = storedRegionLoadWatcher_.result();
+  if (loaded.generation != storedRegionLoadGeneration_)
+    return;
+  storedRegionLoadPendingGeneration_ = 0;
+  if (storedRegionSaveFuture_.isRunning()) {
+    pendingRestoreLastRegion_ = false;
+    return;
+  }
+  if (loaded.rect.isEmpty()) {
+    storedRegion_.reset();
+    storedRegionMonitor_.clear();
+    storedRegionSurface_ = {};
+  } else {
+    storedRegion_ = loaded.rect;
+    storedRegionMonitor_ = loaded.monitor;
+    storedRegionSurface_ = loaded.surface;
+  }
+  if (pendingRestoreLastRegion_) {
+    pendingRestoreLastRegion_ = false;
+    if (phase_ == Phase::Select && !windowMode_ && !scrollMode_ && !dragging_ &&
+        !delayedPanel_ && !scrollPanel_ && !recentsOpen_ &&
+        hasStoredCaptureRegion()) {
+      restoreLastRegion();
+      return;
+    }
+  }
+  if (phase_ == Phase::Select)
+    update();
+}
+
+void CaptureEditor::saveStoredCaptureRegion() {
+  if (handedImage_ || editedMode_ != CaptureMode::Region || !hasLiveScreen())
+    return;
+  const QRect widgetRegion =
+      mapPreviewToWidget(selection_).toRect().intersected(rect());
+  if (widgetRegion.width() < 2 || widgetRegion.height() < 2)
+    return;
+  ++storedRegionLoadGeneration_;
+  storedRegionLoadPendingGeneration_ = 0;
+  pendingRestoreLastRegion_ = false;
+  const QString monitor = capture_.monitor.name;
+  const QSize surface = size();
+  storedRegion_ = widgetRegion;
+  storedRegionMonitor_ =
+      monitor.isEmpty() ? QStringLiteral("?") : monitor;
+  storedRegionSurface_ = surface;
+  storedRegionSaveFuture_ = QtConcurrent::run([monitor, surface, widgetRegion] {
+    static QMutex writeMutex;
+    const QMutexLocker locker(&writeMutex);
+    const QString path = storedCaptureRegionPath();
+    if (path.isEmpty())
+      return;
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+      file.write(formatStoredRegion(monitor, surface, widgetRegion).toUtf8());
+  });
+}
+
+bool CaptureEditor::hasStoredCaptureRegion() const {
+  const QString expectedMonitor =
+      capture_.monitor.name.isEmpty() ? QStringLiteral("?")
+                                      : capture_.monitor.name;
+  return storedRegion_.has_value() &&
+         storedRegionMonitor_ == expectedMonitor &&
+         storedRegionSurface_ == size() &&
+         QRect(QPoint(), size()).contains(*storedRegion_);
+}
+
+void CaptureEditor::restoreLastRegion() {
+  const bool loadPending =
+      storedRegionLoadWatcher_.isRunning() ||
+      (storedRegionLoadPendingGeneration_ != 0 &&
+       storedRegionLoadPendingGeneration_ == storedRegionLoadGeneration_);
+  if (loadPending && !hasStoredCaptureRegion()) {
+    pendingRestoreLastRegion_ = true;
+    return;
+  }
+  pendingRestoreLastRegion_ = false;
+  if (!hasStoredCaptureRegion())
+    return;
+  commitRegion(QRectF(*storedRegion_),
+               QStringLiteral("Last area restored · Select moves "
+                              "layers · Ctrl+wheel zooms · outer handles "
+                              "crop"));
+  update();
+}
+
+void CaptureEditor::finishSelectionOrDelay(const QRectF &region,
+                                           CaptureMode mode,
+                                           QString editStatus,
+                                           bool preSmartMode,
+                                           bool preWindowMode) {
+  if (captureDelaySeconds_ > 0 && hasLiveScreen() && !delayedPanel_) {
+    startDelayedCapture(region, mode, std::move(editStatus), preSmartMode,
+                        preWindowMode);
+    return;
+  }
+  enterSelectedCapture(std::move(editStatus));
+}
+
+void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
+                                        QString editStatus, bool preSmartMode,
+                                        bool preWindowMode) {
+  pendingRestoreLastRegion_ = false;
+  if (delayedPanel_ || !hasLiveScreen() || captureDelaySeconds_ <= 0) {
+    enterSelectedCapture(std::move(editStatus));
+    return;
+  }
+  phase_ = Phase::Select;
+  dragging_ = false;
+  pendingDelayedRegion_ =
+      mode == CaptureMode::Region ? mapWidgetToPreview(region) : region;
+  pendingDelayedPreviewSize_ = capture_.previewSize;
+  pendingDelayedMode_ = mode;
+  pendingDelayedStatus_ = std::move(editStatus);
+  pendingDelayedSmartMode_ = preSmartMode;
+  pendingDelayedWindowMode_ = preWindowMode;
+
+  const QRectF overlayRegion =
+      mode == CaptureMode::Region ? region : mapPreviewToWidget(region);
+
+  auto *panel = new DelayedCapturePanel(liveMonitor_, layer_, this);
+  delayedPanel_ = panel;
+  if (delayedCaptureRunner_)
+    panel->setCaptureRunnerForTest(delayedCaptureRunner_);
+  if (delayedTickIntervalMs_ != 1000)
+    panel->setTickIntervalForTest(delayedTickIntervalMs_);
+  if (delayedSettleDelayMs_ != 60)
+    panel->setSettleDelayForTest(delayedSettleDelayMs_);
+
+  connect(panel, &DelayedCapturePanel::captured, this,
+          [this](const CaptureData &fresh) {
+            QRectF targetRegion = pendingDelayedRegion_;
+            const QSize oldPreviewSize = pendingDelayedPreviewSize_;
+            const CaptureMode targetMode = pendingDelayedMode_;
+            const QString targetStatus = pendingDelayedStatus_;
+            endDelayedCapture();
+            capture_ = fresh;
+            liveMonitor_ = capture_.monitor;
+            pristineSource_ = capture_.source;
+            pristineLogicalSize_ = capture_.previewSize;
+            cuts_.clear();
+            backdropKey_ = 0;
+            redactionBaseStale_ = true;
+            editedMode_ = targetMode;
+            if (targetMode == CaptureMode::Fullscreen) {
+              selection_ = QRectF(QPointF(), capture_.previewSize);
+            } else {
+              if (!oldPreviewSize.isEmpty() && !capture_.previewSize.isEmpty() &&
+                  capture_.previewSize != oldPreviewSize) {
+                const qreal sx = capture_.previewSize.width() /
+                                 static_cast<qreal>(oldPreviewSize.width());
+                const qreal sy = capture_.previewSize.height() /
+                                 static_cast<qreal>(oldPreviewSize.height());
+                targetRegion = QRectF(targetRegion.x() * sx,
+                                      targetRegion.y() * sy,
+                                      targetRegion.width() * sx,
+                                      targetRegion.height() * sy);
+              }
+              if (!capture_.previewSize.isEmpty()) {
+                targetRegion = targetRegion.intersected(
+                    QRectF(QPointF(), capture_.previewSize));
+              }
+              selection_ = targetRegion;
+            }
+            if (targetMode != CaptureMode::Fullscreen &&
+                (selection_.width() < 2.0 || selection_.height() < 2.0)) {
+              selection_ = {};
+              phase_ = Phase::Select;
+              smartMode_ = pendingDelayedSmartMode_;
+              windowMode_ = pendingDelayedWindowMode_;
+              hoveredWindow_ =
+                  (smartMode_ || windowMode_) ? hoveredSelectWindowAt(cursor_) : -1;
+              setStatus(QStringLiteral("Selected area is no longer on screen"));
+              updatePointerCursor();
+              update();
+              return;
+            }
+            enterSelectedCapture(targetStatus);
+          });
+  connect(panel, &DelayedCapturePanel::failed, this,
+          [this](const QString &error) {
+            endDelayedCapture();
+            setStatus(error.isEmpty()
+                          ? QStringLiteral("Delayed capture failed")
+                          : QStringLiteral("Delayed capture failed: %1")
+                                .arg(error));
+            update();
+          });
+  connect(panel, &DelayedCapturePanel::cancelled, this, [this] {
+    const bool restoreSmart = pendingDelayedSmartMode_;
+    const bool restoreWindow = pendingDelayedWindowMode_;
+    endDelayedCapture();
+    selection_ = {};
+    smartMode_ = restoreSmart;
+    windowMode_ = restoreWindow;
+    hoveredWindow_ =
+        (smartMode_ || windowMode_) ? hoveredSelectWindowAt(cursor_) : -1;
+    setStatus(QStringLiteral("Delayed capture cancelled"));
+    if (capture_.source.isNull() && !captureStarted_ && hasLiveScreen() &&
+        !delayedCaptureRunner_) {
+      startCapture(CaptureMode::Region, true);
+      return;
+    }
+    updatePointerCursor();
+    update();
+  });
+
+  panel->begin(overlayRegion, captureDelaySeconds_,
+               mode == CaptureMode::Fullscreen);
+  update();
+}
+
+void CaptureEditor::endDelayedCapture() {
+  if (!delayedPanel_)
+    return;
+  delayedPanel_->release();
+  delayedPanel_->deleteLater();
+  delayedPanel_ = nullptr;
+  if (layer_) {
+    layer_->setActivateOnShow(true);
+    layer_->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityExclusive);
+  }
+  setFocus(Qt::OtherFocusReason);
+  updatePointerCursor();
+  update();
+}
+
+QVector<CaptureEditor::ToolbarButton>
+CaptureEditor::selectToolbarButtons() const {
+  if (phase_ != Phase::Select || capturePending_ || dragging_ || recentsOpen_ ||
+      scrollPanel_ || delayedPanel_)
+    return {};
+
+  struct Item {
+    QString action;
+    QString label;
+    QString tooltip;
+    bool separatorBefore = false;
+  };
+  QVector<Item> items;
+  items.push_back(
+      {QStringLiteral("select-region"), QStringLiteral("Region"),
+       QStringLiteral("Drag an area (or click a window in smart mode)")});
+  items.push_back({QStringLiteral("select-window"), QStringLiteral("Window"),
+                   QStringLiteral("Click any window to capture it")});
+  items.push_back({QStringLiteral("select-screen"), QStringLiteral("Screen"),
+                   QStringLiteral("Capture full monitor (Ctrl+A)")});
+  if (hasLiveScreen()) {
+    items.push_back({QStringLiteral("select-scroll"), QStringLiteral("Scroll"),
+                     QStringLiteral("Capture a scrolling region (S)")});
+  }
+  if (hasLiveScreen() && !scrollMode_) {
+    const QString delayLabel =
+        captureDelaySeconds_ > 0
+            ? QStringLiteral("Delay %1s").arg(captureDelaySeconds_)
+            : QStringLiteral("Delay");
+    items.push_back(
+        {QStringLiteral("select-delay"), delayLabel,
+         QStringLiteral(
+             "Wait before capturing so you can open popups or menus (D · "
+             "right-click resets)"),
+         true});
+  }
+  items.push_back(
+      {QStringLiteral("select-annotate"), QStringLiteral("Edit"),
+       quickOutputMode_ == QuickOutputMode::None
+           ? QStringLiteral("Annotate after capture: on (E)")
+           : QStringLiteral("Annotate after capture: off (E)"),
+       !(hasLiveScreen() && !scrollMode_)});
+  if (!windowMode_ && hasStoredCaptureRegion()) {
+    items.push_back(
+        {QStringLiteral("select-last"), QStringLiteral("Last"),
+         QStringLiteral("Capture the previous region again (R)")});
+  }
+  items.push_back({QStringLiteral("select-close"), QStringLiteral("×"),
+                   QStringLiteral("Close overlay (Esc)"), true});
+
+  const QFontMetricsF metrics(chromeFont(12, true));
+  constexpr qreal kBarHeight = 36.0;
+  constexpr qreal kBtnHeight = 26.0;
+  constexpr qreal kPadX = 8.0;
+  qreal btnPad = 18.0;
+  qreal closeWidth = 26.0;
+  qreal gap = 4.0;
+  qreal sepGap = 12.0;
+
+  const auto computeLayout = [&](qreal padPerBtn, qreal closeW, qreal g,
+                                 qreal sg, QVector<qreal> &outWidths) {
+    outWidths.clear();
+    outWidths.reserve(items.size());
+    qreal span = 0.0;
+    for (int i = 0; i < items.size(); ++i) {
+      const qreal w = items.at(i).action == QStringLiteral("select-close")
+                          ? closeW
+                          : std::ceil(metrics.horizontalAdvance(items.at(i).label)) +
+                                padPerBtn;
+      outWidths.push_back(w);
+      span += w;
+      if (i > 0)
+        span += items.at(i).separatorBefore ? sg : g;
+    }
+    return span;
+  };
+
+  QVector<qreal> widths;
+  const qreal maxButtonsSpan = std::max<qreal>(40.0, width() - 24.0 - kPadX * 2.0);
+  qreal buttonsSpan = computeLayout(btnPad, closeWidth, gap, sepGap, widths);
+  if (buttonsSpan > maxButtonsSpan) {
+    btnPad = 10.0;
+    closeWidth = 22.0;
+    gap = 2.0;
+    sepGap = 6.0;
+    buttonsSpan = computeLayout(btnPad, closeWidth, gap, sepGap, widths);
+  }
+  if (buttonsSpan > maxButtonsSpan && buttonsSpan > 0.0) {
+    const qreal scale = maxButtonsSpan / buttonsSpan;
+    for (qreal &w : widths)
+      w *= scale;
+    gap *= scale;
+    sepGap *= scale;
+    buttonsSpan = maxButtonsSpan;
+  }
+  const qreal totalWidth = buttonsSpan + kPadX * 2.0;
+
+  const qreal barLeft = std::max(12.0, (width() - totalWidth) / 2.0);
+  const qreal barTop = 14.0;
+  const qreal btnTop = barTop + (kBarHeight - kBtnHeight) / 2.0;
+
+  QVector<ToolbarButton> buttons;
+  buttons.reserve(items.size());
+  qreal x = barLeft + kPadX;
+  for (int i = 0; i < items.size(); ++i) {
+    if (i > 0)
+      x += items.at(i).separatorBefore ? sepGap : gap;
+    ToolbarButton button;
+    button.rect = QRectF(x, btnTop, widths.at(i), kBtnHeight);
+    button.action = items.at(i).action;
+    button.label = items.at(i).label;
+    button.tooltip = items.at(i).tooltip;
+    button.separatorBefore = items.at(i).separatorBefore;
+    buttons.push_back(std::move(button));
+    x += widths.at(i);
+  }
+  return buttons;
+}
+
+QRectF CaptureEditor::selectToolbarRect() const {
+  const QVector<ToolbarButton> buttons = selectToolbarButtons();
+  if (buttons.isEmpty())
+    return {};
+  QRectF bounds = buttons.first().rect;
+  for (const ToolbarButton &button : buttons)
+    bounds = bounds.united(button.rect);
+  return bounds.adjusted(-8.0, -5.0, 8.0, 5.0);
+}
+
+QRectF CaptureEditor::selectToolbarButtonRectForTest(
+    const QString &action) const {
+  for (const ToolbarButton &button : selectToolbarButtons()) {
+    if (button.action == action)
+      return button.rect;
+  }
+  return {};
+}
+
+bool CaptureEditor::handleSelectToolbar(const QString &action,
+                                        bool rightClick) {
+  if (action == QStringLiteral("select-delay")) {
+    cycleCaptureDelay(rightClick);
+    return true;
+  }
+  if (rightClick)
+    return false;
+  if (action == QStringLiteral("select-region")) {
+    pendingRestoreLastRegion_ = false;
+    scrollMode_ = false;
+    windowMode_ = false;
+    smartMode_ = false;
+    hoveredWindow_ = -1;
+    setStatus(QStringLiteral("Drag to select an area"));
+    updatePointerCursor();
+    update();
+    return true;
+  }
+  if (action == QStringLiteral("select-window")) {
+    pendingRestoreLastRegion_ = false;
+    scrollMode_ = false;
+    smartMode_ = false;
+    windowMode_ = true;
+    hoveredWindow_ = hoveredSelectWindowAt(cursor_);
+    setStatus(QStringLiteral(
+        "Window mode · click or Super+Arrows then Enter"));
+    updatePointerCursor();
+    update();
+    return true;
+  }
+  if (action == QStringLiteral("select-screen")) {
+    selectFullscreen();
+    return true;
+  }
+  if (action == QStringLiteral("select-scroll")) {
+    setScrollMode(!scrollMode_);
+    return true;
+  }
+  if (action == QStringLiteral("select-annotate")) {
+    toggleAnnotateAfterCapture();
+    return true;
+  }
+  if (action == QStringLiteral("select-last")) {
+    restoreLastRegion();
+    return true;
+  }
+  if (action == QStringLiteral("select-close")) {
+    close();
+    return true;
+  }
+  return false;
+}
+
+void CaptureEditor::paintSelectToolbar(QPainter &painter) {
+  const QVector<ToolbarButton> buttons = selectToolbarButtons();
+  if (buttons.isEmpty())
+    return;
+  const QRectF bar = selectToolbarRect();
+  const ChromeTheme &theme = chromeTheme();
+
+  painter.setPen(QPen(theme.panelBorder.brush(bar), 1.0));
+  painter.setBrush(theme.surface);
+  painter.drawRoundedRect(bar, 10.0, 10.0);
+
+  const ToolbarButton *hoveredButton = nullptr;
+  for (int i = 0; i < buttons.size(); ++i) {
+    const ToolbarButton &button = buttons.at(i);
+    // Draw a subtle divider before Delay/Edit/Close
+    if (i > 0 && button.separatorBefore) {
+      const qreal sepX =
+          (buttons.at(i - 1).rect.right() + button.rect.left()) / 2.0;
+      painter.setPen(QPen(chromeAlpha(theme.foreground, 36), 1.0));
+      painter.drawLine(QPointF(sepX, bar.top() + 8.0),
+                       QPointF(sepX, bar.bottom() - 8.0));
+    }
+
+    const bool hovered = button.rect.contains(cursor_);
+    if (hovered)
+      hoveredButton = &button;
+
+    bool active = false;
+    bool accented = false;
+    if (button.action == QStringLiteral("select-region")) {
+      active = !windowMode_ && !scrollMode_;
+    } else if (button.action == QStringLiteral("select-window")) {
+      active = windowMode_;
+    } else if (button.action == QStringLiteral("select-scroll")) {
+      active = scrollMode_;
+    } else if (button.action == QStringLiteral("select-delay")) {
+      active = captureDelaySeconds_ > 0;
+      accented = active;
+    } else if (button.action == QStringLiteral("select-annotate")) {
+      active = quickOutputMode_ == QuickOutputMode::None;
+      accented = active;
+    }
+
+    const QColor fill = accented ? chromeAlpha(theme.accent, hovered ? 52 : 38)
+                        : active ? theme.buttonSelected
+                        : hovered ? theme.buttonHover
+                                  : QColor(0, 0, 0, 0);
+    const QBrush borderBrush =
+        accented ? QBrush(chromeAlpha(theme.accent, 180))
+        : active ? theme.buttonSelectedBorder.brush(button.rect)
+        : hovered ? theme.buttonHoverBorder.brush(button.rect)
+                  : QBrush(Qt::NoBrush);
+    painter.setPen(borderBrush == Qt::NoBrush ? Qt::NoPen
+                                              : QPen(borderBrush, 1.0));
+    painter.setBrush(fill);
+    painter.drawRoundedRect(button.rect, 6.0, 6.0);
+
+    QFont btnFont = chromeFont(12, active || accented);
+    const qreal availText = std::max<qreal>(4.0, button.rect.width() - 4.0);
+    const qreal textAdvance =
+        QFontMetricsF(btnFont).horizontalAdvance(button.label);
+    if (textAdvance > availText && textAdvance > 0.0) {
+      const int px = std::max(8, qFloor(12.0 * availText / textAdvance));
+      btnFont = chromeFont(px, active || accented);
+    }
+    painter.setFont(btnFont);
+    painter.setPen(accented ? theme.accent
+                   : active ? theme.buttonSelectedText
+                   : hovered ? theme.buttonHoverText
+                             : theme.muted);
+    painter.drawText(button.rect, Qt::AlignCenter, button.label);
+  }
+
+  if (hoveredButton && !hoveredButton->tooltip.isEmpty())
+    drawInstantTooltip(painter, rect(), hoveredButton->rect,
+                       hoveredButton->tooltip);
 }
 
 void CaptureEditor::startScrollCapture(const QRect &region) {
+  pendingRestoreLastRegion_ = false;
   if (scrollPanel_ || liveMonitor_.name.isEmpty())
     return;
   phase_ = Phase::Select;
@@ -6979,6 +7810,7 @@ void CaptureEditor::returnToSelect() {
   hoveredWindow_ = -1;
   redactionBaseStale_ = true;
   scheduleSnapshot();
+  loadStoredCaptureRegion();
   setStatus(QStringLiteral("Drag to select an area"));
   updatePointerCursor();
   update();
@@ -7222,6 +8054,7 @@ void CaptureEditor::paintRecents(QPainter &painter) {
 }
 
 void CaptureEditor::reopenRecent(int index) {
+  pendingRestoreLastRegion_ = false;
   if (index < 0 || index >= recents_.size() || reopenPending_)
     return;
   // The earlier working document opens here, in place of a new capture:
@@ -7264,14 +8097,19 @@ void CaptureEditor::completeReopenRecent(const ReopenResult &result) {
 }
 
 void CaptureEditor::selectFullscreen() {
+  pendingRestoreLastRegion_ = false;
+  const bool preSmart = smartMode_;
+  const bool preWindow = windowMode_;
   smartMode_ = false;
   windowMode_ = false;
   dragging_ = false;
   hoveredWindow_ = -1;
   selection_ = QRectF(QPointF(), capture_.previewSize);
   editedMode_ = CaptureMode::Fullscreen;
-  enterSelectedCapture(QStringLiteral(
-      "Full screen selected · native resolution · outer handles crop"));
+  const QString editStatus = QStringLiteral(
+      "Full screen selected · native resolution · outer handles crop");
+  finishSelectionOrDelay(selection_, CaptureMode::Fullscreen, editStatus,
+                         preSmart, preWindow);
   update();
 }
 
@@ -7284,6 +8122,13 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
         {QStringLiteral("R"), QStringLiteral("Last region")},
         {QStringLiteral("S"), QStringLiteral("Scrolling region")},
         {QStringLiteral("Esc"), QStringLiteral("Close")}};
+  else if (windowMode_)
+    hotkeys = {
+        {QStringLiteral("Click / Enter"), QStringLiteral("Capture window")},
+        {QStringLiteral("Super+Arrows"), QStringLiteral("Move among windows")},
+        {QStringLiteral("Ctrl+A"), QStringLiteral("Fullscreen")},
+        {QStringLiteral("S"), QStringLiteral("Scrolling region")},
+        {QStringLiteral("Esc"), QStringLiteral("Close")}};
   else
     hotkeys = {{QStringLiteral("Drag"), QStringLiteral("Area")},
                {QStringLiteral("Ctrl+A"), QStringLiteral("Fullscreen")},
@@ -7294,6 +8139,13 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
     hotkeys.insert(hotkeys.size() - 1,
                    {QStringLiteral("Tab"),
                     QStringLiteral("Aspect: %1").arg(regionAspectLabel())});
+  if (!scrollMode_ && hasLiveScreen())
+    hotkeys.insert(hotkeys.size() - 1,
+                   {QStringLiteral("D"),
+                    captureDelaySeconds_ > 0
+                        ? QStringLiteral("Capture delay: %1s")
+                              .arg(captureDelaySeconds_)
+                        : QStringLiteral("Capture delay: off")});
   hotkeys.insert(hotkeys.size() - 1,
                  {QStringLiteral("E / A"),
                   quickOutputMode_ == QuickOutputMode::None
@@ -7319,21 +8171,26 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     painter.drawPixmap(rect(), dimmedBackdrop_);
   }
   const bool exporting = phase_ == Phase::Export;
+  const bool overSelectBar =
+      !exporting && !dragging_ && !recentsOpen_ &&
+      selectToolbarRect().contains(cursor_);
 
-  const bool smartWindow = smartMode_ && !dragging_ && hoveredWindow_ >= 0 &&
+  const bool smartWindow = smartMode_ && !dragging_ && !overSelectBar &&
+                           hoveredWindow_ >= 0 &&
                            hoveredWindow_ < capture_.windows.size();
   const bool smartFullscreen =
-      smartMode_ && !dragging_ && !recentsOpen_ && hoveredWindow_ < 0;
+      smartMode_ && !dragging_ && !recentsOpen_ && !overSelectBar &&
+      hoveredWindow_ < 0;
   const bool targetWindow = windowMode_ || smartWindow;
   const bool haveHole =
       exporting ? !selection_.isEmpty()
       : targetWindow
-          ? hoveredWindow_ >= 0 && hoveredWindow_ < capture_.windows.size()
+          ? !overSelectBar && hoveredWindow_ >= 0 &&
+                hoveredWindow_ < capture_.windows.size()
           : smartFullscreen || !selection_.isEmpty();
   if (haveHole) {
     const bool previewCoordinates =
-        targetWindow || smartFullscreen ||
-        (exporting && editedMode_ != CaptureMode::Region);
+        targetWindow || smartFullscreen || exporting;
     QRectF previewHole = selection_;
     if (targetWindow)
       previewHole = QRectF(capture_.windows.at(hoveredWindow_).rect);
@@ -7354,9 +8211,10 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     for (int index = 0; index < capture_.windows.size(); ++index) {
       const WindowTarget &window = capture_.windows.at(index);
       const QRectF frame = mapPreviewToWidget(QRectF(window.rect));
+      const bool highlighted = !overSelectBar && index == hoveredWindow_;
       painter.setPen(QPen(
-          (index == hoveredWindow_ ? chromeTheme().selectionBorder
-                                   : chromeTheme().inactiveBorder).brush(frame), 2));
+          (highlighted ? chromeTheme().selectionBorder
+                       : chromeTheme().inactiveBorder).brush(frame), 2));
       painter.setBrush(Qt::NoBrush);
       painter.drawRect(frame);
     }
@@ -7367,23 +8225,25 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(frame);
   } else if (!selection_.isEmpty()) {
-    const QRectF outline = exporting && editedMode_ != CaptureMode::Region
-                               ? mapPreviewToWidget(selection_)
-                               : selection_;
+    const QRectF outline =
+        exporting ? mapPreviewToWidget(selection_) : selection_;
     painter.setPen(QPen(chromeTheme().selectionBorder.brush(outline), 2));
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(outline);
   }
 
-  if (!exporting && !windowMode_ && !dragging_ && !recentsOpen_) {
+  if (!exporting && !windowMode_ && !dragging_ && !recentsOpen_ &&
+      !overSelectBar) {
     painter.setPen(QPen(chromeAlpha(chromeTheme().foreground, 56), 1));
     painter.drawLine(QPointF(cursor_.x(), 0), QPointF(cursor_.x(), height()));
     painter.drawLine(QPointF(0, cursor_.y()), QPointF(width(), cursor_.y()));
   }
-  if (!exporting)
+  if (!exporting) {
     paintRecents(painter);
+    paintSelectToolbar(painter);
+  }
   drawStatusPill(painter, rect(), status_);
-  if (!exporting)
+  if (!exporting && !selectToolbarRect().contains(cursor_))
     drawMeasureBadge(painter, rect(), cursor_, measurementText());
 }
 
@@ -8018,60 +8878,70 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   if (hoveredButton) {
     drawInstantTooltip(painter, rect(), hoveredButton->rect,
                        hoveredButton->tooltip);
-  } else if (tool_ == Tool::Arrow || tool_ == Tool::Line ||
-             tool_ == Tool::Freehand || tool_ == Tool::Highlighter ||
-             tool_ == Tool::Marker || tool_ == Tool::Redact ||
-             tool_ == Tool::Rectangle || tool_ == Tool::Ellipse ||
-             tool_ == Tool::Text) {
-    const QString selectedAction = toolAction(tool_);
-    for (const ToolbarButton &button : buttons) {
-      if (button.action == selectedAction ||
-          (tool_ == Tool::Arrow &&
-           button.action.startsWith(QStringLiteral("tool-arrow-")))) {
-        QString tooltip;
-        if (tool_ == Tool::Text) {
-          tooltip = QStringLiteral(
-                        "%1 · S  M  L · current %2 · Scroll wheel · %3 · T "
-                        "again cycles style · Shift+T cycles font")
-                        .arg(annotationTextFontName(textFont_))
-                        .arg(QString::fromLatin1(kTextSizeNames.at(
-                            static_cast<std::size_t>(textSizeIndex_))))
-                        .arg(textBackgroundName(textBackground_));
-        } else if (tool_ == Tool::Redact) {
-          tooltip = QStringLiteral("Redact · %1 · D toggles style")
-                        .arg(redactionStyleName(redactionStyle_));
-        } else if (tool_ == Tool::Highlighter) {
-          tooltip = highlighterTooltip();
-        } else if (tool_ == Tool::Rectangle) {
-          tooltip = QStringLiteral("Rectangle · %1 · Size %2 · Scroll wheel · "
-                                   "Alt+Wheel %3")
-                        .arg(fillName(fillShapes_))
-                        .arg(qRound(annotationSize_))
-                        .arg(cornerName(cornerRadius_));
-        } else if (tool_ == Tool::Ellipse) {
-          tooltip = QStringLiteral("Ellipse · %1 · Size %2 · Scroll wheel")
-                        .arg(fillName(fillShapes_))
-                        .arg(qRound(annotationSize_));
-        } else if (tool_ == Tool::Freehand) {
-          tooltip = QStringLiteral("Size %1 · Scroll wheel · Smoothing %2/%3 "
-                                   "· Alt+Wheel")
-                        .arg(qRound(annotationSize_))
-                        .arg(freehandSmoothingLevel_)
-                        .arg(stroke::maximumSmoothingLevel);
-        } else {
-          tooltip = QStringLiteral("Size %1 · Scroll wheel")
-                        .arg(qRound(annotationSize_));
-        }
-        drawInstantTooltip(painter, rect(), button.rect, tooltip);
-        break;
-      }
-    }
+  } else {
+    const auto activeTip = activeToolTooltipTarget(buttons);
+    if (!activeTip.first.isEmpty() && !activeTip.second.isEmpty())
+      drawInstantTooltip(painter, rect(), activeTip.first, activeTip.second);
   }
   drawMeasureBadge(painter, rect(), cursor_, measurementText());
 }
 
+QPair<QRectF, QString> CaptureEditor::activeToolTooltipTarget(
+    const QVector<ToolbarButton> &buttons) const {
+  if (tool_ != Tool::Arrow && tool_ != Tool::Line &&
+      tool_ != Tool::Freehand && tool_ != Tool::Highlighter &&
+      tool_ != Tool::Marker && tool_ != Tool::Redact &&
+      tool_ != Tool::Rectangle && tool_ != Tool::Ellipse &&
+      tool_ != Tool::Text)
+    return {};
+  const QString selectedAction = toolAction(tool_);
+  for (const ToolbarButton &button : buttons) {
+    if (button.action == selectedAction ||
+        (tool_ == Tool::Arrow &&
+         button.action.startsWith(QStringLiteral("tool-arrow-")))) {
+      QString tooltip;
+      if (tool_ == Tool::Text) {
+        tooltip = QStringLiteral(
+                      "%1 · S  M  L · current %2 · Scroll wheel · %3 · T "
+                      "again cycles style · Shift+T cycles font")
+                      .arg(annotationTextFontName(textFont_))
+                      .arg(QString::fromLatin1(kTextSizeNames.at(
+                          static_cast<std::size_t>(textSizeIndex_))))
+                      .arg(textBackgroundName(textBackground_));
+      } else if (tool_ == Tool::Redact) {
+        tooltip = QStringLiteral("Redact · %1 · D toggles style")
+                      .arg(redactionStyleName(redactionStyle_));
+      } else if (tool_ == Tool::Highlighter) {
+        tooltip = highlighterTooltip();
+      } else if (tool_ == Tool::Rectangle) {
+        tooltip = QStringLiteral("Rectangle · %1 · Size %2 · Scroll wheel · "
+                                 "Alt+Wheel %3")
+                      .arg(fillName(fillShapes_))
+                      .arg(qRound(annotationSize_))
+                      .arg(cornerName(cornerRadius_));
+      } else if (tool_ == Tool::Ellipse) {
+        tooltip = QStringLiteral("Ellipse · %1 · Size %2 · Scroll wheel")
+                      .arg(fillName(fillShapes_))
+                      .arg(qRound(annotationSize_));
+      } else if (tool_ == Tool::Freehand) {
+        tooltip = QStringLiteral("Size %1 · Scroll wheel · Smoothing %2/%3 "
+                                 "· Alt+Wheel")
+                      .arg(qRound(annotationSize_))
+                      .arg(freehandSmoothingLevel_)
+                      .arg(stroke::maximumSmoothingLevel);
+      } else {
+        tooltip = QStringLiteral("Size %1 · Scroll wheel")
+                      .arg(qRound(annotationSize_));
+      }
+      return {button.rect, tooltip};
+    }
+  }
+  return {};
+}
+
 bool CaptureEditor::shortcutGuideAllowed() const {
-  return !windowedPresentation_ && !scrollPanel_ && phase_ != Phase::Export;
+  return !windowedPresentation_ && !scrollPanel_ && !delayedPanel_ &&
+         !toastPanel_ && phase_ != Phase::Export;
 }
 
 void CaptureEditor::paintEvent(QPaintEvent *event) {
@@ -8083,23 +8953,26 @@ void CaptureEditor::paintEvent(QPaintEvent *event) {
   const bool firstPaint = !firstPaintReported_;
   if (firstPaint)
     startupTimingMark("first overlay paint started");
-  if (scrollPanel_)
-    return; // the panel owns the surface; the page shows through its hole
   QPainter painter(this);
   // Make Qt's widget damage explicit to every nested paint helper. The
   // backing store retains the rest of the translucent layer surface.
   painter.setClipRegion(event->region());
-  painter.setRenderHints(QPainter::Antialiasing |
-                         QPainter::SmoothPixmapTransform |
-                         QPainter::TextAntialiasing);
-  switch (phase_) {
-  case Phase::Select:
-  case Phase::Export:
-    paintSelect(painter);
-    break;
-  case Phase::Edit:
-    paintEdit(painter);
-    break;
+  if (scrollPanel_ || delayedPanel_ || toastPanel_) {
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillRect(event->rect(), Qt::transparent);
+  } else {
+    painter.setRenderHints(QPainter::Antialiasing |
+                           QPainter::SmoothPixmapTransform |
+                           QPainter::TextAntialiasing);
+    switch (phase_) {
+    case Phase::Select:
+    case Phase::Export:
+      paintSelect(painter);
+      break;
+    case Phase::Edit:
+      paintEdit(painter);
+      break;
+    }
   }
   if (firstPaint) {
     firstPaintReported_ = true;
