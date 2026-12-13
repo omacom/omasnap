@@ -61,6 +61,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QWheelEvent>
+#include <QWindow>
 
 #include <algorithm>
 #include <array>
@@ -994,11 +995,29 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
 
   connect(&captureWatcher_, &QFutureWatcher<CaptureJob>::finished, this,
           [this] {
-            capturePending_ = false;
             const CaptureJob job = captureWatcher_.result();
+            if (!capturePending_ ||
+                launchedCaptureGeneration_ != captureGeneration_) {
+              return;
+            }
+            captureCancel_.reset();
+            capturePending_ = false;
+            if (!delayedPanel_ && !scrollPanel_ && !toastPanel_) {
+              if (layer_) {
+                layer_->setActivateOnShow(true);
+                layer_->setKeyboardInteractivity(
+                    LayerShellQt::Window::KeyboardInteractivityExclusive);
+              }
+              if (QWindow *win = windowHandle())
+                win->setMask(QRegion());
+              if (isVisible())
+                setFocus(Qt::OtherFocusReason);
+            }
             if (!job.ok) {
+              captureStarted_ = false;
               setStatus(QStringLiteral("Screen capture failed"));
               emit captureReady(false, job.error);
+              updatePointerCursor();
               update();
               return;
             }
@@ -1167,10 +1186,12 @@ CaptureEditor::~CaptureEditor() {
   // Output completion closes the window before history compression finishes.
   // Drain those value-only workers after the surface has gone; main releases
   // the instance lock first so another capture cannot terminate this save.
+  disconnect(&captureWatcher_, nullptr, this, nullptr);
   disconnect(&storedRegionLoadWatcher_, nullptr, this, nullptr);
   disconnect(&finishWatcher_, nullptr, this, nullptr);
   disconnect(&pinWatcher_, nullptr, this, nullptr);
   disconnect(&clipboardCopyWatcher_, nullptr, this, nullptr);
+  captureWatcher_.waitForFinished();
   storedRegionLoadWatcher_.waitForFinished();
   storedRegionSaves_.waitForFinished();
   finishWatcher_.waitForFinished();
@@ -2394,7 +2415,27 @@ void CaptureEditor::startPendingFullscreenDelay() {
                          CaptureMode::Fullscreen, editStatus, false, false);
 }
 
+void CaptureEditor::cancelPendingCapture() {
+  ++captureGeneration_;
+  capturePending_ = false;
+  captureStarted_ = false;
+  if (captureCancel_) {
+    captureCancel_->store(true, std::memory_order_release);
+    captureCancel_.reset();
+  }
+  if (!delayedPanel_ && !scrollPanel_ && !toastPanel_) {
+    if (layer_) {
+      layer_->setActivateOnShow(true);
+      layer_->setKeyboardInteractivity(
+          LayerShellQt::Window::KeyboardInteractivityExclusive);
+    }
+    if (QWindow *win = windowHandle())
+      win->setMask(QRegion());
+  }
+}
+
 void CaptureEditor::releasePanels() {
+  cancelPendingCapture();
   if (delayedPanel_) {
     delayedPanel_->release();
     delayedPanel_->deleteLater();
@@ -3635,14 +3676,68 @@ void CaptureEditor::startCapture(CaptureMode mode, bool includeWindows) {
   captureStarted_ = true;
   capturePending_ = true;
   pendingMode_ = mode;
+  const quint64 generation = ++captureGeneration_;
   const MonitorInfo monitor = capture_.monitor;
-  captureWatcher_.setFuture(QtConcurrent::run([monitor, includeWindows] {
-    CaptureJob job;
-    job.capture.monitor = monitor;
-    job.ok =
-        captureMonitorPixels(monitor, job.capture, includeWindows, job.error);
-    return job;
-  }));
+  if (captureCancel_)
+    captureCancel_->store(true, std::memory_order_release);
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  captureCancel_ = cancel;
+
+  auto launch = [this, generation, monitor, includeWindows, cancel] {
+    if (generation != captureGeneration_ || !capturePending_ ||
+        scrollPanel_ || cancel->load(std::memory_order_acquire))
+      return;
+    launchedCaptureGeneration_ = generation;
+    captureWatcher_.setFuture(
+        QtConcurrent::run([monitor, includeWindows, cancel] {
+          CaptureJob job;
+          job.capture.monitor = monitor;
+          job.ok = captureMonitorPixels(monitor, job.capture, includeWindows,
+                                        job.error, cancel.get());
+          return job;
+        }));
+  };
+
+  if (!isVisible()) {
+    launch();
+    return;
+  }
+
+  if (shortcutGuide_)
+    shortcutGuide_->hide();
+  if (layer_) {
+    layer_->setActivateOnShow(false);
+    layer_->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityNone);
+  }
+  QWindow *win = windowHandle();
+  if (win)
+    win->setMask(QRegion(-1, -1, 1, 1));
+  // Clear the visible surface to transparent and flush it to the compositor
+  // before grabbing so no scrim, status pill, shortcut guide, or unmapped
+  // child panel can leak into captureMonitorPixels().
+  repaint();
+  QGuiApplication::sync();
+
+  if (delayedSettleDelayMs_ <= 0) {
+    launch();
+    return;
+  }
+
+  const QScreen *scr = (win && win->screen()) ? win->screen() : screen();
+  qreal hz = scr ? scr->refreshRate() : 60.0;
+  if (!std::isfinite(hz) || hz < 10.0)
+    hz = 60.0;
+  hz = std::clamp(hz, 24.0, 240.0);
+  const int settleMs = std::max(
+      delayedSettleDelayMs_, static_cast<int>(std::ceil(2500.0 / hz)));
+  QTimer::singleShot(settleMs, Qt::PreciseTimer, this,
+                     [this, generation, launch] {
+                       if (generation != captureGeneration_ ||
+                           !capturePending_ || !isVisible() || scrollPanel_)
+                         return;
+                       launch();
+                     });
 }
 
 void CaptureEditor::enterEdit(QString status) {
@@ -4657,6 +4752,7 @@ void CaptureEditor::handleToolbar(const QString &action) {
 void CaptureEditor::closeEvent(QCloseEvent *event) {
   cancelSaveAs();
   if (!event->spontaneous()) {
+    cancelPendingCapture();
     QWidget::closeEvent(event);
     return;
   }
@@ -7387,7 +7483,10 @@ void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
           [this](const QString &error) {
             const bool restoreSmart = pendingDelayedSmartMode_;
             const bool restoreWindow = pendingDelayedWindowMode_;
-            endDelayedCapture();
+            const bool willRetry = capture_.source.isNull() &&
+                                   !captureStarted_ && hasLiveScreen() &&
+                                   !delayedCaptureRunner_;
+            endDelayedCapture(!willRetry);
             selection_ = {};
             smartMode_ = restoreSmart;
             windowMode_ = restoreWindow;
@@ -7397,8 +7496,7 @@ void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
                           ? QStringLiteral("Delayed capture failed")
                           : QStringLiteral("Delayed capture failed: %1")
                                 .arg(error));
-            if (capture_.source.isNull() && !captureStarted_ &&
-                hasLiveScreen() && !delayedCaptureRunner_) {
+            if (willRetry) {
               startCapture(CaptureMode::Region, true);
               return;
             }
@@ -7408,15 +7506,16 @@ void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
   connect(panel, &DelayedCapturePanel::cancelled, this, [this] {
     const bool restoreSmart = pendingDelayedSmartMode_;
     const bool restoreWindow = pendingDelayedWindowMode_;
-    endDelayedCapture();
+    const bool willRetry = capture_.source.isNull() && !captureStarted_ &&
+                           hasLiveScreen() && !delayedCaptureRunner_;
+    endDelayedCapture(!willRetry);
     selection_ = {};
     smartMode_ = restoreSmart;
     windowMode_ = restoreWindow;
     hoveredWindow_ =
         (smartMode_ || windowMode_) ? hoveredSelectWindowAt(cursor_) : -1;
     setStatus(QStringLiteral("Delayed capture cancelled"));
-    if (capture_.source.isNull() && !captureStarted_ && hasLiveScreen() &&
-        !delayedCaptureRunner_) {
+    if (willRetry) {
       startCapture(CaptureMode::Region, true);
       return;
     }
@@ -7429,20 +7528,22 @@ void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
   update();
 }
 
-void CaptureEditor::endDelayedCapture() {
+void CaptureEditor::endDelayedCapture(bool restoreInteractivity) {
   if (!delayedPanel_)
     return;
   delayedPanel_->release();
   delayedPanel_->deleteLater();
   delayedPanel_ = nullptr;
-  if (layer_) {
-    layer_->setActivateOnShow(true);
-    layer_->setKeyboardInteractivity(
-        LayerShellQt::Window::KeyboardInteractivityExclusive);
+  if (restoreInteractivity) {
+    if (layer_) {
+      layer_->setActivateOnShow(true);
+      layer_->setKeyboardInteractivity(
+          LayerShellQt::Window::KeyboardInteractivityExclusive);
+    }
+    setFocus(Qt::OtherFocusReason);
+    updatePointerCursor();
+    update();
   }
-  setFocus(Qt::OtherFocusReason);
-  updatePointerCursor();
-  update();
 }
 
 QVector<CaptureEditor::ToolbarButton>
@@ -7719,6 +7820,8 @@ void CaptureEditor::startScrollCapture(const QRect &region) {
   pendingRestoreLastRegion_ = false;
   if (scrollPanel_ || liveMonitor_.name.isEmpty())
     return;
+  if (capturePending_ || captureStarted_)
+    cancelPendingCapture();
   phase_ = Phase::Select;
   scrollMode_ = true;
   windowMode_ = false;
@@ -7734,6 +7837,8 @@ void CaptureEditor::startScrollCapture(const QRect &region) {
   connect(panel, &ScrollCapturePanel::dismissed, this, [this] {
     endScrollCapture();
     setScrollMode(true);
+    if (capture_.source.isNull() && !captureStarted_ && hasLiveScreen())
+      startCapture(CaptureMode::Scroll, true);
   });
   panel->show();
   panel->raise();
@@ -7762,6 +7867,8 @@ void CaptureEditor::adoptStitched(const QImage &image) {
                            .arg(image.height());
   if (image.isNull()) {
     setScrollMode(true);
+    if (capture_.source.isNull() && !captureStarted_ && hasLiveScreen())
+      startCapture(CaptureMode::Scroll, true);
     return;
   }
   const bool veryLong = image.width() > stitch::kWidelyOpenableEdge ||
@@ -9011,7 +9118,8 @@ QPair<QRectF, QString> CaptureEditor::activeToolTooltipTarget(
 
 bool CaptureEditor::shortcutGuideAllowed() const {
   return !windowedPresentation_ && !scrollPanel_ && !delayedPanel_ &&
-         !toastPanel_ && phase_ != Phase::Export;
+         !toastPanel_ && phase_ != Phase::Export &&
+         !(capture_.source.isNull() && (capturePending_ || captureStarted_));
 }
 
 void CaptureEditor::paintEvent(QPaintEvent *event) {
@@ -9027,7 +9135,8 @@ void CaptureEditor::paintEvent(QPaintEvent *event) {
   // Make Qt's widget damage explicit to every nested paint helper. The
   // backing store retains the rest of the translucent layer surface.
   painter.setClipRegion(event->region());
-  if (scrollPanel_ || delayedPanel_ || toastPanel_) {
+  if (scrollPanel_ || delayedPanel_ || toastPanel_ ||
+      (capture_.source.isNull() && (capturePending_ || captureStarted_))) {
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.fillRect(event->rect(), Qt::transparent);
   } else {

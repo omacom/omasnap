@@ -19,6 +19,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -412,6 +413,7 @@ public:
   [[nodiscard]] bool delayedPanelActiveForTest() const {
     return delayedPanel_ != nullptr;
   }
+  [[nodiscard]] bool capturePendingForTest() const { return capturePending_; }
   [[nodiscard]] DelayedCapturePanel *delayedPanelForTest() const {
     return delayedPanel_;
   }
@@ -660,7 +662,8 @@ private:
   void finishSelectionOrDelay(const QRectF &region, CaptureMode mode,
                               QString editStatus, bool preSmartMode,
                               bool preWindowMode);
-  void endDelayedCapture();
+  void endDelayedCapture(bool restoreInteractivity = true);
+  void cancelPendingCapture();
   void cycleCaptureDelay(bool reset = false);
   void toggleAnnotateAfterCapture();
   void loadStoredCaptureRegion();
@@ -1012,6 +1015,9 @@ private:
   QFutureWatcher<CaptureJob> captureWatcher_;
   bool capturePending_ = false;
   bool captureStarted_ = false;
+  quint64 captureGeneration_ = 0;
+  quint64 launchedCaptureGeneration_ = 0;
+  std::shared_ptr<std::atomic<bool>> captureCancel_;
   bool firstPaintReported_ = false;
   CaptureMode pendingMode_ = CaptureMode::Region;
   // Background render for --pin.

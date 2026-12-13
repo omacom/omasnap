@@ -9,6 +9,8 @@
 #include "overlay-dismissal.hpp"
 #include "overlay-toast.hpp"
 #include "pin-file.hpp"
+#include "scroll-capture.hpp"
+#include "shortcut-guide.hpp"
 
 #include <LayerShellQt/Window>
 
@@ -4043,6 +4045,575 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
 
   return true;
 }
+
+bool runNullSourceRetryOverlayTransparencyAndSettleChecks(
+    QApplication &application, QString &error) {
+  QTemporaryDir tempRoot;
+  if (!tempRoot.isValid()) {
+    error = QStringLiteral("Could not create retry-overlay smoke temp dir");
+    return false;
+  }
+  const QString binDir = tempRoot.filePath(QStringLiteral("bin"));
+  const QString stateDir = tempRoot.filePath(QStringLiteral("state"));
+  QDir().mkpath(binDir);
+  QDir().mkpath(stateDir);
+
+  const QString livePng = tempRoot.filePath(QStringLiteral("live.png"));
+  const QString hyprctlLog = tempRoot.filePath(QStringLiteral("hyprctl.log"));
+  const QColor freshGreen(QStringLiteral("#22aa44"));
+  QImage liveImg(960, 640, QImage::Format_ARGB32_Premultiplied);
+  liveImg.fill(freshGreen);
+
+  const QByteArray fakeHyprctl = QByteArrayLiteral(
+      "#!/bin/sh\n"
+      "if [ \"$1 $2\" = \"-j clients\" ] || [ \"$1 $2\" = \"clients -j\" ]; then\n"
+      "  printf 'clients\\n' >> \"$OMASNAP_TEST_HYPRCTL_LOG\"\n"
+      "  printf '%s\\n' '[{\"mapped\":true,\"hidden\":false,\"workspace\":{\"id\":1},"
+      "\"at\":[100,100],\"size\":[400,300],\"class\":\"kitty\",\"title\":\"Term\"}]'\n"
+      "  exit 0\n"
+      "fi\n"
+      "printf '[]\\n'\n");
+  if (!writeExecutable(QDir(binDir).filePath(QStringLiteral("hyprctl")),
+                       fakeHyprctl)) {
+    error = QStringLiteral("Could not create mock hyprctl for retry-overlay test");
+    return false;
+  }
+
+  const QByteArray oldPath = qgetenv("PATH");
+  const QByteArray oldCapture = qgetenv("OMASNAP_TEST_CAPTURE");
+  const QByteArray oldState = qgetenv("XDG_STATE_HOME");
+  const QByteArray oldLog = qgetenv("OMASNAP_TEST_HYPRCTL_LOG");
+  const auto restore = qScopeGuard([&] {
+    qputenv("PATH", oldPath);
+    oldCapture.isNull() ? qunsetenv("OMASNAP_TEST_CAPTURE")
+                        : qputenv("OMASNAP_TEST_CAPTURE", oldCapture);
+    oldState.isNull() ? qunsetenv("XDG_STATE_HOME")
+                      : qputenv("XDG_STATE_HOME", oldState);
+    oldLog.isNull() ? qunsetenv("OMASNAP_TEST_HYPRCTL_LOG")
+                    : qputenv("OMASNAP_TEST_HYPRCTL_LOG", oldLog);
+  });
+  qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
+  qputenv("OMASNAP_TEST_CAPTURE", QFile::encodeName(livePng));
+  qputenv("XDG_STATE_HOME", QFile::encodeName(stateDir));
+  qputenv("OMASNAP_TEST_HYPRCTL_LOG", QFile::encodeName(hyprctlLog));
+
+  // Pre-expand the shortcut guide via its persisted state marker so we verify
+  // it stays hidden across the delayed panel -> retry transition.
+  const QString appStateDir =
+      QStandardPaths::writableLocation(QStandardPaths::StateLocation);
+  QDir().mkpath(appStateDir);
+  {
+    QFile marker(QDir(appStateDir).filePath(QStringLiteral("shortcuts-shown")));
+    if (!marker.open(QIODevice::WriteOnly)) {
+      error = QStringLiteral("Could not write shortcuts-shown marker");
+      return false;
+    }
+  }
+
+  auto makeSkippedInitial = [] {
+    CaptureData skipped;
+    skipped.monitor.name = QStringLiteral("eDP-1");
+    skipped.monitor.workspaceId = 1;
+    skipped.monitor.geometry = QRect(0, 0, 960, 640);
+    skipped.monitor.pixelSize = QSize(960, 640);
+    skipped.previewSize = QSize(960, 640);
+    return skipped;
+  };
+
+  auto countHyprctlCalls = [&hyprctlLog] {
+    QFile file(hyprctlLog);
+    if (!file.open(QIODevice::ReadOnly))
+      return 0;
+    int lines = 0;
+    while (!file.atEnd()) {
+      if (!file.readLine().trimmed().isEmpty())
+        ++lines;
+    }
+    return lines;
+  };
+
+  auto checkRetryTransparentAndHiddenGuide =
+      [&](CaptureEditor &editor, ShortcutGuide *guide, const QString &label) {
+        if (editor.delayedPanelActiveForTest() ||
+            !editor.capturePendingForTest()) {
+          error = QStringLiteral(
+                      "%1: expected capturePending_ active after panel ended "
+                      "(delayed=%2 pending=%3)")
+                      .arg(label)
+                      .arg(editor.delayedPanelActiveForTest())
+                      .arg(editor.capturePendingForTest());
+          return false;
+        }
+        if (!guide || !guide->expanded() || guide->isVisible()) {
+          error = QStringLiteral(
+                      "%1: shortcutGuide_ became visible while capturePending_ "
+                      "was active")
+                      .arg(label);
+          return false;
+        }
+        if (QPaintDevice *device = editor.backingStore()->paintDevice();
+            device && device->devType() == QInternal::Image) {
+          if (!checkAllTransparent(*static_cast<QImage *>(device),
+                                   label + QStringLiteral(" backing store"),
+                                   error)) {
+            return false;
+          }
+        }
+        if (!checkAllTransparent(editor.grab().toImage(),
+                                 label + QStringLiteral(" editor.grab()"),
+                                 error)) {
+          return false;
+        }
+        return true;
+      };
+
+  // 1. Cancelled --capture-fullscreen --delay with null source:
+  //    must clear surface + hide shortcutGuide_ + settle >= 200ms before
+  //    launching captureMonitorPixels(), then land clean Select pixels.
+  {
+    QFile::remove(hyprctlLog);
+    if (!liveImg.save(livePng, "PNG")) {
+      error = QStringLiteral("Could not save live PNG for cancel retry test");
+      return false;
+    }
+    CaptureEditor editor(makeSkippedInitial(),
+                         CaptureEditor::CaptureMode::Fullscreen,
+                         QuickOutputMode::None, {}, nullptr, false, 10);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedTickIntervalForTest(5000);
+    editor.setDelayedSettleDelayForTest(250);
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor) ||
+        !waitUntil(application,
+                   [&] { return editor.delayedPanelActiveForTest(); }, 1500)) {
+      error = QStringLiteral("Cancel retry test panel did not become active");
+      return false;
+    }
+    auto *guide = editor.findChild<ShortcutGuide *>();
+    if (!guide || !guide->expanded() || guide->isVisible()) {
+      error = QStringLiteral(
+          "ShortcutGuide was not expanded+hidden during delayed panel");
+      return false;
+    }
+    DelayedCapturePanel *panel = editor.delayedPanelForTest();
+    QElapsedTimer retryClock;
+    retryClock.start();
+    QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                      panel->cancelButtonRectForTest().center().toPoint());
+    if (!checkRetryTransparentAndHiddenGuide(
+            editor, guide, QStringLiteral("Cancelled fullscreen retry"))) {
+      return false;
+    }
+    QTest::qWait(15);
+    application.processEvents();
+    if (retryClock.elapsed() < 200 &&
+        (countHyprctlCalls() != 0 || !editor.capturePendingForTest() ||
+         !editor.captureData().source.isNull())) {
+      error = QStringLiteral(
+          "Cancelled retry launched captureMonitorPixels() before 200ms settle "
+          "(calls=%1 elapsed=%2ms)")
+                  .arg(countHyprctlCalls())
+                  .arg(retryClock.elapsed());
+      return false;
+    }
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.capturePendingForTest() &&
+                            !editor.captureData().source.isNull() &&
+                            editor.selectingForTest();
+                   },
+                   2500)) {
+      error = QStringLiteral("Cancelled retry did not finish into Select");
+      return false;
+    }
+    if (retryClock.elapsed() < 200 || countHyprctlCalls() != 1 ||
+        editor.captureData().source.pixelColor(20, 20) != freshGreen ||
+        editor.selectToolbarButtonRectForTest(QStringLiteral("select-screen"))
+            .isEmpty() ||
+        !guide->isVisible() ||
+        (editor.windowHandle() && !editor.windowHandle()->mask().isEmpty())) {
+      error = QStringLiteral(
+          "Cancelled retry post-capture state mismatch (elapsed=%1ms calls=%2 "
+          "guideVisible=%3)")
+                  .arg(retryClock.elapsed())
+                  .arg(countHyprctlCalls())
+                  .arg(guide->isVisible());
+      return false;
+    }
+    editor.close();
+  }
+
+  // 2. Failed --capture-fullscreen --delay with null source:
+  //    must stay transparent + keep shortcutGuide_ hidden + wait >= 200ms
+  //    before retry captureMonitorPixels(), then recover into clean Select.
+  {
+    QFile::remove(hyprctlLog);
+    QFile::remove(livePng);
+    CaptureEditor editor(makeSkippedInitial(),
+                         CaptureEditor::CaptureMode::Fullscreen,
+                         QuickOutputMode::None, {}, nullptr, false, 10);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedTickIntervalForTest(5000);
+    editor.setDelayedSettleDelayForTest(250);
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor) ||
+        !waitUntil(application,
+                   [&] { return editor.delayedPanelActiveForTest(); }, 1500)) {
+      error = QStringLiteral("Failed retry test panel did not become active");
+      return false;
+    }
+    auto *guide = editor.findChild<ShortcutGuide *>();
+    DelayedCapturePanel *panel = editor.delayedPanelForTest();
+    QElapsedTimer retryClock;
+    QObject::connect(panel, &DelayedCapturePanel::failed, &editor,
+                     [&] { retryClock.start(); });
+    const QSignalSpy failedSpy(panel, &DelayedCapturePanel::failed);
+    QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                      panel->nowButtonRectForTest().center().toPoint());
+    QElapsedTimer waitFail;
+    waitFail.start();
+    while (failedSpy.count() == 0 && waitFail.elapsed() < 2000) {
+      application.processEvents(QEventLoop::AllEvents, 5);
+      if (failedSpy.count() == 0)
+        QTest::qWait(1);
+    }
+    if (failedSpy.count() != 1 || !retryClock.isValid()) {
+      error = QStringLiteral("Delayed panel did not emit failed");
+      return false;
+    }
+    if (!liveImg.save(livePng, "PNG")) {
+      error = QStringLiteral("Could not save live PNG for failed retry recovery");
+      return false;
+    }
+    if (!checkRetryTransparentAndHiddenGuide(
+            editor, guide, QStringLiteral("Failed fullscreen retry"))) {
+      return false;
+    }
+    QTest::qWait(15);
+    application.processEvents();
+    if (retryClock.elapsed() < 200 &&
+        (countHyprctlCalls() != 1 || !editor.capturePendingForTest() ||
+         !editor.captureData().source.isNull())) {
+      error = QStringLiteral(
+          "Failed retry launched captureMonitorPixels() before 200ms settle "
+          "(calls=%1 elapsed=%2ms)")
+                  .arg(countHyprctlCalls())
+                  .arg(retryClock.elapsed());
+      return false;
+    }
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.capturePendingForTest() &&
+                            !editor.captureData().source.isNull() &&
+                            editor.selectingForTest();
+                   },
+                   2500)) {
+      error = QStringLiteral("Failed retry did not finish into Select");
+      return false;
+    }
+    if (retryClock.elapsed() < 200 || countHyprctlCalls() != 2 ||
+        editor.captureData().source.pixelColor(20, 20) != freshGreen ||
+        editor.selectToolbarButtonRectForTest(QStringLiteral("select-screen"))
+            .isEmpty() ||
+        !guide->isVisible() ||
+        (editor.windowHandle() && !editor.windowHandle()->mask().isEmpty())) {
+      error = QStringLiteral(
+          "Failed retry post-capture state mismatch (elapsed=%1ms calls=%2 "
+          "guideVisible=%3)")
+                  .arg(retryClock.elapsed())
+                  .arg(countHyprctlCalls())
+                  .arg(guide->isVisible());
+      return false;
+    }
+    editor.close();
+  }
+
+  // 3. Failed --capture-fullscreen --delay where fallback retry also fails:
+  //    stays transparent during grab, then restores mask & shows error after.
+  {
+    QFile::remove(hyprctlLog);
+    QFile::remove(livePng);
+    CaptureEditor editor(makeSkippedInitial(),
+                         CaptureEditor::CaptureMode::Fullscreen,
+                         QuickOutputMode::None, {}, nullptr, false, 10);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedTickIntervalForTest(5000);
+    editor.setDelayedSettleDelayForTest(40);
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor) ||
+        !waitUntil(application,
+                   [&] { return editor.delayedPanelActiveForTest(); }, 1500)) {
+      error = QStringLiteral("Double-fail test panel did not become active");
+      return false;
+    }
+    DelayedCapturePanel *panel = editor.delayedPanelForTest();
+    QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                      panel->nowButtonRectForTest().center().toPoint());
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.delayedPanelActiveForTest() &&
+                            !editor.capturePendingForTest();
+                   },
+                   2500)) {
+      error = QStringLiteral("Double-fail retry did not finish");
+      return false;
+    }
+    if (editor.statusForTest() != QStringLiteral("Screen capture failed") ||
+        !editor.selectingForTest() || !editor.captureData().source.isNull() ||
+        (editor.windowHandle() && !editor.windowHandle()->mask().isEmpty())) {
+      error = QStringLiteral("Double-fail post-capture status/mask mismatch: %1")
+                  .arg(editor.statusForTest());
+      return false;
+    }
+    const bool closedInExec = runExpectingLastWindowClosed(
+        application, [&] { QTest::keyClick(&editor, Qt::Key_Escape); });
+    if (editor.isVisible() || !closedInExec) {
+      error = QStringLiteral("Esc after double-fail did not close editor");
+      return false;
+    }
+  }
+
+  // 4. Closing/destroying editor mid-settle before retry captureWatcher_
+  //    starts: never launches a late captureMonitorPixels() and exits cleanly.
+  {
+    QFile::remove(hyprctlLog);
+    if (!liveImg.save(livePng, "PNG")) {
+      error = QStringLiteral("Could not save live PNG for mid-settle close");
+      return false;
+    }
+    auto editor = std::make_unique<CaptureEditor>(
+        makeSkippedInitial(), CaptureEditor::CaptureMode::Fullscreen,
+        QuickOutputMode::None, OperationLog{}, nullptr, false, 10);
+    editor->setSuppressSnapshots(true);
+    editor->setDelayedTickIntervalForTest(5000);
+    editor->setDelayedSettleDelayForTest(120);
+    editor->resize(960, 640);
+    editor->show();
+    if (!QTest::qWaitForWindowExposed(editor.get()) ||
+        !waitUntil(application,
+                   [&] { return editor->delayedPanelActiveForTest(); }, 1500)) {
+      error = QStringLiteral("Mid-settle close test panel did not become active");
+      return false;
+    }
+    DelayedCapturePanel *panel = editor->delayedPanelForTest();
+    QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                      panel->cancelButtonRectForTest().center().toPoint());
+    if (!editor->capturePendingForTest() || countHyprctlCalls() != 0) {
+      error = QStringLiteral("Mid-settle close test did not enter pending settle");
+      return false;
+    }
+    QTest::qWait(15);
+    application.processEvents();
+    if (countHyprctlCalls() != 0) {
+      error = QStringLiteral("Mid-settle close launched capture early");
+      return false;
+    }
+    QTest::keyClick(editor.get(), Qt::Key_Escape);
+    application.processEvents();
+    if (editor->isVisible() || editor->capturePendingForTest()) {
+      error = QStringLiteral("Esc mid-settle did not close/cancel pending capture");
+      return false;
+    }
+    editor.reset();
+    QTest::qWait(180);
+    application.processEvents();
+    if (countHyprctlCalls() != 0) {
+      error = QStringLiteral(
+          "Closed/destroyed editor launched late captureWatcher_ after settle "
+          "(calls=%1)")
+                  .arg(countHyprctlCalls());
+      return false;
+    }
+  }
+
+  // 5. Clicking scrollPillRect() on a handedImage_ calls returnToSelect()
+  //    (scheduling startCapture()) followed immediately by startScrollCapture():
+  //    must cancel capturePending_ and never launch captureMonitorPixels()
+  //    behind ScrollCapturePanel. Dismissing ScrollCapturePanel (or receiving
+  //    an empty stitched result) while capture_.source is still null must stay
+  //    transparent while settling, recover live capture_.source in scroll
+  //    mode, and accept a new selection.
+  {
+    QFile::remove(hyprctlLog);
+    if (!liveImg.save(livePng, "PNG")) {
+      error = QStringLiteral("Could not save live PNG for scroll handoff test");
+      return false;
+    }
+    CaptureEditor editor(makeSolidCapture(freshGreen),
+                         CaptureEditor::CaptureMode::Region);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedSettleDelayForTest(20);
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor)) {
+      error = QStringLiteral("Scroll handoff test editor did not expose");
+      return false;
+    }
+    auto *guide = editor.findChild<ShortcutGuide *>();
+    if (!guide || !guide->expanded()) {
+      error = QStringLiteral("Scroll handoff test missing expanded ShortcutGuide");
+      return false;
+    }
+    QImage tall(960, 1280, QImage::Format_ARGB32_Premultiplied);
+    tall.fill(freshGreen);
+    editor.adoptStitchedForTest(tall);
+    application.processEvents();
+    const QRectF scrollPill = editor.scrollPillRectForTest();
+    if (scrollPill.isNull()) {
+      error = QStringLiteral("Scroll handoff test missing scrollPillRect");
+      return false;
+    }
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                      scrollPill.center().toPoint());
+    application.processEvents();
+    if (!editor.scrollPanelActiveForTest() || editor.capturePendingForTest()) {
+      error = QStringLiteral(
+          "startScrollCapture() did not cancel pending capture "
+          "(scrollPanel=%1 capturePending=%2)")
+                  .arg(editor.scrollPanelActiveForTest())
+                  .arg(editor.capturePendingForTest());
+      return false;
+    }
+    QTest::qWait(80);
+    application.processEvents();
+    if (countHyprctlCalls() != 0 || editor.capturePendingForTest()) {
+      error = QStringLiteral(
+          "Pending capture launched behind ScrollCapturePanel (calls=%1)")
+                  .arg(countHyprctlCalls());
+      return false;
+    }
+
+    auto *panel = editor.findChild<ScrollCapturePanel *>();
+    if (!panel) {
+      error = QStringLiteral("Scroll handoff test missing ScrollCapturePanel");
+      return false;
+    }
+    editor.setDelayedSettleDelayForTest(250);
+    QElapsedTimer retryClock;
+    retryClock.start();
+    QTest::keyClick(panel, Qt::Key_Escape);
+    application.processEvents();
+    if (editor.scrollPanelActiveForTest()) {
+      error = QStringLiteral(
+          "Esc did not dismiss ScrollCapturePanel during scroll handoff");
+      return false;
+    }
+    if (!checkRetryTransparentAndHiddenGuide(
+            editor, guide, QStringLiteral("Dismissed scroll retry"))) {
+      return false;
+    }
+    QTest::qWait(15);
+    application.processEvents();
+    if (retryClock.elapsed() < 200 &&
+        (countHyprctlCalls() != 0 || !editor.capturePendingForTest() ||
+         !editor.captureData().source.isNull())) {
+      error = QStringLiteral(
+          "Dismissed scroll retry launched captureMonitorPixels() before "
+          "200ms settle (calls=%1 elapsed=%2ms)")
+                  .arg(countHyprctlCalls())
+                  .arg(retryClock.elapsed());
+      return false;
+    }
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.capturePendingForTest() &&
+                            !editor.captureData().source.isNull() &&
+                            editor.selectingForTest() &&
+                            editor.scrollModeForTest();
+                   },
+                   2500)) {
+      error = QStringLiteral(
+          "Dismissed scroll retry did not recover live source in scroll mode");
+      return false;
+    }
+    if (retryClock.elapsed() < 200 || countHyprctlCalls() != 1 ||
+        editor.captureData().source.pixelColor(20, 20) != freshGreen ||
+        !editor.scrollModeForTest() || !guide->isVisible() ||
+        (editor.windowHandle() && !editor.windowHandle()->mask().isEmpty())) {
+      error = QStringLiteral(
+          "Dismissed scroll retry post-capture state mismatch (elapsed=%1ms "
+          "calls=%2 scrollMode=%3 guideVisible=%4)")
+                  .arg(retryClock.elapsed())
+                  .arg(countHyprctlCalls())
+                  .arg(editor.scrollModeForTest())
+                  .arg(guide->isVisible());
+      return false;
+    }
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(120, 120));
+    QTest::mouseMove(&editor, QPoint(360, 280), 10);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(360, 280));
+    application.processEvents();
+    if (!editor.scrollPanelActiveForTest()) {
+      error = QStringLiteral(
+          "Recovered scroll select did not accept a new scroll selection");
+      return false;
+    }
+    editor.close();
+  }
+
+  // Empty stitched result on null-source handedImage_ scroll handoff also
+  // recovers live capture_.source in scroll mode.
+  {
+    QFile::remove(hyprctlLog);
+    CaptureEditor editor(makeSolidCapture(freshGreen),
+                         CaptureEditor::CaptureMode::Region);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedSettleDelayForTest(20);
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor)) {
+      error = QStringLiteral("Empty-stitch scroll handoff editor did not expose");
+      return false;
+    }
+    QImage tall(960, 1280, QImage::Format_ARGB32_Premultiplied);
+    tall.fill(freshGreen);
+    editor.adoptStitchedForTest(tall);
+    application.processEvents();
+    const QRectF scrollPill = editor.scrollPillRectForTest();
+    if (scrollPill.isNull()) {
+      error = QStringLiteral("Empty-stitch scroll handoff missing scrollPillRect");
+      return false;
+    }
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                      scrollPill.center().toPoint());
+    application.processEvents();
+    auto *panel = editor.findChild<ScrollCapturePanel *>();
+    if (!panel) {
+      error = QStringLiteral(
+          "Empty-stitch scroll handoff missing ScrollCapturePanel");
+      return false;
+    }
+    emit panel->stitched(QImage());
+    application.processEvents();
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.capturePendingForTest() &&
+                            !editor.captureData().source.isNull() &&
+                            editor.selectingForTest() &&
+                            editor.scrollModeForTest();
+                   },
+                   2500)) {
+      error = QStringLiteral(
+          "Empty stitched result did not recover live source in scroll mode");
+      return false;
+    }
+    if (countHyprctlCalls() != 1 ||
+        editor.captureData().source.pixelColor(20, 20) != freshGreen) {
+      error = QStringLiteral(
+          "Empty stitched recovery state mismatch (calls=%1)")
+                  .arg(countHyprctlCalls());
+      return false;
+    }
+    editor.close();
+  }
+
+  return true;
+}
 } // namespace
 
 bool runDelayedCaptureSmoke(QApplication &application, QString &error) {
@@ -4079,6 +4650,8 @@ bool runDelayedCaptureSmoke(QApplication &application, QString &error) {
   if (!runOccludedNotifyToastFlowChecks(application, error))
     return false;
   if (!runQuickOutputLastRegionChecks(application, error))
+    return false;
+  if (!runNullSourceRetryOverlayTransparencyAndSettleChecks(application, error))
     return false;
   return true;
 }
