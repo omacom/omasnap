@@ -3230,8 +3230,10 @@ void CaptureEditor::replayLog() {
       break;
     case Operation::Type::Cut: {
       const bool horizontal = op.cut.orientation == Qt::Horizontal;
-      const qreal lo = op.cut.logicalStart;
-      const qreal hi = op.cut.logicalEnd;
+      // A band is in the capture's coordinates, a layer in the selection's.
+      const qreal corner = horizontal ? selection.top() : selection.left();
+      const qreal lo = op.cut.logicalStart - corner;
+      const qreal hi = op.cut.logicalEnd - corner;
       const qreal band = hi - lo;
       for (Annotation &annotation : annotations) {
         auto shift = [&](QPointF &point) {

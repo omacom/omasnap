@@ -362,5 +362,47 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
     editor.close();
   }
 
+  // A dragged region starts partway into the capture. A redaction made before a
+  // cut above it has to move with the picture, or it lets go of what it hid.
+  {
+    constexpr int kHidden = 7;
+    OperationLog log;
+    log.previewSize = source.size();
+    Operation region;
+    region.type = Operation::Type::Crop;
+    region.crop = QRectF(0, 3 * kBand, kWidth, 7 * kBand);
+    Operation hide;
+    hide.type = Operation::Type::Annotate;
+    Annotation solid;
+    solid.id = 1;
+    solid.kind = Annotation::Kind::Redaction;
+    solid.redactionStyle = RedactionStyle::Solid;
+    solid.start = QPointF(0, (kHidden - 3) * kBand);
+    solid.end = QPointF(kWidth, (kHidden - 2) * kBand);
+    hide.annotations = {solid};
+    log.ops = {region, hide};
+    log.index = 2;
+    log.nextId = 2;
+    CaptureEditor editor(fixtureCapture(source),
+                         CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+    editor.applyCutForTest(CutOp{Qt::Horizontal, 5 * kBand, 6 * kBand,
+                                 5 * kBand, 6 * kBand});
+    const QImage output = editor.renderCurrentOutput();
+    const QColor hidden = source.pixelColor(4, kHidden * kBand + kBand / 2);
+    for (int y = 0; y < output.height(); ++y) {
+      if (output.pixelColor(4, y) == hidden) {
+        error = QStringLiteral("a redaction on a dragged region left row %1 of "
+                               "what it hid readable after a cut above it")
+                    .arg(y);
+        return false;
+      }
+    }
+    editor.close();
+  }
+
   return true;
 }
