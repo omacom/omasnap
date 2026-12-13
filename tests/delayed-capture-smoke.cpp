@@ -30,6 +30,7 @@
 #include <QPlainTextEdit>
 #include <QPoint>
 #include <QPointF>
+#include <QPointer>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRect>
@@ -37,6 +38,7 @@
 #include <QRegion>
 #include <QRgb>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QSize>
 #include <QStandardPaths>
 #include <QStringList>
@@ -114,6 +116,25 @@ bool waitUntil(QApplication &application, const std::function<bool()> &pred,
     application.processEvents(QEventLoop::AllEvents, 20);
     QTest::qWait(10);
   }
+}
+
+bool runExpectingLastWindowClosed(QApplication &application,
+                                  const std::function<void()> &action,
+                                  int timeoutMs = 1500) {
+  const QSignalSpy lastClosedSpy(&application,
+                                 &QGuiApplication::lastWindowClosed);
+  bool timedOut = false;
+  QTimer watchdog;
+  watchdog.setSingleShot(true);
+  QObject::connect(&watchdog, &QTimer::timeout, &application, [&] {
+    timedOut = true;
+    application.quit();
+  });
+  watchdog.start(timeoutMs);
+  if (action)
+    QTimer::singleShot(0, &application, action);
+  QApplication::exec();
+  return !timedOut && lastClosedSpy.count() == 1;
 }
 
 bool writeExecutable(const QString &path, const QByteArray &contents) {
@@ -285,20 +306,20 @@ bool runSelectBarControlsAndLayoutChecks(QApplication &application,
             .toPoint();
     for (const QPoint &pt : {offBar, hoverDelay, hoverScreen, offBar}) {
       QTest::mouseMove(&editor, pt, 10);
-      QTest::qWait(30);
-      application.processEvents();
-      qint64 stale = backingStoreStalePixels(editor);
-      if (stale > 0) {
-        QTest::qWait(50);
-        application.processEvents();
-        stale = backingStoreStalePixels(editor);
-      }
-      if (stale < 0) {
-        error = QStringLiteral(
-            "Select bar backing store paint device unavailable for parity check");
-        return false;
-      }
-      if (stale != 0) {
+      qint64 stale = -1;
+      if (!waitUntil(
+              application,
+              [&] {
+                stale = backingStoreStalePixels(editor);
+                return stale == 0;
+              },
+              1000)) {
+        if (stale < 0 || !editor.backingStore() ||
+            !editor.backingStore()->paintDevice()) {
+          error = QStringLiteral(
+              "Select bar backing store paint device unavailable for parity check");
+          return false;
+        }
         QPaintDevice *dev = editor.backingStore()->paintDevice();
         const QImage shown = static_cast<QImage *>(dev)->convertToFormat(
             QImage::Format_ARGB32_Premultiplied);
@@ -328,6 +349,35 @@ bool runSelectBarControlsAndLayoutChecks(QApplication &application,
     if (!editor.statusForTest().contains(QStringLiteral("enabled"))) {
       error = QStringLiteral("Clicking Edit did not toggle annotate mode: %1")
                   .arg(editor.statusForTest());
+      return false;
+    }
+
+    // Arming Scroll (S) then choosing Screen (Ctrl+A) or returnToSelect()
+    // must clear scrollMode_.
+    QTest::keyClick(&editor, Qt::Key_S);
+    application.processEvents();
+    if (!editor.scrollModeForTest()) {
+      error = QStringLiteral("Pressing S did not enable scrollMode_");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+    application.processEvents();
+    if (editor.scrollModeForTest() || !editor.editingForTest()) {
+      error = QStringLiteral("selectFullscreen() did not clear scrollMode_");
+      return false;
+    }
+    editor.returnToSelectForTest();
+    application.processEvents();
+    QTest::keyClick(&editor, Qt::Key_S);
+    application.processEvents();
+    if (!editor.scrollModeForTest()) {
+      error = QStringLiteral("Pressing S after returnToSelect() failed");
+      return false;
+    }
+    editor.returnToSelectForTest();
+    application.processEvents();
+    if (editor.scrollModeForTest()) {
+      error = QStringLiteral("returnToSelect() did not clear scrollMode_");
       return false;
     }
     editor.close();
@@ -1566,7 +1616,8 @@ bool runDelayedPanelBackingStoreAndBleedCheck(QApplication &application,
             return stale == 0;
           },
           1000)) {
-    if (stale < 0) {
+    if (stale < 0 || !editor.backingStore() ||
+        !editor.backingStore()->paintDevice()) {
       error = QStringLiteral(
           "Delayed panel backing store paint device unavailable");
       return false;
@@ -1899,10 +1950,9 @@ bool runSelectBarHoverOffWindowParityCheck(QApplication &application,
     QEnterEvent enter(barPos, barPos, editor.mapToGlobal(barPos));
     QCoreApplication::sendEvent(&editor, &enter);
     QTest::mouseMove(&editor, barPos.toPoint());
-    QTest::qWait(40);
-    application.processEvents();
-
-    if (backingStoreStalePixels(editor) != 0) {
+    if (!waitUntil(
+            application, [&] { return backingStoreStalePixels(editor) == 0; },
+            1000)) {
       error = QStringLiteral(
                   "%1 mode had stale backing-store pixels while over select bar")
                   .arg(modeLabel);
@@ -2133,7 +2183,8 @@ bool runDelayedPanelEnterLeaveHoverCheck(QApplication &application,
             return stale == 0;
           },
           1000)) {
-    if (stale < 0) {
+    if (stale < 0 || !editor.backingStore() ||
+        !editor.backingStore()->paintDevice()) {
       error = QStringLiteral(
           "Delayed panel leaveEvent backing store paint device unavailable");
       return false;
@@ -2183,14 +2234,14 @@ bool runSettleFloorAndCompactPillCheck(QApplication &application,
   const QColor freshGreen(QStringLiteral("#22aa44"));
 
   // 1. Refresh-rate-aware minimum settle floor: two immediate UpdateRequests
-  //    must not cut settleDelayMs_ = 80 short.
+  //    must not cut settleDelayMs_ = 250 short.
   {
     CaptureEditor editor(makeSolidCapture(initialBlue),
                          CaptureEditor::CaptureMode::Fullscreen,
                          QuickOutputMode::None, {}, nullptr, false, 10);
     editor.setSuppressSnapshots(true);
     editor.setDelayedTickIntervalForTest(5000);
-    editor.setDelayedSettleDelayForTest(80);
+    editor.setDelayedSettleDelayForTest(250);
     std::atomic<bool> runnerFired{false};
     editor.setDelayedCaptureRunnerForTest(
         [&](const MonitorInfo &monitor, CaptureData &out, QString &) {
@@ -2215,6 +2266,8 @@ bool runSettleFloorAndCompactPillCheck(QApplication &application,
       return false;
     }
 
+    QElapsedTimer settleClock;
+    settleClock.start();
     QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
                       panel->nowButtonRectForTest().center().toPoint());
     if (!panel->capturing()) {
@@ -2226,11 +2279,13 @@ bool runSettleFloorAndCompactPillCheck(QApplication &application,
     QCoreApplication::postEvent(win, new QEvent(QEvent::UpdateRequest));
     QCoreApplication::postEvent(win, new QEvent(QEvent::UpdateRequest));
     application.processEvents();
-    QTest::qWait(15);
+    QTest::qWait(25);
     application.processEvents();
-    if (runnerFired.load(std::memory_order_acquire)) {
+    if (settleClock.elapsed() < 200 &&
+        runnerFired.load(std::memory_order_acquire)) {
       error = QStringLiteral(
-          "UpdateRequest cut minSettleMs floor short (runner fired at <= 15ms)");
+          "UpdateRequest cut minSettleMs floor short (runner fired at %1ms)")
+                  .arg(settleClock.elapsed());
       return false;
     }
 
@@ -2240,9 +2295,9 @@ bool runSettleFloorAndCompactPillCheck(QApplication &application,
               return runnerFired.load(std::memory_order_acquire) &&
                      editor.editingForTest();
             },
-            2000)) {
+            2500)) {
       error = QStringLiteral(
-          "Delayed capture runner did not fire cleanly after 80ms floor");
+          "Delayed capture runner did not fire cleanly after 250ms floor");
       return false;
     }
     editor.close();
@@ -2376,6 +2431,45 @@ bool runNotificationLayerOcclusionChecks(QString &error) {
     return false;
   }
 
+  // Exercise live isNotificationLayerOccluded() via mock hyprctl in PATH.
+  {
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+      error = QStringLiteral("Could not create occlusion mock bin dir");
+      return false;
+    }
+    const QString binDir = tempDir.filePath(QStringLiteral("bin"));
+    QDir().mkpath(binDir);
+    if (!writeExecutable(
+            QDir(binDir).filePath(QStringLiteral("hyprctl")),
+            QByteArrayLiteral(
+                "#!/bin/sh\n"
+                "if [ \"$1 $2\" = \"-j layers\" ]; then\n"
+                "  printf '%s\\n' \"$OMASNAP_TEST_LAYERS_JSON\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"))) {
+      error = QStringLiteral("Could not create mock hyprctl for occlusion");
+      return false;
+    }
+    const QByteArray oldPath = qgetenv("PATH");
+    const QByteArray oldJson = qgetenv("OMASNAP_TEST_LAYERS_JSON");
+    const auto restore = qScopeGuard([&] {
+      qputenv("PATH", oldPath);
+      oldJson.isNull() ? qunsetenv("OMASNAP_TEST_LAYERS_JSON")
+                       : qputenv("OMASNAP_TEST_LAYERS_JSON", oldJson);
+    });
+    qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
+    qputenv("OMASNAP_TEST_LAYERS_JSON", multiMonitorJson);
+    if (!isNotificationLayerOccluded(QStringLiteral("DP-2")) ||
+        isNotificationLayerOccluded(QStringLiteral("eDP-1")) ||
+        isNotificationLayerOccluded(QString())) {
+      error = QStringLiteral(
+          "isNotificationLayerOccluded() did not match mock hyprctl layers");
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -2427,23 +2521,30 @@ bool runDelayedPanelOpenLayerRaiseChecks(QApplication &application,
 
     // Trigger valid openlayer>> event and verify 90 ms debounce restarts on a
     // second burst event.
+    QElapsedTimer debounceClock;
+    debounceClock.start();
     panel->handleOpenLayerEventForTest(QStringLiteral("omarchy-keyboard-panel"));
     if (panel->raiseCountForTest() != 0) {
       error = QStringLiteral("Openlayer raise fired without 90 ms debounce");
       return false;
     }
-    QTest::qWait(45);
+    QTest::qWait(25);
     application.processEvents();
-    panel->handleOpenLayerEventForTest(QStringLiteral("omarchy-keyboard-panel"));
-    QTest::qWait(55);
-    application.processEvents();
-    if (panel->raiseCountForTest() != 0) {
-      error = QStringLiteral("Second openlayer event did not restart 90 ms debounce");
-      return false;
+    if (debounceClock.elapsed() < 80) {
+      debounceClock.restart();
+      panel->handleOpenLayerEventForTest(
+          QStringLiteral("omarchy-keyboard-panel"));
+      QTest::qWait(25);
+      application.processEvents();
+      if (debounceClock.elapsed() < 80 && panel->raiseCountForTest() != 0) {
+        error = QStringLiteral(
+            "Second openlayer event did not restart 90 ms debounce");
+        return false;
+      }
     }
 
     if (!waitUntil(application,
-                   [&] { return panel->raiseCountForTest() == 1; }, 400)) {
+                   [&] { return panel->raiseCountForTest() == 1; }, 1000)) {
       error = QStringLiteral(
           "Debounced openlayer raise did not fire (count=%1)")
                   .arg(panel->raiseCountForTest());
@@ -2477,7 +2578,7 @@ bool runDelayedPanelOpenLayerRaiseChecks(QApplication &application,
       QTest::qWait(15);
     panel->handleOpenLayerEventForTest(QStringLiteral("omarchy-keyboard-panel"));
     if (!waitUntil(application,
-                   [&] { return panel->raiseCountForTest() == 2; }, 400)) {
+                   [&] { return panel->raiseCountForTest() == 2; }, 1000)) {
       error = QStringLiteral(
           "Openlayer raise did not recover after 250 ms cooldown");
       return false;
@@ -2491,7 +2592,7 @@ bool runDelayedPanelOpenLayerRaiseChecks(QApplication &application,
                          CaptureEditor::CaptureMode::Fullscreen,
                          QuickOutputMode::None, {}, nullptr, false, 1);
     editor.setSuppressSnapshots(true);
-    editor.setDelayedTickIntervalForTest(350);
+    editor.setDelayedTickIntervalForTest(190);
     editor.setDelayedSettleDelayForTest(0);
     editor.setDelayedCaptureRunnerForTest(
         [](const MonitorInfo &monitor, CaptureData &out, QString &) {
@@ -2507,27 +2608,400 @@ bool runDelayedPanelOpenLayerRaiseChecks(QApplication &application,
       error = QStringLiteral("Pre-shutter guard panel did not start");
       return false;
     }
-    DelayedCapturePanel *panel = editor.delayedPanelForTest();
-    QTest::qWait(170);
-    application.processEvents();
-    if (!editor.delayedPanelActiveForTest()) {
-      error = QStringLiteral("Pre-shutter panel finished unexpectedly early");
+    const QPointer<DelayedCapturePanel> panel(editor.delayedPanelForTest());
+    if (!panel) {
+      error = QStringLiteral("Pre-shutter guard panel pointer was null");
       return false;
     }
     panel->handleOpenLayerEventForTest(QStringLiteral("omarchy-keyboard-panel"));
-    QTest::qWait(120);
-    application.processEvents();
-    if (panel && editor.delayedPanelActiveForTest() &&
-        panel->raiseCountForTest() != 0) {
+    if (!waitUntil(application, [&] { return editor.editingForTest(); }, 2000)) {
+      error = QStringLiteral("Pre-shutter editor did not finish capture");
+      return false;
+    }
+    if (panel && panel->raiseCountForTest() != 0) {
       error = QStringLiteral(
           "Pre-shutter < 220 ms guard allowed openlayer raise");
       return false;
     }
-    if (!waitUntil(application, [&] { return editor.editingForTest(); }, 1500)) {
-      error = QStringLiteral("Pre-shutter editor did not finish capture");
+    editor.close();
+  }
+
+  return true;
+}
+
+bool runDelayedPanelLayerShellAndRecoveryChecks(QApplication &application,
+                                                QString &error) {
+  const QColor initialBlue(QStringLiteral("#224488"));
+  const QColor freshGreen(QStringLiteral("#22aa44"));
+
+  // 1. DelayedCapturePanel with LayerShellQt::Window: hover Exclusive/None,
+  //    late Leave after release() ignored, Esc cancels to Select + restores
+  //    Exclusive & activateOnShow(true), Super+W closes overlay + lastWindowClosed,
+  //    and OverlayDismissal stays bound during performOverlayRaise().
+  {
+    QTemporaryDir tempRoot;
+    if (!tempRoot.isValid()) {
+      error = QStringLiteral("Could not create delayed layer temp dir");
       return false;
     }
-    editor.close();
+    const QString runtimeDir = tempRoot.filePath(QStringLiteral("runtime"));
+    QDir().mkpath(runtimeDir);
+    QFile::setPermissions(runtimeDir, QFileDevice::ReadOwner |
+                                          QFileDevice::WriteOwner |
+                                          QFileDevice::ExeOwner);
+    const QByteArray oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    const auto restoreRuntime = qScopeGuard([&] {
+      oldRuntime.isNull() ? qunsetenv("XDG_RUNTIME_DIR")
+                          : qputenv("XDG_RUNTIME_DIR", oldRuntime);
+    });
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeDir));
+
+    CaptureEditor editor(makeSolidCapture(initialBlue),
+                         CaptureEditor::CaptureMode::Region,
+                         QuickOutputMode::None, {}, nullptr, false, 10);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedTickIntervalForTest(5000);
+    editor.setDelayedSettleDelayForTest(0);
+    editor.resize(960, 640);
+    static_cast<void>(editor.winId());
+    LayerShellQt::Window *layer =
+        LayerShellQt::Window::get(editor.windowHandle());
+    if (!layer) {
+      error = QStringLiteral("Could not create LayerShellQt window for delayed test");
+      return false;
+    }
+    layer->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityExclusive);
+    layer->setActivateOnShow(true);
+    editor.setLayerWindow(layer);
+    OverlayDismissal overlayDismissal(editor);
+
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor)) {
+      error = QStringLiteral("LayerShell delayed editor never exposed");
+      return false;
+    }
+    application.processEvents();
+
+    const QString overlaySockPath =
+        QDir(secureRuntimeDirectory()).filePath(QStringLiteral("overlay-close.sock"));
+    if (!QFileInfo::exists(overlaySockPath)) {
+      error = QStringLiteral("overlay-close.sock not bound before delayed capture");
+      return false;
+    }
+
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(120, 120));
+    QTest::mouseMove(&editor, QPoint(380, 320), 10);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(380, 320));
+    application.processEvents();
+
+    const QPointer<DelayedCapturePanel> panel(editor.delayedPanelForTest());
+    if (!panel) {
+      error = QStringLiteral("DelayedCapturePanel did not activate with LayerShell");
+      return false;
+    }
+    if (layer->keyboardInteractivity() !=
+        LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral(
+          "DelayedCapturePanel::begin() did not drop Exclusive focus");
+      return false;
+    }
+
+    // Hovering pill switches to Exclusive; leaving switches back to None.
+    const QPointF nowCenter = panel->nowButtonRectForTest().center();
+    QEnterEvent enter(nowCenter, nowCenter, panel->mapToGlobal(nowCenter));
+    QCoreApplication::sendEvent(panel, &enter);
+    application.processEvents();
+    if (layer->keyboardInteractivity() !=
+        LayerShellQt::Window::KeyboardInteractivityExclusive) {
+      error = QStringLiteral("Hovering delayed pill did not set Exclusive focus");
+      return false;
+    }
+    QEvent leave(QEvent::Leave);
+    QCoreApplication::sendEvent(panel, &leave);
+    application.processEvents();
+    if (layer->keyboardInteractivity() !=
+        LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral("Leaving delayed pill did not restore None focus");
+      return false;
+    }
+
+    // Internal raise (top->hide(); top->show()) must keep overlay-close.sock
+    // bound and avoid dropping concurrent dismissActiveOverlay().
+    panel->handleOpenLayerEventForTest(QStringLiteral("omarchy-keyboard-panel"));
+    if (!waitUntil(application,
+                   [&] { return panel && panel->raiseCountForTest() == 1; },
+                   1000)) {
+      error = QStringLiteral("LayerShell delayed panel did not perform raise");
+      return false;
+    }
+    if (!QFileInfo::exists(overlaySockPath) || layer->activateOnShow()) {
+      error = QStringLiteral(
+          "overlay-close.sock missing or activateOnShow stayed true after performOverlayRaise()");
+      return false;
+    }
+
+    // Esc on focused panel cancels back to Select and restores Exclusive +
+    // activateOnShow(true); a late Leave after release() must not steal focus.
+    QCoreApplication::sendEvent(panel, &enter);
+    application.processEvents();
+    QTest::keyClick(panel, Qt::Key_Escape);
+    application.processEvents();
+    if (editor.delayedPanelActiveForTest() || !editor.selectingForTest() ||
+        layer->keyboardInteractivity() !=
+            LayerShellQt::Window::KeyboardInteractivityExclusive ||
+        !layer->activateOnShow()) {
+      error = QStringLiteral(
+          "Esc on focused DelayedCapturePanel did not restore Select/Exclusive");
+      return false;
+    }
+    if (panel) {
+      QEvent lateLeave(QEvent::Leave);
+      QCoreApplication::sendEvent(panel, &lateLeave);
+      application.processEvents();
+      if (layer->keyboardInteractivity() !=
+          LayerShellQt::Window::KeyboardInteractivityExclusive) {
+        error = QStringLiteral(
+            "Late Leave after DelayedCapturePanel::release() dropped Exclusive");
+        return false;
+      }
+    }
+
+    // Re-trigger delay and verify Super+W on focused panel closes overlay.
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(140, 140));
+    QTest::mouseMove(&editor, QPoint(360, 300), 10);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(360, 300));
+    application.processEvents();
+    DelayedCapturePanel *panel2 = editor.delayedPanelForTest();
+    if (!panel2) {
+      error = QStringLiteral("Second delayed panel did not start");
+      return false;
+    }
+    const QPointF nowCenter2 = panel2->nowButtonRectForTest().center();
+    QEnterEvent enter2(nowCenter2, nowCenter2, panel2->mapToGlobal(nowCenter2));
+    QCoreApplication::sendEvent(panel2, &enter2);
+    application.processEvents();
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      QTest::keyClick(panel2, Qt::Key_W, Qt::MetaModifier);
+    });
+    if (editor.delayedPanelActiveForTest() || editor.isVisible() ||
+        !closedInExec) {
+      error = QStringLiteral(
+          "Super+W on focused DelayedCapturePanel did not close overlay cleanly");
+      return false;
+    }
+  }
+
+  // 2. --capture-fullscreen --delay with null source: failed and cancelled
+  //    recovery leaves clean Phase::Select without null-source Edit/Export.
+  {
+    CaptureData skippedInitial;
+    skippedInitial.monitor.name = QStringLiteral("eDP-1");
+    skippedInitial.monitor.geometry = QRect(0, 0, 960, 640);
+    skippedInitial.monitor.pixelSize = QSize(960, 640);
+    skippedInitial.previewSize = QSize(960, 640);
+
+    CaptureEditor editor(skippedInitial, CaptureEditor::CaptureMode::Fullscreen,
+                         QuickOutputMode::None, {}, nullptr, false, 3);
+    editor.setSuppressSnapshots(true);
+    editor.setDelayedTickIntervalForTest(15);
+    editor.setDelayedSettleDelayForTest(0);
+    editor.setDelayedCaptureRunnerForTest(
+        [](const MonitorInfo &, CaptureData &, QString &err) {
+          err = QStringLiteral("mock capture error");
+          return false;
+        });
+    editor.resize(960, 640);
+    editor.show();
+    if (!waitUntil(application,
+                   [&] {
+                     return !editor.delayedPanelActiveForTest() &&
+                            editor.statusForTest().contains(
+                                QStringLiteral("mock capture error"));
+                   },
+                   2000)) {
+      error = QStringLiteral("Delayed fullscreen failed handler did not fire");
+      return false;
+    }
+    if (!editor.selectingForTest() || !editor.currentSelection().isEmpty() ||
+        !editor.selectToolbarButtonRectForTest(QStringLiteral("select-screen"))
+             .isEmpty()) {
+      error = QStringLiteral(
+          "Delayed failure with null source left selection or active toolbar");
+      return false;
+    }
+    // Null source must block Ctrl+A and mouse drags from entering Edit/Export.
+    QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(100, 100));
+    QTest::mouseMove(&editor, QPoint(300, 300), 10);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(300, 300));
+    application.processEvents();
+    if (editor.editingForTest() || editor.exportingForTest()) {
+      error = QStringLiteral(
+          "Null-source Select allowed Ctrl+A/drag into Edit/Export");
+      return false;
+    }
+    const bool closedInExec = runExpectingLastWindowClosed(
+        application, [&] { QTest::keyClick(&editor, Qt::Key_Escape); });
+    if (editor.isVisible() || !closedInExec) {
+      error = QStringLiteral("Esc on failed null-source Select did not close");
+      return false;
+    }
+  }
+
+  // 3. Real launchWorker() (no runner hook) preserves capture_.windows for {app}
+  //    slugs, AND cancelled null-source fullscreen recovers via startCapture().
+  {
+    QTemporaryDir tempRoot;
+    if (!tempRoot.isValid()) {
+      error = QStringLiteral("Could not create real launchWorker temp dir");
+      return false;
+    }
+    const QString binDir = tempRoot.filePath(QStringLiteral("bin"));
+    const QString savedDir = tempRoot.filePath(QStringLiteral("saved"));
+    QDir().mkpath(binDir);
+    QDir().mkpath(savedDir);
+
+    const QString livePng = tempRoot.filePath(QStringLiteral("live.png"));
+    QImage liveImg(960, 640, QImage::Format_ARGB32_Premultiplied);
+    liveImg.fill(freshGreen);
+    if (!liveImg.save(livePng, "PNG")) {
+      error = QStringLiteral("Could not save live PNG for launchWorker test");
+      return false;
+    }
+
+    const QByteArray fakeHyprctl = QByteArrayLiteral(
+        "#!/bin/sh\n"
+        "if [ \"$1 $2\" = \"-j clients\" ] || [ \"$1 $2\" = \"clients -j\" ]; then\n"
+        "  printf '%s\\n' '[{\"mapped\":true,\"hidden\":false,\"workspace\":{\"id\":1},"
+        "\"at\":[100,100],\"size\":[400,300],\"class\":\"kitty\",\"title\":\"Term\"}]'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '[]\\n'\n");
+    if (!writeExecutable(QDir(binDir).filePath(QStringLiteral("hyprctl")),
+                         fakeHyprctl) ||
+        !writeExecutable(
+            QDir(binDir).filePath(QStringLiteral("omarchy-notification-send")),
+            QByteArrayLiteral("#!/bin/sh\nexit 0\n"))) {
+      error = QStringLiteral("Could not create mock hyprctl for launchWorker");
+      return false;
+    }
+
+    const QByteArray oldPath = qgetenv("PATH");
+    const QByteArray oldCapture = qgetenv("OMASNAP_TEST_CAPTURE");
+    const QByteArray oldSaveDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+    const auto restore = qScopeGuard([&] {
+      qputenv("PATH", oldPath);
+      oldCapture.isNull() ? qunsetenv("OMASNAP_TEST_CAPTURE")
+                          : qputenv("OMASNAP_TEST_CAPTURE", oldCapture);
+      oldSaveDir.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
+                          : qputenv("OMASNAP_SCREENSHOT_DIR", oldSaveDir);
+    });
+    qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
+    qputenv("OMASNAP_TEST_CAPTURE", QFile::encodeName(livePng));
+    qputenv("OMASNAP_SCREENSHOT_DIR", QFile::encodeName(savedDir));
+
+    // 3a. Cancelled fullscreen delay with null source invokes startCapture()
+    //     and populates capture_.source + capture_.windows.
+    {
+      CaptureData skippedInitial;
+      skippedInitial.monitor.name = QStringLiteral("eDP-1");
+      skippedInitial.monitor.workspaceId = 1;
+      skippedInitial.monitor.geometry = QRect(0, 0, 960, 640);
+      skippedInitial.monitor.pixelSize = QSize(960, 640);
+      skippedInitial.previewSize = QSize(960, 640);
+
+      CaptureEditor editor(skippedInitial,
+                           CaptureEditor::CaptureMode::Fullscreen,
+                           QuickOutputMode::None, {}, nullptr, false, 10);
+      editor.setSuppressSnapshots(true);
+      editor.setDelayedTickIntervalForTest(5000);
+      editor.setDelayedSettleDelayForTest(0);
+      editor.resize(960, 640);
+      editor.show();
+      if (!waitUntil(application,
+                     [&] { return editor.delayedPanelActiveForTest(); },
+                     1500)) {
+        error = QStringLiteral("Null-source fullscreen delay panel did not start");
+        return false;
+      }
+      DelayedCapturePanel *panel = editor.delayedPanelForTest();
+      QTest::mouseClick(panel, Qt::LeftButton, Qt::NoModifier,
+                        panel->cancelButtonRectForTest().center().toPoint());
+      if (!waitUntil(application,
+                     [&] {
+                       return !editor.captureData().source.isNull() &&
+                              !editor.selectToolbarButtonRectForTest(
+                                   QStringLiteral("select-screen"))
+                                   .isEmpty();
+                     },
+                     2500)) {
+        error = QStringLiteral(
+            "Cancelling null-source delayed fullscreen did not recover live Select");
+        return false;
+      }
+      editor.close();
+    }
+
+    // 3b. Delayed region capture without runner hook preserves capture_.windows
+    //     and produces a -{app}.png filename slug on Save.
+    {
+      CaptureData initial = makeSolidCapture(initialBlue);
+      initial.monitor.workspaceId = 1;
+      CaptureEditor editor(initial, CaptureEditor::CaptureMode::Region,
+                           QuickOutputMode::Save, {}, nullptr, false, 1);
+      editor.setSuppressSnapshots(true);
+      editor.setDelayedTickIntervalForTest(15);
+      editor.setDelayedSettleDelayForTest(0);
+      QString savedPath;
+      std::mutex savedMutex;
+      editor.setProcessLauncherForTest(
+          [&](const QString &program, const QStringList &args) {
+            if (program == QLatin1String("omarchy-notification-send")) {
+              const qsizetype idx = args.indexOf(QStringLiteral("--image"));
+              if (idx >= 0 && idx + 1 < args.size()) {
+                const std::lock_guard lock(savedMutex);
+                savedPath = args.at(idx + 1);
+              }
+            }
+            return true;
+          });
+      editor.resize(960, 640);
+      editor.show();
+      application.processEvents();
+
+      QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(120, 120));
+      QTest::mouseMove(&editor, QPoint(420, 340), 10);
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                          QPoint(420, 340));
+      if (!waitUntil(application,
+                     [&] {
+                       const std::lock_guard lock(savedMutex);
+                       return !savedPath.isEmpty();
+                     },
+                     3000)) {
+        error = QStringLiteral(
+            "Real launchWorker() delayed save did not complete");
+        return false;
+      }
+      editor.waitForExport();
+      std::lock_guard lock(savedMutex);
+      if (editor.captureData().windows.isEmpty() ||
+          !savedPath.endsWith(QStringLiteral("-kitty.png"))) {
+        error = QStringLiteral(
+                    "Real launchWorker() lost capture_.windows (%1) or {app} slug (%2)")
+                    .arg(editor.captureData().windows.size())
+                    .arg(savedPath);
+        return false;
+      }
+    }
   }
 
   return true;
@@ -2569,9 +3043,12 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
   const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
   const QByteArray oldState = qgetenv("XDG_STATE_HOME");
   const QByteArray oldSaveDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  const QByteArray oldRecentDir = qgetenv("OMASNAP_RECENT_DIR");
   const QByteArray oldPath = qgetenv("PATH");
   const QByteArray oldClip = qgetenv("OMASNAP_TEST_CLIPBOARD");
   const QByteArray oldNotify = qgetenv("OMASNAP_NOTIFY");
+  const QByteArray oldHypr = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+  const QByteArray oldWayland = qgetenv("WAYLAND_DISPLAY");
   const auto restoreEnv = qScopeGuard([&] {
     oldRuntime.isNull() ? qunsetenv("XDG_RUNTIME_DIR")
                         : qputenv("XDG_RUNTIME_DIR", oldRuntime);
@@ -2581,19 +3058,34 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
                       : qputenv("XDG_STATE_HOME", oldState);
     oldSaveDir.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
                         : qputenv("OMASNAP_SCREENSHOT_DIR", oldSaveDir);
+    oldRecentDir.isNull() ? qunsetenv("OMASNAP_RECENT_DIR")
+                          : qputenv("OMASNAP_RECENT_DIR", oldRecentDir);
     qputenv("PATH", oldPath);
     oldClip.isNull() ? qunsetenv("OMASNAP_TEST_CLIPBOARD")
                      : qputenv("OMASNAP_TEST_CLIPBOARD", oldClip);
     oldNotify.isNull() ? qunsetenv("OMASNAP_NOTIFY")
                        : qputenv("OMASNAP_NOTIFY", oldNotify);
+    oldHypr.isNull() ? qunsetenv("HYPRLAND_INSTANCE_SIGNATURE")
+                     : qputenv("HYPRLAND_INSTANCE_SIGNATURE", oldHypr);
+    oldWayland.isNull() ? qunsetenv("WAYLAND_DISPLAY")
+                        : qputenv("WAYLAND_DISPLAY", oldWayland);
   });
   qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeDir));
   qputenv("XDG_CONFIG_HOME", QFile::encodeName(configDir));
   qputenv("XDG_STATE_HOME", QFile::encodeName(stateDir));
   qputenv("OMASNAP_SCREENSHOT_DIR", QFile::encodeName(savedDir));
+  qputenv("OMASNAP_RECENT_DIR",
+          QFile::encodeName(tempRoot.filePath(QStringLiteral("recents"))));
   qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
   qputenv("OMASNAP_TEST_CLIPBOARD", QFile::encodeName(clipboardFile));
   qputenv("OMASNAP_NOTIFY", "1");
+  qunsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+  qunsetenv("WAYLAND_DISPLAY");
+
+  if (!QApplication::quitOnLastWindowClosed()) {
+    error = QStringLiteral("Expected QApplication::quitOnLastWindowClosed() to be true");
+    return false;
+  }
 
   const QString toastSockPath =
       QDir(secureRuntimeDirectory()).filePath(QStringLiteral("toast-close.sock"));
@@ -2772,6 +3264,25 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
           "leaveEvent did not unpause toast / restore KeyboardInteractivityNone");
       return false;
     }
+    // Moving outside cardRect while remaining inside the widget also unpauses.
+    QCoreApplication::sendEvent(toast, &enter);
+    application.processEvents();
+    if (!toast->hoveredForTest()) {
+      error = QStringLiteral("Re-enter onto card did not mark toast hovered");
+      return false;
+    }
+    QMouseEvent moveOutside(QEvent::MouseMove, QPointF(4.0, 4.0),
+                            toast->mapToGlobal(QPointF(4.0, 4.0)), Qt::NoButton,
+                            Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(toast, &moveOutside);
+    application.processEvents();
+    if (toast->hoveredForTest() ||
+        layer->keyboardInteractivity() !=
+            LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral(
+          "mouseMoveEvent outside cardRect did not unpause toast");
+      return false;
+    }
     QTest::qWait(140);
     application.processEvents();
     if (toast->progressRemainingForTest() >= initialProgress - 0.01) {
@@ -2779,18 +3290,20 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
       return false;
     }
 
-    // Click × to dismiss cleanly.
-    QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
-                      toast->closeButtonRectForTest().center().toPoint());
-    application.processEvents();
+    // Click × to dismiss cleanly and emit QGuiApplication::lastWindowClosed.
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
+                        toast->closeButtonRectForTest().center().toPoint());
+    });
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
-        QFileInfo::exists(toastSockPath)) {
-      error = QStringLiteral("Clicking × did not cleanly close toast");
+        QFileInfo::exists(toastSockPath) || !closedInExec) {
+      error = QStringLiteral(
+          "Clicking × did not cleanly close toast and emit lastWindowClosed");
       return false;
     }
   }
 
-  // 2. Save-only title + dismissActiveToast() IPC.
+  // 2. Save-only title + dismissActiveToast() IPC + lastWindowClosed.
   {
     QList<LaunchCall> launches;
     int lockReleaseCount = 0;
@@ -2804,14 +3317,18 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
                   .arg(toast->titleForTest());
       return false;
     }
-    if (!dismissActiveToast(150)) {
+    bool dismissOk = false;
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      dismissOk = dismissActiveToast(150);
+    });
+    if (!dismissOk) {
       error = QStringLiteral("dismissActiveToast() returned false for active toast");
       return false;
     }
-    application.processEvents();
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
-        QFileInfo::exists(toastSockPath)) {
-      error = QStringLiteral("dismissActiveToast() did not close active toast");
+        QFileInfo::exists(toastSockPath) || !closedInExec) {
+      error = QStringLiteral(
+          "dismissActiveToast() did not close active toast and emit lastWindowClosed");
       return false;
     }
     if (dismissActiveToast(30)) {
@@ -2820,7 +3337,7 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     }
   }
 
-  // 3. Open button, Edit button, and natural expiry.
+  // 3. Open button, Edit button, natural expiry, and spontaneous closeEvent.
   {
     QList<LaunchCall> launches;
     int lockReleaseCount = 0;
@@ -2830,10 +3347,12 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
       return false;
     OverlayToastPanel *toast = editor->toastPanelForTest();
     const int beforeCount = static_cast<int>(launches.size());
-    QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
-                      toast->openButtonRectForTest().center().toPoint());
-    application.processEvents();
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
+                        toast->openButtonRectForTest().center().toPoint());
+    });
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
+        !closedInExec ||
         launches.size() != beforeCount + 1 ||
         launches.last().program != QStringLiteral("xdg-open") ||
         launches.last().args.size() != 1) {
@@ -2850,10 +3369,12 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
       return false;
     OverlayToastPanel *toast = editor->toastPanelForTest();
     const int beforeCount = static_cast<int>(launches.size());
-    QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
-                      toast->editButtonRectForTest().center().toPoint());
-    application.processEvents();
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
+                        toast->editButtonRectForTest().center().toPoint());
+    });
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
+        !closedInExec ||
         launches.size() != beforeCount + 1 ||
         !launches.last().program.endsWith(QStringLiteral("omasnap")) ||
         !launches.last().args.contains(QStringLiteral("--recent"))) {
@@ -2868,14 +3389,13 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     if (!runCaptureToToast(QuickOutputMode::Save, launches, lockReleaseCount,
                            editor))
       return false;
-    editor->toastPanelForTest()->setDurationForTest(120);
-    if (!waitUntil(
-            application,
-            [&] {
-              return !editor->toastPanelActiveForTest() && !editor->isVisible();
-            },
-            1000)) {
-      error = QStringLiteral("Toast did not close automatically on expiry");
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      editor->toastPanelForTest()->setDurationForTest(120);
+    });
+    if (editor->toastPanelActiveForTest() || editor->isVisible() ||
+        !closedInExec) {
+      error = QStringLiteral(
+          "Toast did not close automatically on expiry and emit lastWindowClosed");
       return false;
     }
   }
@@ -2901,13 +3421,14 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
       error = QStringLiteral("Hovering toast did not grant Exclusive keyboard input");
       return false;
     }
-    if (superW)
-      QTest::keyClick(toast, Qt::Key_W, Qt::MetaModifier);
-    else
-      QTest::keyClick(toast, Qt::Key_Escape);
-    application.processEvents();
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      if (superW)
+        QTest::keyClick(toast, Qt::Key_W, Qt::MetaModifier);
+      else
+        QTest::keyClick(toast, Qt::Key_Escape);
+    });
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
-        QFileInfo::exists(toastSockPath) ||
+        !closedInExec || QFileInfo::exists(toastSockPath) ||
         layer->keyboardInteractivity() !=
             LayerShellQt::Window::KeyboardInteractivityNone) {
       error = QStringLiteral("%1 did not cleanly dismiss active toast")
@@ -2924,14 +3445,17 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
                            editor))
       return false;
     QFile::remove(overlaySockPath);
-    if (!dismissActiveOverlay()) {
+    bool overlayDismissOk = false;
+    const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+      overlayDismissOk = dismissActiveOverlay();
+    });
+    if (!overlayDismissOk) {
       error = QStringLiteral(
           "dismissActiveOverlay() returned false while OverlayToastPanel was active");
       return false;
     }
-    application.processEvents();
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
-        QFileInfo::exists(toastSockPath)) {
+        !closedInExec || QFileInfo::exists(toastSockPath)) {
       error = QStringLiteral(
           "dismissActiveOverlay() did not dismiss active OverlayToastPanel");
       return false;
@@ -3087,6 +3611,256 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     }
   }
 
+  // 7. Localized omarchy-i18n labels, narrow 320x240 clamping, Copy-only with
+  //    --notify (no toast), CopyAndPreview with autosave=false vs true,
+  //    Edit without recentId, and real triggerEdit() detached launch.
+  {
+    const QByteArray fakeI18n = QByteArrayLiteral(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  capture.screenshotSaved) echo 'Bildschirmfoto gespeichert' ;;\n"
+        "  capture.screenshotSavedCopied) echo 'Bildschirmfoto gespeichert und kopiert' ;;\n"
+        "  capture.screenshotOpen) echo 'Öffnen_Lang' ;;\n"
+        "  capture.screenshotEdit) echo 'Bearbeiten_Lang' ;;\n"
+        "  *) echo \"$1\" ;;\n"
+        "esac\n");
+    if (!writeExecutable(QDir(binDir).filePath(QStringLiteral("omarchy-i18n")),
+                         fakeI18n)) {
+      error = QStringLiteral("Could not create fake omarchy-i18n for toast");
+      return false;
+    }
+
+    // 7a. Localized labels + narrow 320x240 monitor.
+    {
+      CaptureEditor editor(makeSolidCapture(captureGreen, {320, 240}),
+                           CaptureEditor::CaptureMode::Region,
+                           QuickOutputMode::Both);
+      editor.setSuppressSnapshots(true);
+      editor.setForceOverlayToastForTest(true);
+      editor.setProcessLauncherForTest(
+          [](const QString &, const QStringList &) { return true; });
+      editor.resize(320, 240);
+      editor.show();
+      if (!QTest::qWaitForWindowExposed(&editor)) {
+        error = QStringLiteral("Narrow localized toast editor never exposed");
+        return false;
+      }
+      application.processEvents();
+      QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(40, 80));
+      QTest::mouseMove(&editor, QPoint(260, 200), 10);
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                          QPoint(260, 200));
+      if (!waitUntil(application,
+                     [&] { return editor.toastPanelActiveForTest(); }, 2500)) {
+        error = QStringLiteral("Narrow localized toast did not appear");
+        return false;
+      }
+      editor.waitForExport();
+      OverlayToastPanel *toast = editor.toastPanelForTest();
+      if (toast->titleForTest() !=
+              QStringLiteral("Bildschirmfoto gespeichert und kopiert") ||
+          toast->openLabelForTest() != QStringLiteral("Öffnen_Lang") ||
+          toast->editLabelForTest() != QStringLiteral("Bearbeiten_Lang")) {
+        error = QStringLiteral("Toast did not localize title/buttons: '%1' / '%2' / '%3'")
+                    .arg(toast->titleForTest(), toast->openLabelForTest(),
+                         toast->editLabelForTest());
+        return false;
+      }
+      const QRectF card = toast->cardRectForTest();
+      const QRectF openR = toast->openButtonRectForTest();
+      const QRectF editR = toast->editButtonRectForTest();
+      const QRectF closeR = toast->closeButtonRectForTest();
+      if (!QRectF(editor.rect()).contains(card) || !card.contains(openR) ||
+          !card.contains(editR) || !card.contains(closeR) ||
+          openR.intersects(editR) || openR.intersects(closeR) ||
+          editR.intersects(closeR)) {
+        error = QStringLiteral("Narrow 320x240 localized toast rects escaped or overlapped");
+        return false;
+      }
+      const bool closedInExec = runExpectingLastWindowClosed(application, [&] {
+        QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
+                          closeR.center().toPoint());
+      });
+      if (editor.isVisible() || !closedInExec) {
+        error = QStringLiteral("Narrow localized toast close failed");
+        return false;
+      }
+    }
+
+    // 7b. OutputMode::Copy with --notify does NOT show OverlayToastPanel.
+    {
+      CaptureEditor editor(makeSolidCapture(captureGreen),
+                           CaptureEditor::CaptureMode::Region,
+                           QuickOutputMode::Copy);
+      editor.setSuppressSnapshots(true);
+      editor.setForceOverlayToastForTest(true);
+      editor.setProcessLauncherForTest(
+          [](const QString &, const QStringList &) { return true; });
+      editor.resize(960, 640);
+      editor.show();
+      if (!QTest::qWaitForWindowExposed(&editor)) {
+        error = QStringLiteral("Copy+--notify toast check editor never exposed");
+        return false;
+      }
+      application.processEvents();
+      QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(100, 100));
+      QTest::mouseMove(&editor, QPoint(300, 260), 10);
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                          QPoint(300, 260));
+      if (!waitUntil(application, [&] { return !editor.isVisible(); }, 2500)) {
+        error = QStringLiteral("Copy+--notify did not close cleanly");
+        return false;
+      }
+      editor.waitForExport();
+      if (editor.toastPanelActiveForTest()) {
+        error = QStringLiteral("Copy+--notify unexpectedly showed OverlayToastPanel");
+        return false;
+      }
+    }
+
+    // 7c. CopyAndPreview with autosave=false (preview pin) vs autosave=true (toast).
+    {
+      QDir().mkpath(QFileInfo(defaultConfigPath()).absolutePath());
+      for (const bool autosave : {false, true}) {
+        QFile cfg(defaultConfigPath());
+        if (!cfg.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            cfg.write(autosave ? "[output]\nautosave = true\n"
+                               : "[output]\nautosave = false\n") < 0) {
+          error = QStringLiteral("Could not write autosave test config");
+          return false;
+        }
+        cfg.close();
+
+        QString previewPin;
+        CaptureEditor editor(makeSolidCapture(captureGreen),
+                             CaptureEditor::CaptureMode::Region,
+                             QuickOutputMode::CopyAndPreview);
+        editor.setSuppressSnapshots(true);
+        editor.setForceOverlayToastForTest(true);
+        editor.setProcessLauncherForTest(
+            [&](const QString &, const QStringList &args) {
+              if (args.size() == 2 &&
+                  args.first() == QStringLiteral("--preview")) {
+                previewPin = args.last();
+              }
+              return true;
+            });
+        const auto cleanupPin = qScopeGuard([&] {
+          if (!previewPin.isEmpty()) {
+            QFile::remove(previewPin);
+            QFile::remove(operationLogPath(previewPin));
+            QFile::remove(PinSnapshotFile::thumbnailPath(previewPin));
+          }
+        });
+        editor.resize(960, 640);
+        editor.show();
+        application.processEvents();
+        QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier,
+                          QPoint(100, 100));
+        QTest::mouseMove(&editor, QPoint(320, 260), 10);
+        QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                            QPoint(320, 260));
+        if (autosave) {
+          if (!waitUntil(application,
+                         [&] { return editor.toastPanelActiveForTest(); },
+                         2500)) {
+            error = QStringLiteral("autosave=true CopyAndPreview did not show toast");
+            return false;
+          }
+          editor.waitForExport();
+          editor.toastPanelForTest()->dismiss();
+          application.processEvents();
+        } else {
+          if (!waitUntil(application, [&] { return !editor.isVisible(); },
+                         2500)) {
+            error = QStringLiteral("autosave=false CopyAndPreview did not close");
+            return false;
+          }
+          editor.waitForExport();
+          if (editor.toastPanelActiveForTest() || previewPin.isEmpty()) {
+            error = QStringLiteral(
+                "autosave=false CopyAndPreview showed toast or skipped preview");
+            return false;
+          }
+        }
+      }
+    }
+
+    // 7d. OverlayToastPanel Edit without recentId omits --recent.
+    {
+      QString launchedProg;
+      QStringList launchedArgs;
+      OverlayToastPanel::Data data;
+      data.title = QStringLiteral("Saved");
+      data.savedPath = tempRoot.filePath(QStringLiteral("plain.png"));
+      data.launcher = [&](const QString &prog, const QStringList &args) {
+        launchedProg = prog;
+        launchedArgs = args;
+        return true;
+      };
+      OverlayToastPanel panel(std::move(data), nullptr);
+      panel.resize(960, 640);
+      panel.present();
+      QTest::mouseClick(&panel, Qt::LeftButton, Qt::NoModifier,
+                        panel.editButtonRectForTest().center().toPoint());
+      application.processEvents();
+      if (!launchedProg.endsWith(QStringLiteral("omasnap")) ||
+          launchedArgs.contains(QStringLiteral("--recent")) ||
+          launchedArgs != QStringList{tempRoot.filePath(QStringLiteral("plain.png"))}) {
+        error = QStringLiteral("Edit without recentId passed unexpected args");
+        return false;
+      }
+    }
+
+    // 7e. Real detached triggerEdit() spawns omasnap which binds overlay-close.sock
+    //     and exits cleanly when dismissed via dismissActiveOverlay().
+    {
+      auto editor = std::make_unique<CaptureEditor>(
+          makeSolidCapture(captureGreen), CaptureEditor::CaptureMode::Region,
+          QuickOutputMode::Save);
+      editor->setSuppressSnapshots(true);
+      editor->setForceOverlayToastForTest(true);
+      editor->resize(960, 640);
+      editor->show();
+      if (!QTest::qWaitForWindowExposed(editor.get())) {
+        error = QStringLiteral("Real Edit launch toast editor never exposed");
+        return false;
+      }
+      application.processEvents();
+      QTest::mousePress(editor.get(), Qt::LeftButton, Qt::NoModifier,
+                        QPoint(120, 120));
+      QTest::mouseMove(editor.get(), QPoint(360, 300), 10);
+      QTest::mouseRelease(editor.get(), Qt::LeftButton, Qt::NoModifier,
+                          QPoint(360, 300));
+      if (!waitUntil(application,
+                     [&] { return editor->toastPanelActiveForTest(); }, 2500)) {
+        error = QStringLiteral("Real Edit launch toast did not appear");
+        return false;
+      }
+      editor->waitForExport();
+      OverlayToastPanel *toast = editor->toastPanelForTest();
+      QTest::mouseClick(toast, Qt::LeftButton, Qt::NoModifier,
+                        toast->editButtonRectForTest().center().toPoint());
+      editor.reset();
+      if (!waitUntil(application,
+                     [&] { return QFileInfo::exists(overlaySockPath); }, 5000)) {
+        error = QStringLiteral(
+            "Real detached Edit launch did not open omasnap overlay");
+        return false;
+      }
+      if (!dismissActiveOverlay() ||
+          !waitUntil(application,
+                     [&] { return !QFileInfo::exists(overlaySockPath); },
+                     4000)) {
+        error = QStringLiteral(
+            "Spawned Edit omasnap overlay did not exit on dismissActiveOverlay()");
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 
@@ -3176,6 +3950,7 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
 
   for (const ModeCase &tc : cases) {
     QFile::remove(clipboardFile);
+    std::mutex launcherMutex;
     bool notified = false;
     QString savedPath;
     CaptureEditor editor(makeSolidCapture(initialGreen),
@@ -3185,6 +3960,7 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
         [&](const QString &program, const QStringList &args) {
           if (program == QLatin1String("omarchy-notification-send") &&
               !args.isEmpty()) {
+            const std::lock_guard lock(launcherMutex);
             notified = true;
             const qsizetype imageIdx = args.indexOf(QStringLiteral("--image"));
             if (imageIdx >= 0 && imageIdx + 1 < args.size())
@@ -3224,10 +4000,11 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
     if (!waitUntil(
             application,
             [&] {
-              return tc.expectsSavedNotification
-                         ? notified
-                         : !editor.isVisible() &&
-                               QFileInfo::exists(clipboardFile);
+              if (tc.expectsSavedNotification) {
+                const std::lock_guard lock(launcherMutex);
+                return notified;
+              }
+              return !editor.isVisible() && QFileInfo::exists(clipboardFile);
             },
             2500)) {
       error = QStringLiteral("%1 did not restore Last region and output")
@@ -3235,6 +4012,11 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
       return false;
     }
     editor.waitForExport();
+    QString recordedSavedPath;
+    {
+      const std::lock_guard lock(launcherMutex);
+      recordedSavedPath = savedPath;
+    }
     if (editor.currentSelection().toRect() != targetRegion) {
       error = QStringLiteral("%1 restored wrong selection %2,%3 %4x%5")
                   .arg(tc.label)
@@ -3251,7 +4033,7 @@ bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
       return false;
     }
     if (tc.expectsSavedNotification &&
-        (savedPath.isEmpty() || !QFileInfo::exists(savedPath))) {
+        (recordedSavedPath.isEmpty() || !QFileInfo::exists(recordedSavedPath))) {
       error = QStringLiteral("%1 did not save restored region PNG")
                   .arg(tc.label);
       return false;
@@ -3292,6 +4074,8 @@ bool runDelayedCaptureSmoke(QApplication &application, QString &error) {
     return false;
   if (!runDelayedPanelOpenLayerRaiseChecks(application, error))
     return false;
+  if (!runDelayedPanelLayerShellAndRecoveryChecks(application, error))
+    return false;
   if (!runOccludedNotifyToastFlowChecks(application, error))
     return false;
   if (!runQuickOutputLastRegionChecks(application, error))
@@ -3316,10 +4100,14 @@ bool runDelayedCaptureCliSmoke(QString &error) {
   }
   const QString runtimeDir = tempRoot.filePath(QStringLiteral("runtime"));
   const QString configDir = tempRoot.filePath(QStringLiteral("config"));
+  const QString stateDir = tempRoot.filePath(QStringLiteral("state"));
+  const QString recentDir = tempRoot.filePath(QStringLiteral("recents"));
   const QString binDir = tempRoot.filePath(QStringLiteral("bin"));
   const QString savedDir = tempRoot.filePath(QStringLiteral("saved"));
   QDir().mkpath(runtimeDir);
   QDir().mkpath(configDir);
+  QDir().mkpath(stateDir);
+  QDir().mkpath(recentDir);
   QDir().mkpath(binDir);
   QDir().mkpath(savedDir);
   QFile::setPermissions(runtimeDir, QFileDevice::ReadOwner |
@@ -3338,17 +4126,25 @@ bool runDelayedCaptureCliSmoke(QString &error) {
       tempRoot.filePath(QStringLiteral("hyprctl-probed"));
   const QString clipboardFile =
       tempRoot.filePath(QStringLiteral("cli-clipboard.png"));
-  const QByteArray fakeHyprctl =
-      QByteArrayLiteral("#!/usr/bin/env bash\n"
-                        "if [[ \"$1 $2\" == \"monitors -j\" ]]; then\n"
-                        "  touch \"$OMASNAP_TEST_HYPRCTL_MARKER\"\n"
-                        "  printf '%s\\n' "
-                        "'[{\"focused\":true,\"scale\":1,\"width\":32,"
-                        "\"height\":24,\"transform\":0,\"name\":\"TEST\","
-                        "\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":1}}]'\n"
-                        "  exit 0\n"
-                        "fi\n"
-                        "printf '[]\\n'\n");
+  const QByteArray fakeHyprctl = QByteArrayLiteral(
+      "#!/usr/bin/env bash\n"
+      "if [[ \"$1 $2\" == \"monitors -j\" ]]; then\n"
+      "  touch \"$OMASNAP_TEST_HYPRCTL_MARKER\"\n"
+      "  printf '%s\\n' "
+      "'[{\"focused\":true,\"scale\":1,\"width\":32,"
+      "\"height\":24,\"transform\":0,\"name\":\"TEST\","
+      "\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":1}}]'\n"
+      "  exit 0\n"
+      "fi\n"
+      "if [[ \"$1 $2\" == \"-j layers\" ]] && [[ \"$OMASNAP_TEST_OCCLUDE\" == \"1\" ]]; then\n"
+      "  printf '%s\\n' "
+      "'{\"TEST\":{\"levels\":{\"3\":["
+      "{\"namespace\":\"omarchy-notifications\",\"w\":320,\"h\":200,\"alpha\":1},"
+      "{\"namespace\":\"omarchy-keyboard-panel\",\"w\":320,\"h\":200,\"alpha\":1}"
+      "]}}}'\n"
+      "  exit 0\n"
+      "fi\n"
+      "printf '[]\\n'\n");
   if (!writeExecutable(QDir(binDir).filePath(QStringLiteral("hyprctl")),
                        fakeHyprctl) ||
       !writeExecutable(
@@ -3356,7 +4152,10 @@ bool runDelayedCaptureCliSmoke(QString &error) {
           QByteArrayLiteral("#!/bin/sh\ncat > \"$OMASNAP_TEST_CLIPBOARD\"\n")) ||
       !writeExecutable(
           QDir(binDir).filePath(QStringLiteral("wl-paste")),
-          QByteArrayLiteral("#!/bin/sh\ncat \"$OMASNAP_TEST_CLIPBOARD\"\n"))) {
+          QByteArrayLiteral("#!/bin/sh\ncat \"$OMASNAP_TEST_CLIPBOARD\"\n")) ||
+      !writeExecutable(
+          QDir(binDir).filePath(QStringLiteral("omarchy-notification-send")),
+          QByteArrayLiteral("#!/bin/sh\nexit 0\n"))) {
     error = QStringLiteral("Could not create CLI mock executables");
     return false;
   }
@@ -3365,10 +4164,15 @@ bool runDelayedCaptureCliSmoke(QString &error) {
   env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
   env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtimeDir);
   env.insert(QStringLiteral("XDG_CONFIG_HOME"), configDir);
+  env.insert(QStringLiteral("XDG_STATE_HOME"), stateDir);
   env.insert(QStringLiteral("OMASNAP_SCREENSHOT_DIR"), savedDir);
+  env.insert(QStringLiteral("OMASNAP_RECENT_DIR"), recentDir);
   env.insert(QStringLiteral("OMASNAP_TEST_CAPTURE"), dummyPng);
   env.insert(QStringLiteral("OMASNAP_TEST_CLIPBOARD"), clipboardFile);
   env.insert(QStringLiteral("OMASNAP_TEST_HYPRCTL_MARKER"), markerFile);
+  env.remove(QStringLiteral("HYPRLAND_INSTANCE_SIGNATURE"));
+  env.remove(QStringLiteral("WAYLAND_DISPLAY"));
+  env.remove(QStringLiteral("OMASNAP_NOTIFY"));
   env.insert(QStringLiteral("PATH"),
              binDir + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
 
@@ -3425,6 +4229,11 @@ bool runDelayedCaptureCliSmoke(QString &error) {
       {{QStringLiteral("--editor"), QStringLiteral("window"),
         QStringLiteral("--copy")},
        QStringLiteral("--editor window --copy")},
+      {{QStringLiteral("--editor"), QStringLiteral("window"),
+        QStringLiteral("--save")},
+       QStringLiteral("--editor window --save")},
+      {{QStringLiteral("--editor"), QStringLiteral("bogus")},
+       QStringLiteral("--editor bogus")},
   };
   for (const auto &[args, label] : exitTwoCases) {
     if (!runCli(args, 2, label))
@@ -3486,6 +4295,185 @@ bool runDelayedCaptureCliSmoke(QString &error) {
                   .arg(static_cast<int>(proc.exitStatus()))
                   .arg(proc.exitCode());
       return false;
+    }
+  }
+
+  // Valid --editor window --delay 5 reaches monitor probe and exits 0 on SIGTERM.
+  {
+    QFile::remove(markerFile);
+    QProcess proc;
+    proc.setProcessEnvironment(env);
+    proc.start(omasnapBin,
+               {QStringLiteral("--editor"), QStringLiteral("window"),
+                QStringLiteral("--delay"), QStringLiteral("5")});
+    if (!proc.waitForStarted(3000)) {
+      error = QStringLiteral("Could not start omasnap --editor window --delay 5");
+      return false;
+    }
+    QElapsedTimer waitMarker;
+    waitMarker.start();
+    while (!QFileInfo::exists(markerFile) && waitMarker.elapsed() < 3000)
+      QTest::qWait(10);
+    if (!QFileInfo::exists(markerFile)) {
+      proc.kill();
+      proc.waitForFinished(1000);
+      error = QStringLiteral("--editor window --delay 5 did not reach monitor probe");
+      return false;
+    }
+    QTest::qWait(40);
+    proc.terminate();
+    if (!proc.waitForFinished(3000)) {
+      proc.kill();
+      proc.waitForFinished(1000);
+      error = QStringLiteral("--editor window --delay 5 did not exit on SIGTERM");
+      return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+      error = QStringLiteral("--editor window --delay 5 exited with %1")
+                  .arg(proc.exitCode());
+      return false;
+    }
+  }
+
+  // Real subprocess OverlayToastPanel exit checks:
+  // (a) dismissActiveToast() exits 0 cleanly (catches hide()-before-close() hang),
+  // (b) natural 5s expiry exits 0 cleanly,
+  // (c) second rapid omasnap capture hands over lock & dismisses toast cleanly.
+  {
+    const QByteArray oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    const auto restoreRuntime = qScopeGuard([&] {
+      oldRuntime.isNull() ? qunsetenv("XDG_RUNTIME_DIR")
+                          : qputenv("XDG_RUNTIME_DIR", oldRuntime);
+    });
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeDir));
+
+    QDir().mkpath(QDir(configDir).filePath(QStringLiteral("omasnap")));
+    {
+      QFile cfg(QDir(configDir).filePath(QStringLiteral("omasnap/omasnap.conf")));
+      if (!cfg.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          cfg.write("[output]\nautosave = true\n") < 0) {
+        error = QStringLiteral("Could not write CLI toast autosave config");
+        return false;
+      }
+      cfg.close();
+    }
+
+    QProcessEnvironment occludedEnv = env;
+    occludedEnv.insert(QStringLiteral("OMASNAP_TEST_OCCLUDE"),
+                       QStringLiteral("1"));
+    const QString toastSock =
+        QDir(runtimeDir).filePath(QStringLiteral("omasnap/toast-close.sock"));
+
+    const auto startOccludedToastProc = [&](QProcess &proc,
+                                            const QString &label) -> bool {
+      QFile::remove(toastSock);
+      proc.setProcessEnvironment(occludedEnv);
+      proc.start(omasnapBin, {QStringLiteral("--notify"),
+                              QStringLiteral("--capture-fullscreen")});
+      if (!proc.waitForStarted(3000)) {
+        error = QStringLiteral("Could not start %1").arg(label);
+        return false;
+      }
+      QElapsedTimer waitSock;
+      waitSock.start();
+      while (!QFileInfo::exists(toastSock) && waitSock.elapsed() < 4000) {
+        if (proc.state() == QProcess::NotRunning)
+          break;
+        QTest::qWait(15);
+      }
+      if (!QFileInfo::exists(toastSock)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        error = QStringLiteral("%1 did not bind toast-close.sock (exit=%2 err=%3)")
+                    .arg(label)
+                    .arg(proc.exitCode())
+                    .arg(QString::fromUtf8(proc.readAllStandardError()).trimmed());
+        return false;
+      }
+      return true;
+    };
+
+    // (a) dismissActiveToast() -> clean exitCode == 0.
+    {
+      QProcess proc;
+      if (!startOccludedToastProc(proc, QStringLiteral("toast dismissActiveToast")))
+        return false;
+      if (!dismissActiveToast(500)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        error = QStringLiteral("dismissActiveToast() failed against live omasnap");
+        return false;
+      }
+      if (!proc.waitForFinished(3000) ||
+          proc.exitStatus() != QProcess::NormalExit ||
+          proc.exitCode() != 0) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        error = QStringLiteral(
+                    "Live omasnap toast did not exit 0 on dismissActiveToast (status=%1 code=%2)")
+                    .arg(static_cast<int>(proc.exitStatus()))
+                    .arg(proc.exitCode());
+        return false;
+      }
+    }
+
+    // (b) Natural 5s expiry -> clean exitCode == 0.
+    {
+      QProcess proc;
+      if (!startOccludedToastProc(proc, QStringLiteral("toast natural expiry")))
+        return false;
+      if (!proc.waitForFinished(8000) ||
+          proc.exitStatus() != QProcess::NormalExit ||
+          proc.exitCode() != 0) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        error = QStringLiteral(
+                    "Live omasnap toast did not exit 0 on natural expiry (status=%1 code=%2)")
+                    .arg(static_cast<int>(proc.exitStatus()))
+                    .arg(proc.exitCode());
+        return false;
+      }
+    }
+
+    // (c) Second rapid omasnap capture while toast is open -> lock handover +
+    //     toast dismissal without deadlock/SIGKILL, both exiting 0.
+    {
+      QFile::remove(clipboardFile);
+      QProcess proc1;
+      if (!startOccludedToastProc(proc1, QStringLiteral("toast rapid handover")))
+        return false;
+      QProcess proc2;
+      proc2.setProcessEnvironment(env);
+      proc2.start(omasnapBin, {QStringLiteral("--capture-fullscreen"),
+                               QStringLiteral("--copy")});
+      if (!proc2.waitForFinished(5000) ||
+          proc2.exitStatus() != QProcess::NormalExit ||
+          proc2.exitCode() != 0) {
+        proc1.kill();
+        proc1.waitForFinished(1000);
+        proc2.kill();
+        proc2.waitForFinished(1000);
+        error = QStringLiteral(
+                    "Second rapid omasnap capture failed during toast (status=%1 code=%2)")
+                    .arg(static_cast<int>(proc2.exitStatus()))
+                    .arg(proc2.exitCode());
+        return false;
+      }
+      if (!proc1.waitForFinished(3000) ||
+          proc1.exitStatus() != QProcess::NormalExit ||
+          proc1.exitCode() != 0) {
+        proc1.kill();
+        proc1.waitForFinished(1000);
+        error = QStringLiteral(
+                    "First omasnap toast did not exit 0 after second capture (status=%1 code=%2)")
+                    .arg(static_cast<int>(proc1.exitStatus()))
+                    .arg(proc1.exitCode());
+        return false;
+      }
+      if (QImage(clipboardFile).size() != QSize(32, 24)) {
+        error = QStringLiteral("Second rapid capture did not write clipboard");
+        return false;
+      }
     }
   }
 

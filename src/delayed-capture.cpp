@@ -3,6 +3,7 @@
 
 #include "chrome-theme.hpp"
 #include "overlay-chrome.hpp"
+#include "overlay-dismissal.hpp"
 
 #include <LayerShellQt/Window>
 
@@ -41,8 +42,8 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -128,15 +129,24 @@ std::optional<QPointF> queryHyprlandCursorPos(const QString &socketPath) {
   std::memcpy(address.sun_path, encoded.constData(),
               static_cast<size_t>(encoded.size()) + 1);
 
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const int fd =
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return std::nullopt;
 
-  timeval timeout{};
-  timeout.tv_sec = 0;
-  timeout.tv_usec = 40000;
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  const auto waitSocket = [fd](short events) -> bool {
+    pollfd pfd{fd, events, 0};
+    for (;;) {
+      const int ready = ::poll(&pfd, 1, 40);
+      if (ready < 0 && errno == EINTR)
+        continue;
+      if (ready <= 0 || (pfd.revents & POLLERR) != 0)
+        return false;
+      if (events == POLLOUT)
+        return (pfd.revents & POLLHUP) == 0 && (pfd.revents & POLLOUT) != 0;
+      return (pfd.revents & (POLLIN | POLLHUP)) != 0;
+    }
+  };
 
   int connectResult = 0;
   do {
@@ -144,8 +154,18 @@ std::optional<QPointF> queryHyprlandCursorPos(const QString &socketPath) {
         fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address));
   } while (connectResult != 0 && errno == EINTR);
   if (connectResult != 0 && errno != EISCONN) {
-    ::close(fd);
-    return std::nullopt;
+    if (errno != EINPROGRESS && errno != EAGAIN) {
+      ::close(fd);
+      return std::nullopt;
+    }
+    int sockErr = 0;
+    socklen_t errLen = sizeof(sockErr);
+    if (!waitSocket(POLLOUT) ||
+        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &errLen) != 0 ||
+        sockErr != 0) {
+      ::close(fd);
+      return std::nullopt;
+    }
   }
 
   static constexpr char kCmd[] = "cursorpos";
@@ -155,6 +175,8 @@ std::optional<QPointF> queryHyprlandCursorPos(const QString &socketPath) {
     const ssize_t sent = ::send(fd, sendPtr, sendRemaining, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR)
+        continue;
+      if ((errno == EAGAIN || errno == EWOULDBLOCK) && waitSocket(POLLOUT))
         continue;
       ::close(fd);
       return std::nullopt;
@@ -174,6 +196,8 @@ std::optional<QPointF> queryHyprlandCursorPos(const QString &socketPath) {
         ::recv(fd, buf.data() + total, buf.size() - 1 - total, 0);
     if (n < 0) {
       if (errno == EINTR)
+        continue;
+      if ((errno == EAGAIN || errno == EWOULDBLOCK) && waitSocket(POLLIN))
         continue;
       ::close(fd);
       return std::nullopt;
@@ -1011,6 +1035,9 @@ void DelayedCapturePanel::startPointerPoller() {
             drainEventSocket();
           }
         }
+      } else {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(std::max(1, waitMs)));
       }
     }
   }));
@@ -1064,9 +1091,11 @@ void DelayedCapturePanel::performOverlayRaise() {
     layer_->setActivateOnShow(false);
   }
   if (QWidget *top = window()) {
+    const ScopedKeepDismissSocket keepSocket(top);
     top->hide();
     top->show();
   } else {
+    const ScopedKeepDismissSocket keepSocket(this);
     hide();
     show();
   }
@@ -1243,7 +1272,7 @@ void DelayedCapturePanel::launchWorker() {
     if (runner)
       result.ok = runner(monitor, result.capture, result.error);
     else
-      result.ok = captureMonitorPixels(monitor, result.capture, false,
+      result.ok = captureMonitorPixels(monitor, result.capture, true,
                                        result.error, cancel.get());
     return result;
   }));
@@ -1251,11 +1280,16 @@ void DelayedCapturePanel::launchWorker() {
 
 void DelayedCapturePanel::enterEvent(QEnterEvent *event) {
   if (!released_ && !capturing_) {
+    cursor_ = event->position();
+    const bool overPill = pillRect().contains(cursor_);
     if (layer_)
       layer_->setKeyboardInteractivity(
-          LayerShellQt::Window::KeyboardInteractivityExclusive);
-    setFocus(Qt::OtherFocusReason);
-    cursor_ = event->position();
+          overPill ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                   : LayerShellQt::Window::KeyboardInteractivityNone);
+    if (overPill)
+      setFocus(Qt::OtherFocusReason);
+    else
+      clearFocus();
     const bool overAction = nowButtonRect().contains(cursor_) ||
                             cancelButtonRect().contains(cursor_);
     setCursor(overAction ? Qt::PointingHandCursor : Qt::ArrowCursor);
@@ -1353,6 +1387,15 @@ void DelayedCapturePanel::mouseMoveEvent(QMouseEvent *event) {
   if (released_ || capturing_)
     return;
   cursor_ = event->position();
+  const bool overPill = pillRect().contains(cursor_);
+  if (layer_)
+    layer_->setKeyboardInteractivity(
+        overPill ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                 : LayerShellQt::Window::KeyboardInteractivityNone);
+  if (overPill)
+    setFocus(Qt::OtherFocusReason);
+  else
+    clearFocus();
   const bool overAction =
       nowButtonRect().contains(cursor_) || cancelButtonRect().contains(cursor_);
   setCursor(overAction ? Qt::PointingHandCursor : Qt::ArrowCursor);

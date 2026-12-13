@@ -2,7 +2,9 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
+#include <QVector>
 
 #include <functional>
 
@@ -11,12 +13,15 @@ class QWidget;
 
 /** Nonblocking local AF_UNIX socket server bound while `target` is visible. */
 class DismissSocket final : public QObject {
+  Q_OBJECT
 public:
   DismissSocket(QWidget &target, QString path, std::function<void()> onDismiss,
                 QObject *parent = nullptr);
   ~DismissSocket() override;
 
   void disable();
+  void beginKeepOnHide();
+  void endKeepOnHide();
   [[nodiscard]] bool isListening() const { return fd_ >= 0; }
 
 protected:
@@ -30,14 +35,31 @@ private:
   QString path_;
   std::function<void()> onDismiss_;
   int fd_ = -1;
+  int keepOnHideDepth_ = 0;
   bool disabled_ = false;
   QSocketNotifier *notifier_ = nullptr;
+};
+
+/** Keeps any DismissSocket on `target` bound across an intentional internal
+ *  hide()/show() cycle (e.g. layer re-raise) so concurrent dismiss requests
+ *  are never dropped. */
+class ScopedKeepDismissSocket final {
+public:
+  explicit ScopedKeepDismissSocket(QWidget *target);
+  ~ScopedKeepDismissSocket();
+
+  ScopedKeepDismissSocket(const ScopedKeepDismissSocket &) = delete;
+  ScopedKeepDismissSocket &operator=(const ScopedKeepDismissSocket &) = delete;
+
+private:
+  QVector<QPointer<DismissSocket>> sockets_;
 };
 
 /** Own only in the overlay process, after acquiring the instance lock. The
  * private socket exists while the overlay is shown, never for a normal editor
  * window. Connecting requests the same action as Escape. */
 class OverlayDismissal final : public QObject {
+  Q_OBJECT
 public:
   explicit OverlayDismissal(QWidget &overlay);
   ~OverlayDismissal() override = default;
@@ -52,6 +74,7 @@ private:
  * Listening on toast-close.sock allows a rapid subsequent capture to dismiss
  * the toast before grabbing screen pixels. */
 class ToastDismissal final : public QObject {
+  Q_OBJECT
 public:
   ToastDismissal(QWidget &toast, std::function<void()> onDismiss);
   ~ToastDismissal() override = default;

@@ -50,6 +50,7 @@
 #include <QProcess>
 #include <QPromise>
 #include <QRandomGenerator>
+#include <QSaveFile>
 #include <QScreen>
 #include <QScopeGuard>
 #include <QScrollBar>
@@ -63,6 +64,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -1170,7 +1172,7 @@ CaptureEditor::~CaptureEditor() {
   disconnect(&pinWatcher_, nullptr, this, nullptr);
   disconnect(&clipboardCopyWatcher_, nullptr, this, nullptr);
   storedRegionLoadWatcher_.waitForFinished();
-  storedRegionSaveFuture_.waitForFinished();
+  storedRegionSaves_.waitForFinished();
   finishWatcher_.waitForFinished();
   pinWatcher_.waitForFinished();
   dismissFuture_.waitForFinished();
@@ -4405,20 +4407,30 @@ void CaptureEditor::finish(OutputMode mode) {
           return;
         }
       } else {
-        sendCaptureNotification(mode == OutputMode::Save
-                                    ? QStringLiteral("Screenshot saved")
-                                    : QStringLiteral("Screenshot saved and copied"),
-                                result.saved, log.recentId, launcher);
-        if (notifySavedCaptures() && allowOverlayToast &&
+        const QString englishTitle =
+            mode == OutputMode::Save
+                ? QStringLiteral("Screenshot saved")
+                : QStringLiteral("Screenshot saved and copied");
+        const bool occludedToast =
+            notifySavedCaptures() && allowOverlayToast &&
             (forceOverlayToast ||
-             isNotificationLayerOccluded(captureCopy.monitor.name))) {
+             isNotificationLayerOccluded(captureCopy.monitor.name));
+        const std::function<QString(const QString &)> text =
+            notifySavedCaptures() && !result.saved.isEmpty()
+                ? omarchyText()
+                : std::function<QString(const QString &)>{};
+        sendCaptureNotification(englishTitle, result.saved, log.recentId,
+                                launcher, text);
+        if (occludedToast) {
+          const auto word = [&](const QString &english) {
+            return text ? text(english) : english;
+          };
           result.showOverlayToast = true;
-          result.toastTitle =
-              mode == OutputMode::Save
-                  ? QStringLiteral("Screenshot saved")
-                  : QStringLiteral("Screenshot saved and copied");
+          result.toastTitle = word(englishTitle);
           result.toastSubtitle = formatCaptureSizeSummary(
               image.size(), QFileInfo(result.saved).size());
+          result.toastOpenLabel = word(QStringLiteral("Open"));
+          result.toastEditLabel = word(QStringLiteral("Edit"));
           result.toastRecentId = log.recentId;
           result.toastThumbnail = image.scaled(
               96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -4485,6 +4497,8 @@ void CaptureEditor::presentOverlayToast(const FinishResult &result) {
   OverlayToastPanel::Data data;
   data.title = result.toastTitle;
   data.subtitle = result.toastSubtitle;
+  data.openLabel = result.toastOpenLabel;
+  data.editLabel = result.toastEditLabel;
   data.savedPath = result.saved;
   data.recentId = result.toastRecentId;
   data.thumbnail = result.toastThumbnail;
@@ -4493,6 +4507,8 @@ void CaptureEditor::presentOverlayToast(const FinishResult &result) {
   toastPanel_ = panel;
   connect(panel, &OverlayToastPanel::dismissed, this,
           [this] { endOverlayToast(); });
+  if (stopOverlayDismissal_)
+    std::exchange(stopOverlayDismissal_, {})();
   if (layer_) {
     layer_->setKeyboardInteractivity(
         LayerShellQt::Window::KeyboardInteractivityNone);
@@ -4515,7 +4531,6 @@ void CaptureEditor::endOverlayToast() {
     return;
   OverlayToastPanel *panel = std::exchange(toastPanel_, nullptr);
   panel->stopCountdown();
-  hide();
   close();
   QGuiApplication::sync();
   panel->release();
@@ -4742,6 +4757,10 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     return;
   }
   if (phase_ == Phase::Select) {
+    if (capture_.source.isNull()) {
+      QWidget::keyPressEvent(event);
+      return;
+    }
     if (event->matches(QKeySequence::SelectAll)) {
       selectFullscreen();
       return;
@@ -5119,7 +5138,7 @@ void CaptureEditor::enterEvent(QEnterEvent *event) {
   // The constructor runs before Wayland gives the overlay pointer focus.
   // Entry carries the current local position, without needing a mouse move.
   cursor_ = event->position();
-  if (capturePending_)
+  if (capturePending_ || (phase_ == Phase::Select && capture_.source.isNull()))
     return;
   trackRecentsHover();
   const SelectBarHover barHover = evaluateSelectBarHover(
@@ -5620,7 +5639,7 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
   cursor_ = event->position();
   if (phase_ == Phase::Export)
     return;
-  if (capturePending_)
+  if (capturePending_ || (phase_ == Phase::Select && capture_.source.isNull()))
     return;
   bool smartBarChanged = false;
   if (phase_ == Phase::Select) {
@@ -5974,7 +5993,7 @@ void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
 
 void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (phase_ == Phase::Export || busy_ || capturePending_ || delayedPanel_ ||
-      toastPanel_)
+      toastPanel_ || (phase_ == Phase::Select && capture_.source.isNull()))
     return;
   if (!ocrResultText_.isEmpty())
     dismissOcrOverlay();
@@ -7122,6 +7141,22 @@ void CaptureEditor::toggleAnnotateAfterCapture() {
   update();
 }
 
+namespace {
+QMutex &storedRegionFileMutex() {
+  static QMutex mutex;
+  return mutex;
+}
+
+std::atomic<quint64> &storedRegionLatestSeq() {
+  static std::atomic<quint64> seq{0};
+  return seq;
+}
+} // namespace
+
+void CaptureEditor::finishSavingStoredCaptureRegion() {
+  storedRegionSaves_.waitForFinished();
+}
+
 void CaptureEditor::loadStoredCaptureRegion() {
   pendingRestoreLastRegion_ = false;
   if (!hasLiveScreen())
@@ -7129,11 +7164,14 @@ void CaptureEditor::loadStoredCaptureRegion() {
   const QString monitor = capture_.monitor.name;
   const quint64 generation = ++storedRegionLoadGeneration_;
   storedRegionLoadPendingGeneration_ = generation;
-  QFuture<void> pendingSave = storedRegionSaveFuture_;
+  QList<QFuture<void>> pendingSaves = storedRegionSaves_.futures();
   storedRegionLoadWatcher_.setFuture(
-      QtConcurrent::run([monitor, generation, pendingSave]() mutable {
-        if (pendingSave.isRunning())
-          pendingSave.waitForFinished();
+      QtConcurrent::run([monitor, generation, pendingSaves]() mutable {
+        for (QFuture<void> &save : pendingSaves) {
+          if (save.isRunning())
+            save.waitForFinished();
+        }
+        const QMutexLocker locker(&storedRegionFileMutex());
         StoredRegionLoad loaded;
         loaded.generation = generation;
         const QString path = storedCaptureRegionPath();
@@ -7154,7 +7192,11 @@ void CaptureEditor::applyLoadedStoredRegion() {
   if (loaded.generation != storedRegionLoadGeneration_)
     return;
   storedRegionLoadPendingGeneration_ = 0;
-  if (storedRegionSaveFuture_.isRunning()) {
+  const QList<QFuture<void>> pendingSaves = storedRegionSaves_.futures();
+  const bool saveInFlight = std::any_of(
+      pendingSaves.cbegin(), pendingSaves.cend(),
+      [](const QFuture<void> &save) { return save.isRunning(); });
+  if (saveInFlight) {
     pendingRestoreLastRegion_ = false;
     return;
   }
@@ -7196,16 +7238,27 @@ void CaptureEditor::saveStoredCaptureRegion() {
   storedRegionMonitor_ =
       monitor.isEmpty() ? QStringLiteral("?") : monitor;
   storedRegionSurface_ = surface;
-  storedRegionSaveFuture_ = QtConcurrent::run([monitor, surface, widgetRegion] {
-    static QMutex writeMutex;
-    const QMutexLocker locker(&writeMutex);
-    const QString path = storedCaptureRegionPath();
-    if (path.isEmpty())
-      return;
-    QFile file(path);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-      file.write(formatStoredRegion(monitor, surface, widgetRegion).toUtf8());
-  });
+  const quint64 seq =
+      storedRegionLatestSeq().fetch_add(1, std::memory_order_acq_rel) + 1;
+  storedRegionSaves_.addFuture(
+      QtConcurrent::run([seq, monitor, surface, widgetRegion] {
+        const QMutexLocker locker(&storedRegionFileMutex());
+        if (seq != storedRegionLatestSeq().load(std::memory_order_acquire))
+          return;
+        const QString path = storedCaptureRegionPath();
+        if (path.isEmpty())
+          return;
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+          return;
+        const QByteArray payload =
+            formatStoredRegion(monitor, surface, widgetRegion).toUtf8();
+        if (file.write(payload) != payload.size()) {
+          file.cancelWriting();
+          return;
+        }
+        file.commit();
+      }));
 }
 
 bool CaptureEditor::hasStoredCaptureRegion() const {
@@ -7332,11 +7385,24 @@ void CaptureEditor::startDelayedCapture(const QRectF &region, CaptureMode mode,
           });
   connect(panel, &DelayedCapturePanel::failed, this,
           [this](const QString &error) {
+            const bool restoreSmart = pendingDelayedSmartMode_;
+            const bool restoreWindow = pendingDelayedWindowMode_;
             endDelayedCapture();
+            selection_ = {};
+            smartMode_ = restoreSmart;
+            windowMode_ = restoreWindow;
+            hoveredWindow_ =
+                (smartMode_ || windowMode_) ? hoveredSelectWindowAt(cursor_) : -1;
             setStatus(error.isEmpty()
                           ? QStringLiteral("Delayed capture failed")
                           : QStringLiteral("Delayed capture failed: %1")
                                 .arg(error));
+            if (capture_.source.isNull() && !captureStarted_ &&
+                hasLiveScreen() && !delayedCaptureRunner_) {
+              startCapture(CaptureMode::Region, true);
+              return;
+            }
+            updatePointerCursor();
             update();
           });
   connect(panel, &DelayedCapturePanel::cancelled, this, [this] {
@@ -7381,8 +7447,8 @@ void CaptureEditor::endDelayedCapture() {
 
 QVector<CaptureEditor::ToolbarButton>
 CaptureEditor::selectToolbarButtons() const {
-  if (phase_ != Phase::Select || capturePending_ || dragging_ || recentsOpen_ ||
-      scrollPanel_ || delayedPanel_)
+  if (phase_ != Phase::Select || capturePending_ || capture_.source.isNull() ||
+      dragging_ || recentsOpen_ || scrollPanel_ || delayedPanel_)
     return {};
 
   struct Item {
@@ -7807,6 +7873,7 @@ void CaptureEditor::returnToSelect() {
   viewZoom_ = 1.0;
   viewOffset_ = {};
   selection_ = {};
+  scrollMode_ = false;
   smartMode_ = false;
   windowMode_ = false;
   hoveredWindow_ = -1;
@@ -8102,6 +8169,7 @@ void CaptureEditor::selectFullscreen() {
   pendingRestoreLastRegion_ = false;
   const bool preSmart = smartMode_;
   const bool preWindow = windowMode_;
+  scrollMode_ = false;
   smartMode_ = false;
   windowMode_ = false;
   dragging_ = false;

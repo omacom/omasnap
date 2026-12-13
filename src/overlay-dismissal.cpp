@@ -84,7 +84,7 @@ bool DismissSocket::eventFilter(QObject *watched, QEvent *event) {
   if (!disabled_ && watched == &target_) {
     if (event->type() == QEvent::Show)
       listen();
-    else if (event->type() == QEvent::Hide)
+    else if (event->type() == QEvent::Hide && keepOnHideDepth_ == 0)
       closeSocket();
   }
   return QObject::eventFilter(watched, event);
@@ -146,6 +146,35 @@ void DismissSocket::disable() {
   disabled_ = true;
   target_.removeEventFilter(this);
   closeSocket();
+}
+
+void DismissSocket::beginKeepOnHide() { ++keepOnHideDepth_; }
+
+void DismissSocket::endKeepOnHide() {
+  if (keepOnHideDepth_ > 0)
+    --keepOnHideDepth_;
+  if (keepOnHideDepth_ == 0 && !disabled_ && !target_.isVisible())
+    closeSocket();
+}
+
+ScopedKeepDismissSocket::ScopedKeepDismissSocket(QWidget *target) {
+  if (!target)
+    return;
+  const QList<DismissSocket *> found = target->findChildren<DismissSocket *>();
+  sockets_.reserve(found.size());
+  for (DismissSocket *socket : found) {
+    if (socket) {
+      socket->beginKeepOnHide();
+      sockets_.push_back(socket);
+    }
+  }
+}
+
+ScopedKeepDismissSocket::~ScopedKeepDismissSocket() {
+  for (const QPointer<DismissSocket> &socket : sockets_) {
+    if (socket)
+      socket->endKeepOnHide();
+  }
 }
 
 OverlayDismissal::OverlayDismissal(QWidget &overlay)

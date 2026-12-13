@@ -462,6 +462,10 @@ int main(int argc, char **argv) {
   }
   if (!editingImage)
     static_cast<void>(dismissActiveToast());
+  if (signalNotifier.isQuitRequested()) {
+    instanceLock.unlock();
+    return 0;
+  }
   if (delayedFullscreenOverlay) {
     capture.previewSize = capture.monitor.geometry.size();
     if (capture.previewSize.isEmpty())
@@ -478,6 +482,10 @@ int main(int argc, char **argv) {
                         : "monitor pixels captured");
 
   if (instantFullscreenOutput) {
+    if (signalNotifier.isQuitRequested()) {
+      instanceLock.unlock();
+      return 0;
+    }
     QString outputError;
     const QSize expectedSize(
         qRound(capture.previewSize.width() * capture.monitor.scale),
@@ -488,6 +496,10 @@ int main(int argc, char **argv) {
                               : renderCapture(capture,
                                               QRectF(QPointF(), capture.previewSize), {},
                                               BackgroundStyle::None);
+    if (signalNotifier.isQuitRequested()) {
+      instanceLock.unlock();
+      return 0;
+    }
     if (!quickOutput(output, quickOutputMode, outputError, capture.previewSize)) {
       qCritical().noquote() << outputError;
       return 1;
@@ -555,6 +567,14 @@ int main(int argc, char **argv) {
     // Both rules registered before the window maps, so the compositor
     // floats, centers, and keeps it opaque from the first frame instead of
     // tiling briefly and popping out.
+    if (signalNotifier.isQuitRequested()) {
+      editor.releasePanels();
+      editor.hide();
+      finishSavingStateMarkers();
+      editor.finishSavingStoredCaptureRegion();
+      instanceLock.unlock();
+      return 0;
+    }
     const bool floatingWindow = loadEditorWindowFloating(defaultConfigPath());
     auto *rules = new QFutureWatcher<void>(&editor);
     QObject::connect(rules, &QFutureWatcher<void>::finished, &editor,
@@ -620,12 +640,21 @@ int main(int argc, char **argv) {
                      QStringLiteral("hl.window_rule({ name = \"omasnap-editor-opaque\", "
                                     "match = { class = \"^omasnap$\", title = \"^Screenshot( .+)?$\" }, opacity = 1 })")});
     }));
+    if (signalNotifier.isQuitRequested()) {
+      editor.releasePanels();
+      editor.hide();
+      finishSavingStateMarkers();
+      editor.finishSavingStoredCaptureRegion();
+      instanceLock.unlock();
+      return 0;
+    }
     const int result = application.exec();
     // The closed editor may still be retaining its recent document. A fresh
     // capture must not mistake that background save for an active overlay.
     editor.releasePanels();
     editor.hide();
     finishSavingStateMarkers();
+    editor.finishSavingStoredCaptureRegion();
     instanceLock.unlock();
     return result;
   }
@@ -657,20 +686,26 @@ int main(int argc, char **argv) {
     editor.startPendingFullscreenDelay();
   OverlayDismissal overlayDismissal(editor);
   auto instanceLockReleased = std::make_shared<bool>(false);
+  auto stopOverlayDismissal = [&overlayDismissal]() {
+    overlayDismissal.stop();
+  };
   auto releaseSingleInstance =
-      [&instanceLock, &overlayDismissal, instanceLockReleased]() {
+      [&instanceLock, &overlayDismissal, &editor, instanceLockReleased]() {
         if (*instanceLockReleased)
           return;
         *instanceLockReleased = true;
         overlayDismissal.stop();
         finishSavingStateMarkers();
+        editor.finishSavingStoredCaptureRegion();
         instanceLock.unlock();
       };
+  editor.setStopOverlayDismissalCallback(stopOverlayDismissal);
   editor.setReleaseInstanceLockCallback(releaseSingleInstance);
   startupTimingMark("layer surface configured");
   if (signalNotifier.isQuitRequested()) {
     editor.releasePanels();
     editor.hide();
+    editor.setStopOverlayDismissalCallback({});
     editor.setReleaseInstanceLockCallback({});
     releaseSingleInstance();
     return 0;
@@ -683,6 +718,7 @@ int main(int argc, char **argv) {
   const int result = application.exec();
   editor.releasePanels();
   editor.hide();
+  editor.setStopOverlayDismissalCallback({});
   editor.setReleaseInstanceLockCallback({});
   releaseSingleInstance();
   return result;

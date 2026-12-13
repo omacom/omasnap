@@ -182,22 +182,51 @@ QRectF OverlayToastPanel::closeButtonRect() const {
                 kCloseButtonSize);
 }
 
-QRectF OverlayToastPanel::openButtonRect() const {
-  const QRectF edit = editButtonRect();
-  return QRectF(edit.left() - kActionButtonGap - edit.width(), edit.top(),
-                edit.width(), edit.height());
+QString OverlayToastPanel::openLabel() const {
+  return data_.openLabel.isEmpty() ? QStringLiteral("Open") : data_.openLabel;
 }
 
-QRectF OverlayToastPanel::editButtonRect() const {
+QString OverlayToastPanel::editLabel() const {
+  return data_.editLabel.isEmpty() ? QStringLiteral("Edit") : data_.editLabel;
+}
+
+QPair<QRectF, QRectF> OverlayToastPanel::actionButtonRects() const {
   const QRectF card = cardRect();
   const qreal availW = std::max(
       40.0, card.width() - 2.0 * kCardPadX - kThumbSize - kThumbGap);
-  const qreal btnW = std::min(
-      88.0, std::max(28.0, (availW - kActionButtonGap) / 2.0));
+  const QString openText = openLabel();
+  const QString editText = editLabel();
+  const qreal desiredOpenW = std::clamp(
+      std::ceil(QFontMetricsF(chromeFont(11, false)).horizontalAdvance(openText)) +
+          24.0,
+      64.0, 140.0);
+  const qreal desiredEditW = std::clamp(
+      std::ceil(QFontMetricsF(chromeFont(11, true)).horizontalAdvance(editText)) +
+          24.0,
+      64.0, 140.0);
+  const qreal maxCombined = std::max(56.0, availW - kActionButtonGap);
+  qreal openW = desiredOpenW;
+  qreal editW = desiredEditW;
+  if (openW + editW > maxCombined) {
+    const qreal scale = maxCombined / (openW + editW);
+    openW = std::max(28.0, std::floor(openW * scale));
+    editW = std::max(28.0, maxCombined - openW);
+  }
   const qreal btnY =
       card.bottom() - kProgressBarHeight - 10.0 - kActionButtonHeight;
-  return QRectF(card.right() - kCardPadX - btnW, btnY, btnW,
-                kActionButtonHeight);
+  const QRectF editRect(card.right() - kCardPadX - editW, btnY, editW,
+                        kActionButtonHeight);
+  const QRectF openRect(editRect.left() - kActionButtonGap - openW, btnY, openW,
+                        kActionButtonHeight);
+  return {openRect, editRect};
+}
+
+QRectF OverlayToastPanel::openButtonRect() const {
+  return actionButtonRects().first;
+}
+
+QRectF OverlayToastPanel::editButtonRect() const {
+  return actionButtonRects().second;
 }
 
 qreal OverlayToastPanel::progressRemaining() const {
@@ -479,14 +508,21 @@ void OverlayToastPanel::paintEvent(QPaintEvent *event) {
     painter.setPen(QPen(borderBrush, 1.0));
     painter.setBrush(fill);
     painter.drawRoundedRect(buttonRect, 7.0, 7.0);
-    painter.setFont(chromeFont(11, emphasize));
+    const QFont btnFont = chromeFont(11, emphasize);
+    painter.setFont(btnFont);
     painter.setPen(emphasize ? theme.foreground
                              : (hovered ? theme.buttonHoverText
                                         : theme.buttonText));
-    painter.drawText(buttonRect, Qt::AlignCenter, label);
+    const QString text =
+        label == QStringLiteral("×")
+            ? label
+            : QFontMetricsF(btnFont).elidedText(
+                  label, Qt::ElideRight,
+                  std::max<qreal>(0.0, buttonRect.width() - 10.0));
+    painter.drawText(buttonRect, Qt::AlignCenter, text);
   };
 
   drawButton(closeRect, QStringLiteral("×"), false);
-  drawButton(openRect, QStringLiteral("Open"), false);
-  drawButton(editRect, QStringLiteral("Edit"), true);
+  drawButton(openRect, openLabel(), false);
+  drawButton(editRect, editLabel(), true);
 }

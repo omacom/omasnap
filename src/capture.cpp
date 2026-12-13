@@ -2887,8 +2887,8 @@ constexpr std::array<std::pair<const char *, const char *>, 4> kOmarchyText{{
     {"Edit", "capture.screenshotEdit"},
 }};
 
-/// Looks up the toast's wording with omarchy-i18n, all at once. English
-/// stays wherever a lookup fails or Omarchy has no entry and echoes the key.
+} // namespace
+
 std::function<QString(const QString &)> omarchyText() {
   std::array<QProcess, kOmarchyText.size()> lookups;
   for (std::size_t index = 0; index < kOmarchyText.size(); ++index)
@@ -2909,8 +2909,6 @@ std::function<QString(const QString &)> omarchyText() {
   }
   return [words](const QString &english) { return words.value(english, english); };
 }
-
-} // namespace
 
 QStringList captureNotificationArguments(
     const QString &message, const QString &imagePath, const QString &recentId,
@@ -2964,12 +2962,14 @@ QStringList captureNotificationArguments(
 
 void sendCaptureNotification(
     const QString &message, const QString &imagePath, const QString &recentId,
-    const std::function<bool(const QString &, const QStringList &)> &launcher) {
+    const std::function<bool(const QString &, const QStringList &)> &launcher,
+    const std::function<QString(const QString &)> &text) {
   const QString program = QStringLiteral("omarchy-notification-send");
   const bool toast = notifySavedCaptures() && !imagePath.isEmpty();
-  const QStringList arguments = captureNotificationArguments(
-      message, imagePath, recentId, toast,
-      toast ? omarchyText() : std::function<QString(const QString &)>{});
+  const auto lookup = toast ? (text ? text : omarchyText())
+                            : std::function<QString(const QString &)>{};
+  const QStringList arguments =
+      captureNotificationArguments(message, imagePath, recentId, toast, lookup);
   if (!(launcher ? launcher(program, arguments)
                  : QProcess::startDetached(program, arguments)))
     qWarning("Could not start %s", qPrintable(program));

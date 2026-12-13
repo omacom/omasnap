@@ -9,6 +9,7 @@
 #include "stroke-smoothing.hpp"
 
 #include <QElapsedTimer>
+#include <QFutureSynchronizer>
 #include <QFutureWatcher>
 #include <QPlainTextEdit>
 #include <QPixmap>
@@ -248,6 +249,8 @@ private:
     bool showOverlayToast = false;
     QString toastTitle;
     QString toastSubtitle;
+    QString toastOpenLabel;
+    QString toastEditLabel;
     QString toastRecentId;
     QImage toastThumbnail;
   };
@@ -370,11 +373,19 @@ public:
   void startPendingFullscreenDelay();
   /// Releases active scroll/delayed/toast child panels without re-enabling focus.
   void releasePanels();
+  /// Registers a guarded once-only callback invoked to stop OverlayDismissal
+  /// before re-mapping the surface for an occlusion toast.
+  void setStopOverlayDismissalCallback(std::function<void()> callback) {
+    stopOverlayDismissal_ = std::move(callback);
+  }
   /// Registers a guarded once-only callback invoked before entering the
   /// occlusion toast state to release the single-instance lock early.
   void setReleaseInstanceLockCallback(std::function<void()> callback) {
     releaseInstanceLock_ = std::move(callback);
   }
+  /// Drains pending asynchronous `capture-region` writes before unlocking the
+  /// single-instance lock so a rapid follow-up capture reads the latest region.
+  void finishSavingStoredCaptureRegion();
   void setForceOverlayToastForTest(bool force) {
     forceOverlayToastForTest_ = force;
   }
@@ -1069,6 +1080,7 @@ private:
   DelayedCapturePanel *delayedPanel_ = nullptr;
   OverlayToastPanel *toastPanel_ = nullptr;
   bool forceOverlayToastForTest_ = false;
+  std::function<void()> stopOverlayDismissal_;
   std::function<void()> releaseInstanceLock_;
   int captureDelaySeconds_ = 0;
   QRectF pendingDelayedRegion_;
@@ -1089,7 +1101,7 @@ private:
   QString storedRegionMonitor_;
   QSize storedRegionSurface_;
   QFutureWatcher<StoredRegionLoad> storedRegionLoadWatcher_;
-  QFuture<void> storedRegionSaveFuture_;
+  QFutureSynchronizer<void> storedRegionSaves_;
   quint64 storedRegionLoadGeneration_ = 0;
   quint64 storedRegionLoadPendingGeneration_ = 0;
   bool pendingRestoreLastRegion_ = false;

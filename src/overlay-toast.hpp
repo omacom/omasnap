@@ -37,6 +37,8 @@ public:
   struct Data {
     QString title;
     QString subtitle;
+    QString openLabel;
+    QString editLabel;
     QString savedPath;
     QString recentId;
     QImage thumbnail;
@@ -69,6 +71,8 @@ public:
   }
   [[nodiscard]] QString titleForTest() const { return data_.title; }
   [[nodiscard]] QString subtitleForTest() const { return data_.subtitle; }
+  [[nodiscard]] QString openLabelForTest() const { return openLabel(); }
+  [[nodiscard]] QString editLabelForTest() const { return editLabel(); }
   [[nodiscard]] bool hoveredForTest() const { return hovered_; }
   [[nodiscard]] qreal progressRemainingForTest() const {
     return progressRemaining();
@@ -92,6 +96,9 @@ private:
   [[nodiscard]] QRectF cardRect() const;
   [[nodiscard]] QRect cardDirtyRect() const;
   [[nodiscard]] QRectF thumbnailRect() const;
+  [[nodiscard]] QString openLabel() const;
+  [[nodiscard]] QString editLabel() const;
+  [[nodiscard]] QPair<QRectF, QRectF> actionButtonRects() const;
   [[nodiscard]] QRectF closeButtonRect() const;
   [[nodiscard]] QRectF openButtonRect() const;
   [[nodiscard]] QRectF editButtonRect() const;

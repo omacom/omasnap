@@ -507,6 +507,10 @@ captureNotificationArguments(
     const QString &message, const QString &imagePath = {},
     const QString &recentId = {}, bool actions = false,
     const std::function<QString(const QString &)> &text = {});
+/** Looks up the --notify toast wording with `omarchy-i18n`, falling back to
+ *  English when a lookup fails or Omarchy echoes the key. Runs blocking
+ *  subprocesses: call only on a worker thread. */
+[[nodiscard]] std::function<QString(const QString &)> omarchyText();
 /** Starts omarchy-notification-send through the launcher when one is given,
  *  with Open and Edit buttons under --notify, worded in Omarchy's language.
  *  Reading the saved image's size and looking up that wording start
@@ -515,4 +519,5 @@ captureNotificationArguments(
 void sendCaptureNotification(
     const QString &message, const QString &imagePath = {},
     const QString &recentId = {},
-    const std::function<bool(const QString &, const QStringList &)> &launcher = {});
+    const std::function<bool(const QString &, const QStringList &)> &launcher = {},
+    const std::function<QString(const QString &)> &text = {});
