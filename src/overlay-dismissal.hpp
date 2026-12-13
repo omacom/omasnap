@@ -63,7 +63,7 @@ private:
   DismissSocket socket_;
 };
 
-/** Nonblocking local IPC. False means no overlay accepted the close request. */
+/** Nonblocking local IPC. False means no overlay or toast accepted the close request. */
 [[nodiscard]] bool dismissActiveOverlay();
 
 /** Signals any active overlay toast to close immediately and waits up to

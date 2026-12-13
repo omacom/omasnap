@@ -18,6 +18,7 @@
 
 class QEnterEvent;
 class QEvent;
+class QKeyEvent;
 class QMouseEvent;
 class QPaintEvent;
 class QResizeEvent;
@@ -79,6 +80,7 @@ signals:
 
 protected:
   void enterEvent(QEnterEvent *event) override;
+  void keyPressEvent(QKeyEvent *event) override;
   void leaveEvent(QEvent *event) override;
   void mouseMoveEvent(QMouseEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;

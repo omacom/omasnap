@@ -163,7 +163,8 @@ ToastDismissal::ToastDismissal(QWidget &toast, std::function<void()> onDismiss)
       socket_(toast, toastSocketPath(), std::move(onDismiss), this) {}
 
 bool dismissActiveOverlay() {
-  return connectDismissSocket(overlaySocketPath());
+  return connectDismissSocket(overlaySocketPath()) ||
+         connectDismissSocket(toastSocketPath());
 }
 
 bool dismissActiveToast(int waitMs) {

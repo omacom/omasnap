@@ -1154,9 +1154,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     loadRecents();
     startupTimingMark("recent shelf load dispatched");
   }
-  if (hasLiveScreen() &&
-      (quickOutputMode_ == QuickOutputMode::None ||
-       quickOutputMode_ == QuickOutputMode::CopyAndPreview))
+  if (hasLiveScreen())
     loadStoredCaptureRegion();
   updatePointerCursor();
 }
@@ -4469,8 +4467,6 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
 }
 
 void CaptureEditor::presentOverlayToast(const FinishResult &result) {
-  if (releaseInstanceLock_)
-    std::exchange(releaseInstanceLock_, {})();
   if (shortcutGuide_)
     shortcutGuide_->hide();
   if (textEditor_) {
@@ -4505,9 +4501,13 @@ void CaptureEditor::presentOverlayToast(const FinishResult &result) {
   if (isVisible()) {
     hide();
     show();
+  } else {
+    show();
   }
   panel->present();
   update();
+  if (releaseInstanceLock_)
+    std::exchange(releaseInstanceLock_, {})();
 }
 
 void CaptureEditor::endOverlayToast() {
@@ -4515,7 +4515,9 @@ void CaptureEditor::endOverlayToast() {
     return;
   OverlayToastPanel *panel = std::exchange(toastPanel_, nullptr);
   panel->stopCountdown();
+  hide();
   close();
+  QGuiApplication::sync();
   panel->release();
   panel->deleteLater();
 }

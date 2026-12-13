@@ -15,6 +15,7 @@
 #include <QEvent>
 #include <QFileInfo>
 #include <QFontMetricsF>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -48,6 +49,7 @@ OverlayToastPanel::OverlayToastPanel(Data data, LayerShellQt::Window *layer,
                                      QWidget *parent)
     : QWidget(parent), data_(std::move(data)), layer_(layer) {
   setMouseTracking(true);
+  setFocusPolicy(Qt::StrongFocus);
   setAttribute(Qt::WA_TranslucentBackground);
   if (parent)
     setGeometry(parent->rect());
@@ -104,6 +106,11 @@ void OverlayToastPanel::stopCountdown() {
 
 void OverlayToastPanel::release() {
   dismissed_ = true;
+  hovered_ = false;
+  clearFocus();
+  if (layer_)
+    layer_->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityNone);
   stopCountdown();
   if (toastDismissal_)
     toastDismissal_->stop();
@@ -219,12 +226,20 @@ void OverlayToastPanel::setHovered(bool hovered) {
     return;
   hovered_ = hovered;
   if (hovered_) {
+    if (layer_)
+      layer_->setKeyboardInteractivity(
+          LayerShellQt::Window::KeyboardInteractivityExclusive);
+    setFocus(Qt::OtherFocusReason);
     const qint64 elapsed =
         activeClock_.isValid() ? std::max<qint64>(0, activeClock_.elapsed()) : 0;
     remainingMs_ = std::max<qint64>(0, remainingMs_ - elapsed);
     expiryTimer_.stop();
     animTimer_.stop();
   } else {
+    clearFocus();
+    if (layer_)
+      layer_->setKeyboardInteractivity(
+          LayerShellQt::Window::KeyboardInteractivityNone);
     if (remainingMs_ <= 0) {
       dismiss();
       return;
@@ -280,6 +295,20 @@ void OverlayToastPanel::enterEvent(QEnterEvent *event) {
     update(cardDirtyRect());
   }
   QWidget::enterEvent(event);
+}
+
+void OverlayToastPanel::keyPressEvent(QKeyEvent *event) {
+  if (active_ && !dismissed_) {
+    const bool dismissKey =
+        event->key() == Qt::Key_Escape ||
+        (event->key() == Qt::Key_W && event->modifiers() == Qt::MetaModifier);
+    if (dismissKey) {
+      dismiss();
+      event->accept();
+      return;
+    }
+  }
+  QWidget::keyPressEvent(event);
 }
 
 void OverlayToastPanel::leaveEvent(QEvent *event) {

@@ -10,6 +10,8 @@
 #include "overlay-toast.hpp"
 #include "pin-file.hpp"
 
+#include <LayerShellQt/Window>
+
 #include <QApplication>
 #include <QBackingStore>
 #include <QColor>
@@ -2595,6 +2597,8 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
 
   const QString toastSockPath =
       QDir(secureRuntimeDirectory()).filePath(QStringLiteral("toast-close.sock"));
+  const QString overlaySockPath =
+      QDir(secureRuntimeDirectory()).filePath(QStringLiteral("overlay-close.sock"));
   const QColor captureGreen(QStringLiteral("#22aa44"));
 
   struct LaunchCall {
@@ -2604,19 +2608,42 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
   const auto runCaptureToToast = [&](QuickOutputMode mode,
                                      QList<LaunchCall> &launches,
                                      int &lockReleaseCount,
-                                     std::unique_ptr<CaptureEditor> &outEditor) -> bool {
+                                     std::unique_ptr<CaptureEditor> &outEditor,
+                                     bool *outToastLiveAtRelease = nullptr,
+                                     LayerShellQt::Window **outLayer = nullptr) -> bool {
     outEditor = std::make_unique<CaptureEditor>(
         makeSolidCapture(captureGreen), CaptureEditor::CaptureMode::Region,
         mode);
     outEditor->setSuppressSnapshots(true);
     outEditor->setForceOverlayToastForTest(true);
-    outEditor->setReleaseInstanceLockCallback([&] { ++lockReleaseCount; });
     outEditor->setProcessLauncherForTest(
         [&](const QString &program, const QStringList &args) {
           launches.push_back({program, args});
           return true;
         });
     outEditor->resize(960, 640);
+    static_cast<void>(outEditor->winId());
+    LayerShellQt::Window *layer =
+        LayerShellQt::Window::get(outEditor->windowHandle());
+    if (!layer) {
+      error = QStringLiteral("Could not obtain LayerShellQt window for toast test");
+      return false;
+    }
+    layer->setKeyboardInteractivity(
+        LayerShellQt::Window::KeyboardInteractivityExclusive);
+    outEditor->setLayerWindow(layer);
+    if (outLayer)
+      *outLayer = layer;
+    outEditor->setReleaseInstanceLockCallback([&, layer] {
+      ++lockReleaseCount;
+      if (outToastLiveAtRelease) {
+        *outToastLiveAtRelease =
+            outEditor->toastPanelActiveForTest() && outEditor->isVisible() &&
+            QFileInfo::exists(toastSockPath) &&
+            layer->keyboardInteractivity() ==
+                LayerShellQt::Window::KeyboardInteractivityNone;
+      }
+    });
     outEditor->show();
     if (!QTest::qWaitForWindowExposed(outEditor.get())) {
       error = QStringLiteral("Toast test editor was never exposed");
@@ -2637,19 +2664,29 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     return true;
   };
 
-  // 1. Both (save + copy): lock released, notification still fired, card layout,
-  //    click-through mask outside cardRect, hover pause, and × close.
+  // 1. Both (save + copy): lock released AFTER toast + socket live, notification
+  //    still fired, card layout, click-through mask, hover keyboard grab + pause,
+  //    and × close.
   {
     QList<LaunchCall> launches;
     int lockReleaseCount = 0;
+    bool toastLiveAtRelease = false;
+    LayerShellQt::Window *layer = nullptr;
     std::unique_ptr<CaptureEditor> editor;
     if (!runCaptureToToast(QuickOutputMode::Both, launches, lockReleaseCount,
-                           editor))
+                           editor, &toastLiveAtRelease, &layer))
       return false;
 
-    if (lockReleaseCount != 1) {
-      error = QStringLiteral("Expected instanceLock callback once, got %1")
-                  .arg(lockReleaseCount);
+    if (lockReleaseCount != 1 || !toastLiveAtRelease) {
+      error = QStringLiteral(
+                  "Expected lock release once after toast/socket live (count=%1, live=%2)")
+                  .arg(lockReleaseCount)
+                  .arg(toastLiveAtRelease);
+      return false;
+    }
+    if (layer->keyboardInteractivity() !=
+        LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral("Unhovered toast did not release keyboard grab");
       return false;
     }
     const bool sentNotif = std::any_of(
@@ -2710,8 +2747,11 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     QEnterEvent enter(cardCenter, cardCenter, toast->mapToGlobal(cardCenter));
     QCoreApplication::sendEvent(toast, &enter);
     application.processEvents();
-    if (!toast->hoveredForTest()) {
-      error = QStringLiteral("enterEvent on card did not mark toast hovered");
+    if (!toast->hoveredForTest() ||
+        layer->keyboardInteractivity() !=
+            LayerShellQt::Window::KeyboardInteractivityExclusive) {
+      error = QStringLiteral(
+          "enterEvent on card did not mark toast hovered / enable Exclusive focus");
       return false;
     }
     const qreal pausedAt = toast->progressRemainingForTest();
@@ -2725,8 +2765,11 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     QEvent leave(QEvent::Leave);
     QCoreApplication::sendEvent(toast, &leave);
     application.processEvents();
-    if (toast->hoveredForTest()) {
-      error = QStringLiteral("leaveEvent did not unpause toast");
+    if (toast->hoveredForTest() ||
+        layer->keyboardInteractivity() !=
+            LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral(
+          "leaveEvent did not unpause toast / restore KeyboardInteractivityNone");
       return false;
     }
     QTest::qWait(140);
@@ -2837,24 +2880,60 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
     }
   }
 
-  // 4. Esc and Super+W dismiss an active toast (even though phase_ == Export).
+  // 4. Hovered toast accepts Esc / Super+W directly, and focused-pin Super+W
+  //    dismissActiveOverlay() also dismisses an active toast when overlay-close.sock
+  //    is absent.
   for (const bool superW : {false, true}) {
+    QList<LaunchCall> launches;
+    int lockReleaseCount = 0;
+    LayerShellQt::Window *layer = nullptr;
+    std::unique_ptr<CaptureEditor> editor;
+    if (!runCaptureToToast(QuickOutputMode::Save, launches, lockReleaseCount,
+                           editor, nullptr, &layer))
+      return false;
+    OverlayToastPanel *toast = editor->toastPanelForTest();
+    const QPointF cardCenter = toast->cardRectForTest().center();
+    QEnterEvent enter(cardCenter, cardCenter, toast->mapToGlobal(cardCenter));
+    QCoreApplication::sendEvent(toast, &enter);
+    application.processEvents();
+    if (layer->keyboardInteractivity() !=
+        LayerShellQt::Window::KeyboardInteractivityExclusive) {
+      error = QStringLiteral("Hovering toast did not grant Exclusive keyboard input");
+      return false;
+    }
+    if (superW)
+      QTest::keyClick(toast, Qt::Key_W, Qt::MetaModifier);
+    else
+      QTest::keyClick(toast, Qt::Key_Escape);
+    application.processEvents();
+    if (editor->toastPanelActiveForTest() || editor->isVisible() ||
+        QFileInfo::exists(toastSockPath) ||
+        layer->keyboardInteractivity() !=
+            LayerShellQt::Window::KeyboardInteractivityNone) {
+      error = QStringLiteral("%1 did not cleanly dismiss active toast")
+                  .arg(superW ? QStringLiteral("Super+W")
+                              : QStringLiteral("Esc"));
+      return false;
+    }
+  }
+  {
     QList<LaunchCall> launches;
     int lockReleaseCount = 0;
     std::unique_ptr<CaptureEditor> editor;
     if (!runCaptureToToast(QuickOutputMode::Save, launches, lockReleaseCount,
                            editor))
       return false;
-    if (superW)
-      QTest::keyClick(editor.get(), Qt::Key_W, Qt::MetaModifier);
-    else
-      QTest::keyClick(editor.get(), Qt::Key_Escape);
+    QFile::remove(overlaySockPath);
+    if (!dismissActiveOverlay()) {
+      error = QStringLiteral(
+          "dismissActiveOverlay() returned false while OverlayToastPanel was active");
+      return false;
+    }
     application.processEvents();
     if (editor->toastPanelActiveForTest() || editor->isVisible() ||
         QFileInfo::exists(toastSockPath)) {
-      error = QStringLiteral("%1 did not cleanly dismiss active toast")
-                  .arg(superW ? QStringLiteral("Super+W")
-                              : QStringLiteral("Esc"));
+      error = QStringLiteral(
+          "dismissActiveOverlay() did not dismiss active OverlayToastPanel");
       return false;
     }
   }
@@ -3010,6 +3089,178 @@ bool runOccludedNotifyToastFlowChecks(QApplication &application,
 
   return true;
 }
+
+bool runQuickOutputLastRegionChecks(QApplication &application, QString &error) {
+  QTemporaryDir tempRoot;
+  if (!tempRoot.isValid()) {
+    error = QStringLiteral("Could not create quick-output Last runtime dir");
+    return false;
+  }
+  const QString runtimeDir = tempRoot.filePath(QStringLiteral("runtime"));
+  const QString configDir = tempRoot.filePath(QStringLiteral("config"));
+  const QString stateDir = tempRoot.filePath(QStringLiteral("state"));
+  const QString binDir = tempRoot.filePath(QStringLiteral("bin"));
+  const QString savedDir = tempRoot.filePath(QStringLiteral("saved"));
+  const QString clipboardFile =
+      tempRoot.filePath(QStringLiteral("quick-clipboard.png"));
+  QDir().mkpath(runtimeDir);
+  QDir().mkpath(configDir);
+  QDir().mkpath(stateDir);
+  QDir().mkpath(binDir);
+  QDir().mkpath(savedDir);
+  QFile::setPermissions(runtimeDir, QFileDevice::ReadOwner |
+                                        QFileDevice::WriteOwner |
+                                        QFileDevice::ExeOwner);
+  if (!writeExecutable(
+          QDir(binDir).filePath(QStringLiteral("wl-copy")),
+          QByteArrayLiteral("#!/bin/sh\ncat > \"$OMASNAP_TEST_CLIPBOARD\"\n")) ||
+      !writeExecutable(
+          QDir(binDir).filePath(QStringLiteral("wl-paste")),
+          QByteArrayLiteral("#!/bin/sh\ncat \"$OMASNAP_TEST_CLIPBOARD\"\n")) ||
+      !writeExecutable(
+          QDir(binDir).filePath(QStringLiteral("omarchy-notification-send")),
+          QByteArrayLiteral("#!/bin/sh\nexit 0\n"))) {
+    error = QStringLiteral("Could not create quick-output Last mock tools");
+    return false;
+  }
+
+  const QByteArray oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+  const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+  const QByteArray oldState = qgetenv("XDG_STATE_HOME");
+  const QByteArray oldSaveDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  const QByteArray oldPath = qgetenv("PATH");
+  const QByteArray oldClip = qgetenv("OMASNAP_TEST_CLIPBOARD");
+  const auto restoreEnv = qScopeGuard([&] {
+    oldRuntime.isNull() ? qunsetenv("XDG_RUNTIME_DIR")
+                        : qputenv("XDG_RUNTIME_DIR", oldRuntime);
+    oldConfig.isNull() ? qunsetenv("XDG_CONFIG_HOME")
+                       : qputenv("XDG_CONFIG_HOME", oldConfig);
+    oldState.isNull() ? qunsetenv("XDG_STATE_HOME")
+                      : qputenv("XDG_STATE_HOME", oldState);
+    oldSaveDir.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
+                        : qputenv("OMASNAP_SCREENSHOT_DIR", oldSaveDir);
+    qputenv("PATH", oldPath);
+    oldClip.isNull() ? qunsetenv("OMASNAP_TEST_CLIPBOARD")
+                     : qputenv("OMASNAP_TEST_CLIPBOARD", oldClip);
+  });
+  qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeDir));
+  qputenv("XDG_CONFIG_HOME", QFile::encodeName(configDir));
+  qputenv("XDG_STATE_HOME", QFile::encodeName(stateDir));
+  qputenv("OMASNAP_SCREENSHOT_DIR", QFile::encodeName(savedDir));
+  qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
+  qputenv("OMASNAP_TEST_CLIPBOARD", QFile::encodeName(clipboardFile));
+
+  const QColor initialGreen(QStringLiteral("#228844"));
+  const QRect targetRegion(100, 110, 220, 160);
+  if (!writeStoredRegionFile(QStringLiteral("eDP-1"), {960, 640},
+                             targetRegion)) {
+    error = QStringLiteral("Could not seed quick-output capture-region file");
+    return false;
+  }
+
+  struct ModeCase {
+    QuickOutputMode mode;
+    bool immediatePending;
+    bool expectsClipboard;
+    bool expectsSavedNotification;
+    QString label;
+  };
+  const QList<ModeCase> cases = {
+      {QuickOutputMode::Copy, false, true, false,
+       QStringLiteral("QuickOutputMode::Copy (loaded)")},
+      {QuickOutputMode::Save, true, false, true,
+       QStringLiteral("QuickOutputMode::Save (pending)")},
+      {QuickOutputMode::Both, false, true, true,
+       QStringLiteral("QuickOutputMode::Both (loaded)")},
+  };
+
+  for (const ModeCase &tc : cases) {
+    QFile::remove(clipboardFile);
+    bool notified = false;
+    QString savedPath;
+    CaptureEditor editor(makeSolidCapture(initialGreen),
+                         CaptureEditor::CaptureMode::Region, tc.mode);
+    editor.setSuppressSnapshots(true);
+    editor.setProcessLauncherForTest(
+        [&](const QString &program, const QStringList &args) {
+          if (program == QLatin1String("omarchy-notification-send") &&
+              !args.isEmpty()) {
+            notified = true;
+            const qsizetype imageIdx = args.indexOf(QStringLiteral("--image"));
+            if (imageIdx >= 0 && imageIdx + 1 < args.size())
+              savedPath = args.at(imageIdx + 1);
+          }
+          return true;
+        });
+    editor.resize(960, 640);
+    editor.show();
+    if (!QTest::qWaitForWindowExposed(&editor)) {
+      error = QStringLiteral("%1 editor was never exposed").arg(tc.label);
+      return false;
+    }
+
+    if (!tc.immediatePending) {
+      if (!waitUntil(
+              application,
+              [&] {
+                return !editor
+                            .selectToolbarButtonRectForTest(
+                                QStringLiteral("select-last"))
+                            .isEmpty();
+              },
+              1500)) {
+        error = QStringLiteral("%1 did not load select-last button").arg(tc.label);
+        return false;
+      }
+      const QPoint lastCenter =
+          editor.selectToolbarButtonRectForTest(QStringLiteral("select-last"))
+              .center()
+              .toPoint();
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, lastCenter);
+    } else {
+      QTest::keyClick(&editor, Qt::Key_R);
+    }
+
+    if (!waitUntil(
+            application,
+            [&] {
+              return tc.expectsSavedNotification
+                         ? notified
+                         : !editor.isVisible() &&
+                               QFileInfo::exists(clipboardFile);
+            },
+            2500)) {
+      error = QStringLiteral("%1 did not restore Last region and output")
+                  .arg(tc.label);
+      return false;
+    }
+    editor.waitForExport();
+    if (editor.currentSelection().toRect() != targetRegion) {
+      error = QStringLiteral("%1 restored wrong selection %2,%3 %4x%5")
+                  .arg(tc.label)
+                  .arg(editor.currentSelection().x())
+                  .arg(editor.currentSelection().y())
+                  .arg(editor.currentSelection().width())
+                  .arg(editor.currentSelection().height());
+      return false;
+    }
+    if (tc.expectsClipboard &&
+        QImage(clipboardFile).size() != targetRegion.size()) {
+      error = QStringLiteral("%1 did not copy restored region size")
+                  .arg(tc.label);
+      return false;
+    }
+    if (tc.expectsSavedNotification &&
+        (savedPath.isEmpty() || !QFileInfo::exists(savedPath))) {
+      error = QStringLiteral("%1 did not save restored region PNG")
+                  .arg(tc.label);
+      return false;
+    }
+    editor.close();
+  }
+
+  return true;
+}
 } // namespace
 
 bool runDelayedCaptureSmoke(QApplication &application, QString &error) {
@@ -3042,6 +3293,8 @@ bool runDelayedCaptureSmoke(QApplication &application, QString &error) {
   if (!runDelayedPanelOpenLayerRaiseChecks(application, error))
     return false;
   if (!runOccludedNotifyToastFlowChecks(application, error))
+    return false;
+  if (!runQuickOutputLastRegionChecks(application, error))
     return false;
   return true;
 }
