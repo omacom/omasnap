@@ -128,6 +128,8 @@ file(GLOB omasnap_test_sources CONFIGURE_DEPENDS tests/*.cpp tests/*.hpp)
 add_executable(omasnap_tests ${omasnap_test_sources})
 target_link_libraries(omasnap_tests PRIVATE omasnap_core Qt6::Test)
 target_precompile_headers(omasnap_tests REUSE_FROM omasnap_core)
+# The display check runs the real omasnap binary beside the tests.
+add_dependencies(omasnap_tests omasnap)
 add_test(NAME omasnap_tests COMMAND omasnap_tests)
 set_tests_properties(omasnap_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
