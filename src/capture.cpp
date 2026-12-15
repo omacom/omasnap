@@ -2883,6 +2883,9 @@ void sendCaptureNotification(
 
 void describeFileCapture(CaptureData &capture, QImage image,
                          const OperationLog &log) {
+  // Qt can infer a DPR from an @2x filename. Document scale comes from
+  // the operation log or PNG tag, so paint the source in native pixels.
+  image.setDevicePixelRatio(1.0);
   capture = CaptureData();
   capture.previewSize = image.size();
   capture.monitor.scale = 1.0;

@@ -367,7 +367,7 @@ int main(int argc, char **argv) {
       // are in memory. Ordinary user files are excluded by the helper.
       removeEditorHandoff(localFile, parser.value(QStringLiteral("handoff-token")));
     }
-    describeFileCapture(capture, image, restoredLog);
+    describeFileCapture(capture, std::move(image), restoredLog);
     capture.monitor.name = parser.value(QStringLiteral("handoff-monitor"));
     // Without a handoff, open where the user is, like a capture does: a
     // toast's Edit is clicked on the focused monitor, not the primary one.
@@ -382,8 +382,8 @@ int main(int argc, char **argv) {
     captureMode = CaptureEditor::CaptureMode::File;
     qInfo().noquote() << QStringLiteral("Opened %1 for annotation (%2x%3)")
                              .arg(inputName)
-                             .arg(image.width())
-                             .arg(image.height());
+                             .arg(capture.source.width())
+                             .arg(capture.source.height());
   } else if (!probeFocusedMonitor(capture.monitor, error)) {
     qCritical().noquote() << error;
     sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
