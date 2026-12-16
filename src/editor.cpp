@@ -7487,7 +7487,9 @@ void CaptureEditor::paintEdit(QPainter &painter) {
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
                                     selection_, QSizeF(targetSize));
-    captureShape_ = captureImageShape(redactionLayerCache_, selection_.size());
+    captureShape_ = captureIsCard(capture_, selection_)
+                        ? QImage()
+                        : captureImageShape(redactionLayerCache_, selection_.size());
   }
 
   // A see-through picture is no card: it casts its own shape's shadow on a
