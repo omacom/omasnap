@@ -378,9 +378,16 @@ inline constexpr qreal kCaptureImageRadius = 14.0;
 void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
                             BackgroundStyle backgroundStyle,
                             const QImage &customBackdrop = {});
-/** Paints the app's soft ambient-plus-key shadow around `imageRect`. */
+/** The shadow shape of a picture that does not fill its corners, such as a
+ *  cutout: its silhouette, small and blurred, reaching kCaptureShapePad
+ *  logical pixels past `logicalSize` on every side. Null for a picture that
+ *  does, which is a card. */
+[[nodiscard]] QImage captureImageShape(const QImage &image, const QSizeF &logicalSize);
+/** Paints the app's soft ambient-plus-key shadow around `imageRect`, or that
+ *  of the picture's own `shape` when it has one. */
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
-                             qreal scaleX = 1.0, qreal scaleY = 1.0);
+                             qreal scaleX = 1.0, qreal scaleY = 1.0,
+                             const QImage &shape = {});
 /**
  * Renders the selection region at `targetSize` for the redaction layer. The
  * result carries no annotations; callers overlay redactions with

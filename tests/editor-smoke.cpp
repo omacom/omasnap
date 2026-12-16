@@ -14122,6 +14122,35 @@ int main(int argc, char **argv) {
   const QImage highDpiGrowthExport =
       renderCapture(highDpiGrowth, QRectF(0, 0, 100, 100), {croppedOut},
                     BackgroundStyle::None);
+  // A picture that does not fill its corners casts its own shape's shadow,
+  // and one that does is a card, with a transparent band in it or without.
+  {
+    CaptureData shaped = clippingCapture;
+    shaped.source = QImage(400, 300, QImage::Format_ARGB32_Premultiplied);
+    shaped.source.fill(Qt::transparent);
+    shaped.previewSize = shaped.source.size();
+    shaped.monitor.scale = 1.0;
+    QPainter(&shaped.source).fillRect(QRect(20, 20, 60, 60), Qt::white);
+    const auto render = [&](bool shadow) {
+      return renderCapture(shaped, QRectF(0, 0, 400, 300), {}, BackgroundStyle::Slate, shadow);
+    };
+    const QImage with = render(true);
+    const QImage without = render(false);
+    const QPoint origin((with.width() - 400) / 2, (with.height() - 300) / 2);
+    QImage banded(400, 300, QImage::Format_ARGB32_Premultiplied);
+    banded.fill(Qt::white);
+    QPainter band(&banded);
+    band.setCompositionMode(QPainter::CompositionMode_Clear);
+    band.fillRect(QRect(0, 100, 400, 50), Qt::transparent);
+    band.end();
+    if (with.pixel(origin + QPoint(390, 290)) != without.pixel(origin + QPoint(390, 290)) ||
+        with.pixel(origin + QPoint(50, 88)) == without.pixel(origin + QPoint(50, 88)) ||
+        !captureImageShape(banded, banded.size()).isNull()) {
+      qCritical().noquote() << QStringLiteral(
+          "A see-through picture's shadow was not its own shape's");
+      return 65;
+    }
+  }
   const QColor slate(QStringLiteral("#242424"));
   const auto isSlateShadow = [&](const QColor &pixel) {
     return pixel.alpha() == 255 && pixel.red() < slate.red() &&

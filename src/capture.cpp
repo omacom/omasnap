@@ -1340,8 +1340,108 @@ void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
   }
 }
 
+namespace {
+
+/// Blurs an alpha image by three box passes, `radius` each way.
+void boxBlurAlpha(std::vector<float> &alpha, int width, int height,
+                  int radius) {
+  std::vector<float> line;
+  const auto pass = [&](int count, int length, auto at) {
+    line.resize(static_cast<size_t>(length));
+    for (int k = 0; k < count; ++k) {
+      for (int i = 0; i < length; ++i)
+        line[static_cast<size_t>(i)] = at(k, i);
+      float sum = 0.0F;
+      for (int i = -radius; i <= radius; ++i)
+        sum += line[static_cast<size_t>(std::clamp(i, 0, length - 1))];
+      for (int i = 0; i < length; ++i) {
+        at(k, i) = sum / static_cast<float>(2 * radius + 1);
+        sum += line[static_cast<size_t>(std::min(i + radius + 1, length - 1))] -
+               line[static_cast<size_t>(std::max(i - radius, 0))];
+      }
+    }
+  };
+  for (int round = 0; round < 3; ++round) {
+    pass(height, width, [&](int y, int x) -> float & {
+      return alpha[static_cast<size_t>(y) * width + x];
+    });
+    pass(width, height, [&](int x, int y) -> float & {
+      return alpha[static_cast<size_t>(y) * width + x];
+    });
+  }
+}
+
+/// How far a see-through picture's shadow reaches past it, how far it falls
+/// and how dark it is: the card's two shadows below, as one.
+constexpr qreal kCaptureShapePad = 42.0;
+constexpr qreal kCaptureShapeDrop = 12.0;
+constexpr qreal kCaptureShapeOpacity = 0.42;
+
+}  // namespace
+
+QImage captureImageShape(const QImage &image, const QSizeF &logicalSize) {
+  if (image.isNull() || logicalSize.isEmpty() || !image.hasAlphaChannel())
+    return {};
+  // With its corners filled it is still a card, whatever gap was cut or
+  // inserted in it.
+  const int right = image.width() - 1;
+  const int bottom = image.height() - 1;
+  const std::array<QPoint, 4> corners = {QPoint(0, 0), QPoint(right, 0),
+                                         QPoint(0, bottom), QPoint(right, bottom)};
+  if (std::all_of(corners.cbegin(), corners.cend(), [&](const QPoint &corner) {
+        return qAlpha(image.pixel(corner)) == 255;
+      }))
+    return {};
+  // A blur needs few pixels: at most 384 along the longer side.
+  const QSizeF padded = logicalSize + QSizeF(2 * kCaptureShapePad, 2 * kCaptureShapePad);
+  const qreal scale = std::min<qreal>(1.0, 384.0 / std::max(padded.width(), padded.height()));
+  const QSize size(std::max(1, qRound(padded.width() * scale)),
+                   std::max(1, qRound(padded.height() * scale)));
+  QImage small(size, QImage::Format_ARGB32_Premultiplied);
+  small.fill(Qt::transparent);
+  {
+    QPainter painter(&small);
+    const QSizeF inner = logicalSize * scale;
+    const QImage reduced =
+        image.scaled(inner.toSize().expandedTo(QSize(1, 1)), Qt::IgnoreAspectRatio,
+                       Qt::SmoothTransformation);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRectF(QPointF(kCaptureShapePad, kCaptureShapePad) * scale, inner),
+                      reduced, QRectF(reduced.rect()));
+  }
+  std::vector<float> alpha(static_cast<size_t>(size.width()) * size.height());
+  for (int y = 0; y < size.height(); ++y) {
+    const auto *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
+    for (int x = 0; x < size.width(); ++x)
+      alpha[static_cast<size_t>(y) * size.width() + x] =
+          static_cast<float>(qAlpha(line[x]));
+  }
+  // Three passes of 10 logical pixels each way stay inside the padding.
+  boxBlurAlpha(alpha, size.width(), size.height(), std::max(1, qRound(10.0 * scale)));
+  for (int y = 0; y < size.height(); ++y) {
+    auto *line = reinterpret_cast<QRgb *>(small.scanLine(y));
+    for (int x = 0; x < size.width(); ++x)
+      line[x] = qRgba(0, 0, 0,
+                      qBound(0, qRound(alpha[static_cast<size_t>(y) * size.width() + x]), 255));
+  }
+  return small;
+}
+
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
-                             qreal scaleX, qreal scaleY) {
+                             qreal scaleX, qreal scaleY, const QImage &shape) {
+  if (!shape.isNull()) {
+    painter.save();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.setOpacity(painter.opacity() * kCaptureShapeOpacity);
+    painter.drawImage(
+        imageRect.adjusted(-kCaptureShapePad * scaleX,
+                           (kCaptureShapeDrop - kCaptureShapePad) * scaleY,
+                           kCaptureShapePad * scaleX,
+                           (kCaptureShapeDrop + kCaptureShapePad) * scaleY),
+        shape);
+    painter.restore();
+    return;
+  }
   const qreal scale = std::max(scaleX, scaleY);
   painter.save();
   painter.setPen(Qt::NoPen);
@@ -1524,6 +1624,11 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       effectiveBackground != BackgroundStyle::Off &&
       (effectiveBackground != BackgroundStyle::Custom ||
        !customBackdrop.isNull());
+  // A see-through picture on a backdrop is no card: its shadow is its own
+  // shape's, and no corner of it is rounded off.
+  const QImage shape =
+      hasBackground ? captureImageShape(cropped, selection.size()) : QImage();
+  const qreal cardRadius = shape.isNull() ? kCaptureImageRadius : 0.0;
 
   if (canvasGrown) {
     // The source frame and annotation canvas are intentionally separate.
@@ -1556,7 +1661,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
     // original source card; annotations paint over both in the next pass.
     const QRectF imageRect(growLeft, growTop, cropped.width(), cropped.height());
     if (imageShadow && hasBackground)
-      paintCaptureImageShadow(painter, imageRect, scaleX, scaleY);
+      paintCaptureImageShadow(painter, imageRect, scaleX, scaleY, shape);
     painter.drawImage(imageRect.topLeft(), cropped);
     painter.end();
 
@@ -1605,10 +1710,9 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                            customBackdrop);
     const QRectF imageRect(marginX, marginY, cropped.width(), cropped.height());
     if (imageShadow)
-      paintCaptureImageShadow(painter, imageRect, scaleX, scaleY);
+      paintCaptureImageShadow(painter, imageRect, scaleX, scaleY, shape);
     QPainterPath clip;
-    clip.addRoundedRect(imageRect, kCaptureImageRadius * scaleX,
-                        kCaptureImageRadius * scaleY);
+    clip.addRoundedRect(imageRect, cardRadius * scaleX, cardRadius * scaleY);
     painter.save();
     painter.setClipPath(clip);
     painter.drawImage(imageRect.topLeft(), cropped);
@@ -1623,7 +1727,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   if (framedBackground) {
     QPainterPath cardClip;
     cardClip.addRoundedRect(QRectF(QPointF(), selection.size()),
-                            kCaptureImageRadius, kCaptureImageRadius);
+                            cardRadius, cardRadius);
     painter.setClipPath(cardClip);
   } else {
     painter.setClipRect(QRectF(QPointF(), selection.size()));
