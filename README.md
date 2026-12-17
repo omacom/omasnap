@@ -108,6 +108,9 @@ Runtime commands used by the application:
 - `hyprctl`
 - `wl-copy` and `wl-paste`
 - `tesseract`
+- `omalift`, optional and not part of a standard install: when `omalift --check`
+  says it can lift (its model installed), press and hold lifts a subject;
+  otherwise Omasnap works exactly as it does without it
 - `omarchy-notification-send` when available; saved captures include a thumbnail and
   reopen in Omasnap when clicked. Notification failure does not invalidate output.
 
@@ -178,7 +181,15 @@ Explicit starting modes:
 omasnap --capture-region
 omasnap --capture-window
 omasnap --capture-fullscreen
+omasnap --capture-subject
 ```
+
+In subject mode a click lifts the thing under the pointer out of its
+background, as press and hold does in smart selection. The mode starts
+reading the screen as it opens, so a click a couple of seconds in lifts
+almost at once; a click before then waits for the reading. It needs
+`omalift` able to lift (`omalift --check`); otherwise `--capture-subject`
+prints omalift's reason and exits with status 1.
 
 Scroll capture stitches a region that is taller (or wider) than the screen:
 
@@ -411,11 +422,27 @@ The default smart picker infers the capture kind from the gesture: drag for a
 region, click a window for that window, or click open space for the full
 focused monitor. Whatever is lit is what will be captured.
 
+With `omalift` able to lift (it is optional and not part of a standard
+install), press and hold still on a thing, such as a person or a product in a
+photo, to lift it out of its background. A press held still past half a second
+lifts instead of capturing the window under it. While omalift reads, a soft
+patch of light breathes under the pointer; then a band of light runs across
+the subject, it rises from the dimmed screen with its edge lit, and it becomes
+the capture, transparent and cropped to it, copied, saved and previewed like
+any other. A press on a thing in a picture on screen lifts the thing, not the
+picture round it. Moving the pointer well away before letting go turns the
+press back into a drag, `Esc` or a right-click stops the lift, and when nothing
+stands out there the overlay says so by the pointer and stays up for another
+try. Without an `omalift` that can lift here (`omalift --check`), a held press
+is an ordinary click or drag and the guide shows no Hold entry; the same goes
+for the rest of an overlay once a lift has failed.
+
 Press `S` before drawing to select a scrolling region; once drawn, the page
 inside it goes live and the scroll controls appear in place. A small **Scroll
 capture** button under an image already open in the editor turns that region
-into a scrolling capture. Explicit `region`, `windows`, `fullscreen`, and
-`scroll` command-line targets remain available for scripts and keybindings.
+into a scrolling capture. Explicit `region`, `windows`, `fullscreen`,
+`scroll`, and `subject` command-line targets remain available for scripts
+and keybindings.
 While scrolling, use the on-screen Done and Cancel buttons, or `Enter` and
 `Esc` when the overlay has keyboard focus. Move the pointer back over the
 controls to return focus from the live page.
@@ -424,6 +451,7 @@ controls to return focus from the live page.
 |---|---|
 | Click | In smart mode, capture the window under the pointer, or the full monitor outside any window |
 | Drag | Select a region, with its native pixel size shown at the pointer |
+| Hold | With `omalift` able to lift, in smart mode, press and hold still for half a second to lift the subject under the pointer (a click, in subject mode) |
 | `Tab` / `Shift+Tab` | Cycle the region's shape: free (default), square, 3:4, 16:9; works mid-drag |
 | `S` | Toggle scrolling-region mode |
 | `E` / `A` | Toggle annotation after capture; the capture guide shows on/off, and the choice also applies to scrolling captures |
@@ -433,7 +461,7 @@ controls to return focus from the live page.
 | `Ctrl+A` | Select the full focused monitor |
 | `Space` | Show or hide the recent captures (hidden by default); the choice is remembered |
 | Hover the right-edge stack | Fan out the five most recent captures; click one to reopen it |
-| `Esc` | Dismiss; cancel a selection drag if one is in progress |
+| `Esc` | Dismiss; cancel a selection drag or a subject lift if one is in progress |
 
 Region memory is stored in Omasnap's private runtime directory. It survives
 closing and reopening Omasnap and lasts until those runtime files are removed

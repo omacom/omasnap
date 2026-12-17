@@ -53,9 +53,10 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
       "Omarchy.\n"
       "\n"
       "With no target, drag for a region, click a window, or click open "
-      "space for\nthe full focused monitor. Captures save, copy to the clipboard, "
-      "and show a\npreview for 7 seconds; use its pin button or Ctrl+P to keep "
-      "it, or Edit to annotate.\n"
+      "space for\nthe full focused monitor; with omalift able to lift, press "
+      "and hold on a thing\nto lift it out of its background. Captures save, "
+      "copy to the clipboard, and\nshow a preview for 7 seconds; use its pin "
+      "button or Ctrl+P to keep it, or\nEdit to annotate.\n"
       "Use --editor to edit before output.\n"
       "\n"
       "Only one capture overlay runs at a time. Starting omasnap again while "
@@ -79,9 +80,17 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   const QCommandLineOption regionOption(
       QStringLiteral("capture-region"),
       QStringLiteral("Start in freeform region selection mode."));
+  const QCommandLineOption subjectOption(
+      QStringLiteral("capture-subject"),
+      QStringLiteral("Start in subject mode: click a thing on screen to lift "
+                     "it onto transparency, cropped to it. Needs omalift "
+                     "able to lift (omalift --check); otherwise prints why "
+                     "and exits with status 1. "
+                     "In the default mode, press and hold does the same."));
   parser.addOption(fullscreenOption);
   parser.addOption(windowOption);
   parser.addOption(regionOption);
+  parser.addOption(subjectOption);
   const QCommandLineOption copyOption(
       QStringLiteral("copy"),
       QStringLiteral("Copy the capture without opening an editor or pin."));
@@ -147,7 +156,7 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   parser.addOption(scrollOption);
   parser.addPositionalArgument(
       QStringLiteral("target"),
-      QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll) or the "
+      QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll, subject) or the "
                      "path of an image file to edit."),
       QStringLiteral("[target]"));
 }
