@@ -586,6 +586,11 @@ QString textBackgroundName(TextBackground background) {
   return QStringLiteral("Pill");
 }
 
+/// State markers holding the next text's style and typeface, so T and
+/// Shift+T choices carry over to later captures.
+const QString kTextStyleMarker = QStringLiteral("text-style");
+const QString kTextFontMarker = QStringLiteral("text-font");
+
 TextFont nextTextFont(TextFont textFont) {
   switch (textFont) {
   case TextFont::Neucha:
@@ -826,6 +831,9 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   paletteConfig_ = loadPaletteConfig(defaultConfigPath());
   startupTimingMark("palette config loaded");
   customColor_ = paletteConfig_.custom;
+  textBackground_ =
+      textBackgroundFromStyleName(stateMarkerValue(kTextStyleMarker));
+  textFont_ = textFontFromStyleName(stateMarkerValue(kTextFontMarker));
   backgroundConfig_ = loadBackgroundConfig(defaultConfigPath());
   connect(&backdropWatcher_, &QFutureWatcher<QImage>::finished, this,
           [this] { completeBackdropLoad(); });
@@ -1936,6 +1944,8 @@ void CaptureEditor::toggleTextBackground() {
     return;
   }
   textBackground_ = nextTextBackground(textBackground_);
+  setStateMarkerValue(kTextStyleMarker,
+                      textBackgroundStyleName(textBackground_));
   selectedAnnotation_ = -1;
   setStatus(QStringLiteral("Text: %1 · T again cycles")
                 .arg(textBackgroundName(textBackground_).toLower()));
@@ -1952,6 +1962,7 @@ void CaptureEditor::cycleTextFont() {
     return;
   }
   textFont_ = nextTextFont(textFont_);
+  setStateMarkerValue(kTextFontMarker, textFontStyleName(textFont_));
   selectedAnnotation_ = -1;
   tool_ = Tool::Text;
   setStatus(QStringLiteral("Text: %1 · Shift+T cycles font")

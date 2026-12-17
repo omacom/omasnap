@@ -2288,8 +2288,6 @@ bool backgroundStyleFromName(const QString &name, BackgroundStyle &style) {
   return true;
 }
 
-namespace {
-
 QString textFontStyleName(TextFont textFont) {
   switch (textFont) {
   case TextFont::Neucha:
@@ -2309,6 +2307,28 @@ TextFont textFontFromStyleName(const QString &name) {
     return TextFont::InterDisplay;
   return TextFont::Neucha;
 }
+
+QString textBackgroundStyleName(TextBackground background) {
+  switch (background) {
+  case TextBackground::Pill:
+    return QStringLiteral("pill");
+  case TextBackground::Plain:
+    return QStringLiteral("plain");
+  case TextBackground::Outline:
+    return QStringLiteral("outline");
+  }
+  return QStringLiteral("pill");
+}
+
+TextBackground textBackgroundFromStyleName(const QString &name) {
+  if (name == QStringLiteral("plain"))
+    return TextBackground::Plain;
+  if (name == QStringLiteral("outline"))
+    return TextBackground::Outline;
+  return TextBackground::Pill;
+}
+
+namespace {
 
 QString canvasBoundaryModeName(CanvasBoundaryMode mode) {
   switch (mode) {
@@ -2386,10 +2406,9 @@ QJsonObject annotationToJson(const Annotation &annotation) {
     object.insert(QStringLiteral("filled"), true);
   if (annotation.cornerRadius > 0.0)
     object.insert(QStringLiteral("cornerRadius"), annotation.cornerRadius);
-  if (annotation.textBackground == TextBackground::Plain)
-    object.insert(QStringLiteral("textBackground"), QStringLiteral("plain"));
-  else if (annotation.textBackground == TextBackground::Outline)
-    object.insert(QStringLiteral("textBackground"), QStringLiteral("outline"));
+  if (annotation.textBackground != TextBackground::Pill)
+    object.insert(QStringLiteral("textBackground"),
+                  textBackgroundStyleName(annotation.textBackground));
   if (annotation.kind == Annotation::Kind::Spotlight) {
     object.insert(QStringLiteral("magnification"), annotation.magnification);
     object.insert(QStringLiteral("spotlightShape"),
@@ -2448,12 +2467,8 @@ bool annotationFromJson(const QJsonObject &object, Annotation &annotation,
   annotation.filled = object.value(QStringLiteral("filled")).toBool(false);
   annotation.cornerRadius =
       object.value(QStringLiteral("cornerRadius")).toDouble(0.0);
-  const QString textBackground =
-      object.value(QStringLiteral("textBackground")).toString();
-  annotation.textBackground =
-      textBackground == QStringLiteral("plain")    ? TextBackground::Plain
-      : textBackground == QStringLiteral("outline") ? TextBackground::Outline
-                                                    : TextBackground::Pill;
+  annotation.textBackground = textBackgroundFromStyleName(
+      object.value(QStringLiteral("textBackground")).toString());
   annotation.magnification =
       object.value(QStringLiteral("magnification")).toDouble(2.0);
   const QString spotlightShape =
