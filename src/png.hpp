@@ -13,6 +13,6 @@ void setPngLogicalSize(QImage &image, const QSize &size);
  *  both axes, the only scales a tag or operation log may claim. */
 [[nodiscard]] bool logicalScaleAllowed(const QSize &pixels, const QSize &logical);
 
-/** Encode on a worker. Preserves pixels and image metadata; does not close
- *  or commit the device. Returns false on encoding or write failure. */
+/** Encode on a worker, preserving pixels and repairing or omitting unwritable ICC data.
+ *  Returns false on encoding or write failure. The caller closes or commits the device. */
 [[nodiscard]] bool writePng(const QImage &image, QIODevice &device);

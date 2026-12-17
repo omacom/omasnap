@@ -3,18 +3,24 @@
 
 #include "capture.hpp"
 #include "png.hpp"
+#include "recent-snaps.hpp"
 
 #include <QBuffer>
 #include <QByteArray>
 #include <QColor>
 #include <QColorSpace>
 #include <QImage>
+#include <QImageWriter>
 #include <QIODevice>
 #include <QPoint>
 #include <QRandomGenerator>
+#include <QRectF>
+#include <QScopeGuard>
 #include <QSize>
 #include <QString>
+#include <QTemporaryDir>
 #include <Qt>
+#include <QtCore/qtenvironmentvariables.h>
 #include <QtTypes>
 #include <QtEndian>
 #include <QtMinMax>
@@ -167,6 +173,170 @@ bool runPngSmoke(QString &error) {
       QImage::fromData(bytes, "PNG").convertToFormat(scroll.format()) != scroll ||
       pngLogicalSize(QImage::fromData(bytes, "PNG")) != QSize(512, 16500)) {
     error = QStringLiteral("A long scrolling capture lost pixels in PNG output");
+    return false;
+  }
+
+  // Synthetic ICC profiles with inconsistent lengths (such as camera JPEGs
+  // carrying trailing padding bytes beyond the ICC header's declared length)
+  // must still save as PNG while preserving wide-gamut color metadata and pixels.
+  const QColorSpace cleanP3(QColorSpace::DisplayP3);
+  const QByteArray cleanP3Icc = cleanP3.iccProfile();
+  if (cleanP3Icc.size() < 132) {
+    error = QStringLiteral("Could not build Display P3 reference ICC profile");
+    return false;
+  }
+  const auto checkMismatchedIcc = [&](const QColorSpace &expectedSpace,
+                                      const QByteArray &expectedCleanIcc,
+                                      const QByteArray &rawIcc,
+                                      bool expectExactCleanBytes,
+                                      const QString &label) {
+    const QColorSpace mismatched = QColorSpace::fromIccProfile(rawIcc);
+    if (!mismatched.isValid() || mismatched.iccProfile().size() != rawIcc.size()) {
+      error = QStringLiteral("Synthetic %1 fixture was not kept verbatim by Qt")
+                  .arg(label);
+      return false;
+    }
+    QImage wide(19, 13, QImage::Format_ARGB32);
+    for (int y = 0; y < wide.height(); ++y)
+      for (int x = 0; x < wide.width(); ++x)
+        wide.setPixel(x, y, random.generate());
+    wide.setDotsPerMeterX(3780);
+    wide.setDotsPerMeterY(7560);
+    wide.setOffset(QPoint(-7, 11));
+    const QSize logical(9, 6);
+    setPngLogicalSize(wide, logical);
+    wide.setText(QStringLiteral("Description"), QStringLiteral("Wide-gamut fixture"));
+    wide.setColorSpace(mismatched);
+
+    QByteArray encoded;
+    QBuffer out(&encoded);
+    if (!out.open(QIODevice::WriteOnly) || !writePng(wide, out)) {
+      error = QStringLiteral("PNG output failed for %1 ICC profile").arg(label);
+      return false;
+    }
+    const QImage decoded = QImage::fromData(encoded, "PNG");
+    if (decoded.isNull() ||
+        decoded.convertToFormat(QImage::Format_RGBA64) !=
+            wide.convertToFormat(QImage::Format_RGBA64) ||
+        !decoded.colorSpace().isValid() ||
+        decoded.colorSpace() != expectedSpace ||
+        decoded.colorSpace().primaries() != expectedSpace.primaries() ||
+        (expectExactCleanBytes &&
+         decoded.colorSpace().iccProfile() != expectedCleanIcc) ||
+        decoded.dotsPerMeterX() != wide.dotsPerMeterX() ||
+        decoded.dotsPerMeterY() != wide.dotsPerMeterY() ||
+        decoded.offset() != wide.offset() ||
+        decoded.text() != wide.text() ||
+        pngLogicalSize(decoded) != logical) {
+      error = QStringLiteral("PNG output altered pixels or metadata for %1 ICC profile")
+                  .arg(label);
+      return false;
+    }
+    FailingDevice failed(24);
+    if (writePng(wide, failed)) {
+      error = QStringLiteral("PNG output masked a write failure for %1 ICC profile")
+                  .arg(label);
+      return false;
+    }
+    return true;
+  };
+  const QColorSpace cleanSrgb(QColorSpace::SRgb);
+  const QByteArray cleanSrgbIcc = cleanSrgb.iccProfile();
+  if (!checkMismatchedIcc(cleanP3, cleanP3Icc,
+                          cleanP3Icc + QByteArray("\0\0", 2), true,
+                          QStringLiteral("DisplayP3-trailing-2-byte")) ||
+      !checkMismatchedIcc(cleanP3, cleanP3Icc,
+                          cleanP3Icc + QByteArray(4, '\0'), true,
+                          QStringLiteral("DisplayP3-trailing-4-byte")) ||
+      !checkMismatchedIcc(cleanSrgb, cleanSrgbIcc,
+                          cleanSrgbIcc + QByteArray("\0\0", 2), true,
+                          QStringLiteral("sRGB-trailing-2-byte"))) {
+    return false;
+  }
+  QByteArray unalignedHeader = cleanP3Icc + QByteArray("\0\0", 2);
+  qToBigEndian(static_cast<quint32>(unalignedHeader.size()),
+               unalignedHeader.data());
+  if (!checkMismatchedIcc(cleanP3, cleanP3Icc, unalignedHeader, false,
+                          QStringLiteral("DisplayP3-non-4-byte-aligned-declared"))) {
+    return false;
+  }
+  QByteArray version2Icc = unalignedHeader;
+  version2Icc[8] = 2;
+  version2Icc[9] = 0x20;
+  if (!checkMismatchedIcc(cleanP3, version2Icc,
+                          version2Icc + QByteArray(2, '\0'), true,
+                          QStringLiteral("DisplayP3-v2-trailing-2-byte"))) {
+    return false;
+  }
+
+  // Exercise the file-open -> render -> save + recent-snap path with a
+  // disposable JPEG carrying the odd-length Display P3 ICC profile.
+  const QTemporaryDir fixtureDir;
+  if (!fixtureDir.isValid()) {
+    error = QStringLiteral("Could not create disposable ICC JPEG directory");
+    return false;
+  }
+  const QByteArray previousRecents = qgetenv("OMASNAP_RECENT_DIR");
+  const auto restoreRecents = qScopeGuard([&] {
+    if (previousRecents.isNull())
+      qunsetenv("OMASNAP_RECENT_DIR");
+    else
+      qputenv("OMASNAP_RECENT_DIR", previousRecents);
+  });
+  qputenv("OMASNAP_RECENT_DIR",
+          fixtureDir.filePath(QStringLiteral("recent")).toUtf8());
+  const QByteArray oddP3Icc = cleanP3Icc + QByteArray("\0\0", 2);
+  QImage jpegSource(32, 24, QImage::Format_RGB32);
+  jpegSource.fill(QColor(220, 48, 72));
+  jpegSource.setColorSpace(QColorSpace::fromIccProfile(oddP3Icc));
+  const QString jpegPath = fixtureDir.filePath(QStringLiteral("odd-icc.jpg"));
+  {
+    QImageWriter jpegWriter(jpegPath, "JPEG");
+    if (!jpegWriter.write(jpegSource)) {
+      error = QStringLiteral("Could not create disposable odd-ICC JPEG fixture");
+      return false;
+    }
+  }
+  const QImage loaded(jpegPath);
+  if (loaded.isNull() || !loaded.colorSpace().isValid() ||
+      loaded.colorSpace().iccProfile().size() != oddP3Icc.size()) {
+    error = QStringLiteral("Disposable JPEG fixture did not retain odd-length ICC");
+    return false;
+  }
+  CaptureData capture;
+  describeFileCapture(capture, loaded, {});
+  const QImage rendered = renderCapture(
+      capture, QRectF(QPointF(), capture.previewSize), {}, BackgroundStyle::None);
+  const QString savedPath = fixtureDir.filePath(QStringLiteral("saved.png"));
+  QString saveError;
+  if (!savePngFile(rendered, savedPath, saveError)) {
+    error = QStringLiteral("savePngFile failed on odd-ICC JPEG: %1").arg(saveError);
+    return false;
+  }
+  OperationLog log;
+  log.previewSize = capture.previewSize;
+  QString recentError;
+  if (!recordRecentSnap(loaded, log, rendered, recentError)) {
+    error = QStringLiteral("recordRecentSnap failed on odd-ICC JPEG: %1")
+                .arg(recentError);
+    return false;
+  }
+  const QImage reloadedSaved(savedPath);
+  const auto recents = listRecentSnaps();
+  if (reloadedSaved.isNull() ||
+      reloadedSaved.convertToFormat(QImage::Format_ARGB32) !=
+          loaded.convertToFormat(QImage::Format_ARGB32) ||
+      reloadedSaved.colorSpace() != cleanP3 ||
+      recents.size() != 1) {
+    error = QStringLiteral("Saved PNG or recent snap lost pixels or Display P3 profile");
+    return false;
+  }
+  const QImage reloadedRecent(recents.constFirst().sourcePath);
+  if (reloadedRecent.isNull() ||
+      reloadedRecent.convertToFormat(QImage::Format_ARGB32) !=
+          loaded.convertToFormat(QImage::Format_ARGB32) ||
+      reloadedRecent.colorSpace() != cleanP3) {
+    error = QStringLiteral("Recorded recent source PNG lost pixels or Display P3 profile");
     return false;
   }
   return true;
