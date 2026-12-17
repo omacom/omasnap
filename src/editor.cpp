@@ -25,6 +25,7 @@
 #include <QSignalBlocker>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QColorSpace>
 #include <QCursor>
 #include <QDateTime>
 #include <QDebug>
@@ -1016,6 +1017,26 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             update();
             emit captureReady(true, {});
           });
+
+  connect(&lassoWatcher_, &QFutureWatcher<QImage>::finished, this, [this] {
+    capturePending_ = false;
+    if (lassoPath_.elementCount() == 0)
+      return;
+    lassoPath_ = {};
+    QImage snip = lassoWatcher_.result();
+    if (snip.isNull()) {
+      if (smartMode_)
+        hoveredWindow_ = windowAt(cursor_);
+      setStatus(QStringLiteral("Right-drag around an area to capture it"));
+    } else {
+      OperationLog log = currentOperationLog();
+      log.previewSize = renderedCaptureLogicalSize(capture_, snip.size());
+      adoptImage(std::move(snip), std::move(log), CaptureMode::Region,
+                 QStringLiteral("Freehand area selected"));
+    }
+    updatePointerCursor();
+    update();
+  });
 
   connect(&pinWatcher_, &QFutureWatcher<PinResult>::resultReadyAt, this, [this] {
     pinPending_ = false;
@@ -3622,11 +3643,13 @@ void CaptureEditor::handleEscape() {
   // is cancelled first. Editing: dismiss and return the document to its pin.
   if (phase_ == Phase::Select) {
     if (!dragging_) {
+      lassoPath_ = {};
       close();
       return;
     }
     dragging_ = false;
     selection_ = {};
+    lassoPath_ = {};
     if (smartMode_)
       hoveredWindow_ = windowAt(cursor_);
     if (smartMode_)
@@ -4543,6 +4566,10 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     return;
   }
   if (phase_ == Phase::Select) {
+    if (lassoPath_.elementCount() != 0) {
+      event->accept();
+      return;
+    }
     if (event->matches(QKeySequence::SelectAll)) {
       selectFullscreen();
       return;
@@ -5396,6 +5423,16 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
     return;
   if (capturePending_)
     return;
+  if (lassoPath_.elementCount() != 0) {
+    const QRectF oldBounds = lassoPath_.boundingRect();
+    const QPointF point(std::clamp(cursor_.x(), 0.0, qreal(width())),
+                        std::clamp(cursor_.y(), 0.0, qreal(height())));
+    lassoPath_.lineTo(point);
+    const QRectF dirty = lassoPath_.boundingRect().united(oldBounds);
+    queuePointerRepaint(QRegion(dirty.adjusted(-3, -3, 3, 3).toAlignedRect()) &
+                        QRegion(rect()));
+    return;
+  }
   if (phase_ == Phase::Select) {
     if (!dragging_)
       trackRecentsHover();
@@ -5744,6 +5781,8 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   if (!ocrResultText_.isEmpty())
     dismissOcrOverlay();
+  if (lassoPath_.elementCount() != 0)
+    return;
   if (event->button() == Qt::RightButton) {
     if (phase_ == Phase::Select) {
       if (dragging_) {
@@ -5751,6 +5790,17 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         selection_ = {};
         if (smartMode_)
           hoveredWindow_ = windowAt(cursor_);
+        update();
+      } else if (!windowMode_ && !scrollMode_ && !capture_.source.isNull()) {
+        cursor_ = event->position();
+        trackRecentsHover();
+        if (recentsOpen_)
+          return;
+        selection_ = {};
+        lassoPath_ = QPainterPath(cursor_);
+        dragging_ = true;
+        hoveredWindow_ = -1;
+        setStatus({});
         update();
       }
     } else if (phase_ == Phase::Edit) {
@@ -6136,6 +6186,11 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
   if (event->button() == Qt::MiddleButton && panning_) {
     panning_ = false;
     updatePointerCursor();
+    return;
+  }
+  if (lassoPath_.elementCount() != 0) {
+    if (event->button() == Qt::RightButton && !capturePending_)
+      finishLasso(event->position());
     return;
   }
   if (capturePending_ || event->button() != Qt::LeftButton || !dragging_)
@@ -6805,6 +6860,53 @@ void CaptureEditor::setScrollMode(bool enabled) {
   update();
 }
 
+void CaptureEditor::finishLasso(const QPointF &position) {
+  cursor_ = position;
+  lassoPath_.lineTo(QPointF(std::clamp(position.x(), 0.0, qreal(width())),
+                            std::clamp(position.y(), 0.0, qreal(height()))));
+  if (lassoPath_.elementCount() < 3) {
+    handleEscape();
+    return;
+  }
+  lassoPath_.closeSubpath();
+  dragging_ = false;
+  const QImage source = capture_.source;
+  const auto transform = QTransform::fromScale(
+      source.width() / qreal(width()), source.height() / qreal(height()));
+  capturePending_ = true;
+  setStatus(QStringLiteral("Preparing freehand capture…"));
+  lassoWatcher_.setFuture(QtConcurrent::run([source, path = lassoPath_, transform] {
+    const QPainterPath pixels = transform.map(path);
+    const QRect bounds =
+        pixels.boundingRect().toAlignedRect().intersected(source.rect());
+    if (pixels.elementCount() < 4 || bounds.width() < 2 || bounds.height() < 2)
+      return QImage{};
+
+    QImage snip(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+    if (snip.isNull())
+      return snip;
+    snip.setColorSpace(source.colorSpace());
+    snip.fill(Qt::transparent);
+    QPainter painter(&snip);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.fillPath(pixels.translated(-bounds.x(), -bounds.y()), Qt::white);
+    // SourceIn keeps the native pixels where the antialiased mask has coverage.
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.drawImage(snip.rect(), source, bounds);
+    painter.end();
+
+    // A trace back along itself can have bounds but no visible interior.
+    for (int y = 0; y < snip.height(); ++y) {
+      const auto *row = reinterpret_cast<const QRgb *>(snip.constScanLine(y));
+      if (std::any_of(row, row + snip.width(),
+                      [](QRgb pixel) { return qAlpha(pixel) >= 128; }))
+        return snip;
+    }
+    return QImage{};
+  }));
+  update();
+}
+
 void CaptureEditor::commitRegion(const QRectF &region,
                                  const QString &editStatus) {
   smartMode_ = false;
@@ -6985,8 +7087,11 @@ void CaptureEditor::returnToSelect() {
 }
 
 QRectF CaptureEditor::scrollPillRect() const {
+  // A handed-off region uses image-local coordinates. Only a live region can
+  // be passed to the scroll panel as a monitor rectangle.
   if (phase_ != Phase::Edit || !hasLiveScreen() || dragging_ ||
-      capturePending_ || busy_)
+      capturePending_ || busy_ ||
+      (handedImage_ && editedMode_ == CaptureMode::Region))
     return {};
   const QRectF image = editImageRect();
   if (image.isEmpty())
@@ -7294,6 +7399,9 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
     hotkeys.insert(hotkeys.size() - 1,
                    {QStringLiteral("Tab"),
                     QStringLiteral("Aspect: %1").arg(regionAspectLabel())});
+  if (!scrollMode_ && !windowMode_)
+    hotkeys.insert(smartMode_ ? 2 : 1,
+                   {QStringLiteral("Right-drag"), QStringLiteral("Freehand area")});
   hotkeys.insert(hotkeys.size() - 1,
                  {QStringLiteral("E / A"),
                   quickOutputMode_ == QuickOutputMode::None
@@ -7317,6 +7425,22 @@ void CaptureEditor::paintSelect(QPainter &painter) {
   {
     StartupTimingScope timing("blit cached backdrop to overlay");
     painter.drawPixmap(rect(), dimmedBackdrop_);
+  }
+  if (lassoPath_.elementCount() != 0) {
+    const QRectF bounds = lassoPath_.boundingRect();
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setClipPath(lassoPath_, Qt::IntersectClip);
+    painter.drawImage(bounds, capture_.source,
+                      sourceRect(mapWidgetToPreview(bounds)));
+    painter.restore();
+
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(chromeTheme().selectionBorder.brush(bounds), 2));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawPath(lassoPath_);
+    drawStatusPill(painter, rect(), status_);
+    return;
   }
   const bool exporting = phase_ == Phase::Export;
 
