@@ -321,6 +321,10 @@ inline constexpr qint64 kMaxClipboardImageBytes = qint64(256) * 1024 * 1024;
     qint64 maxImageBytes = kMaxClipboardImageBytes);
 [[nodiscard]] bool copyPngFileToClipboard(const QString &path, QString &error);
 [[nodiscard]] bool copyImageToClipboard(const QImage &image, QString &error);
+/** Overrides the native Wayland clipboard helper program in tests so offscreen
+ *  tests can exercise the helper-and-fallback path without touching a live
+ *  Wayland session. Pass an empty string to restore default behavior. */
+void setClipboardHelperProgramForTest(const QString &program);
 [[nodiscard]] bool quickOutput(QImage image, QuickOutputMode mode,
                                QString &error, const QSize &logicalSize = {});
 [[nodiscard]] bool copyTextToClipboard(const QString &text, QString &error);

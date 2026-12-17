@@ -2,6 +2,7 @@
 #include <QTextLayout>
 #include <QTextOption>
 #include "capture.hpp"
+#include "clipboard.hpp"
 #include "pin-file.hpp"
 #include "pin-layout.hpp"
 #include "png.hpp"
@@ -18,6 +19,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QGuiApplication>
 #include <QHash>
 #include <QImageReader>
 #include <QJsonArray>
@@ -45,6 +47,7 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <mutex>
 #include <numbers>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -415,6 +418,59 @@ bool copyToWaylandClipboard(const QString &mimeType, const QByteArray &payload,
   error = QStringLiteral("Could not persist clipboard: %1")
               .arg(QString::fromUtf8(lastError).trimmed());
   return false;
+}
+
+std::mutex &clipboardHelperOverrideMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+QString &clipboardHelperOverride() {
+  static QString program;
+  return program;
+}
+
+QString resolveNativeImageClipboardHelper() {
+  {
+    const std::scoped_lock lock(clipboardHelperOverrideMutex());
+    if (!clipboardHelperOverride().isEmpty())
+      return clipboardHelperOverride();
+  }
+  // Offscreen tests mock wl-copy/wl-paste in PATH and must not touch a
+  // developer's live Wayland session.
+  const QString platform =
+      qobject_cast<QGuiApplication *>(QCoreApplication::instance())
+          ? QGuiApplication::platformName()
+          : qEnvironmentVariable("QT_QPA_PLATFORM");
+  if (platform == QLatin1StringView("offscreen"))
+    return {};
+  return QCoreApplication::applicationFilePath();
+}
+
+bool copyImageToWaylandClipboard(const QByteArray &png, QString &error) {
+  const QString program = resolveNativeImageClipboardHelper();
+  if (program.isEmpty())
+    return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const ProcessResult served =
+        runProcess(program, {QStringLiteral("--serve-clipboard")}, png, 5000);
+    if (served.finished &&
+        served.exitCode == kClipboardProtocolUnavailableExitCode)
+      return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
+    if (!served.finished || served.exitCode != 0)
+      continue;
+
+    const ProcessResult verified = runProcess(
+        QStringLiteral("wl-paste"),
+        {QStringLiteral("--no-newline"), QStringLiteral("--type"),
+         QStringLiteral("image/png")},
+        {}, 5000);
+    if (verified.finished && verified.exitCode == 0 && verified.output == png)
+      return true;
+  }
+  // Never regress a PNG copy if the multi-format helper fails for any reason.
+  return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
 }
 
 QString runtimePath(const QString &name) {
@@ -1765,7 +1821,7 @@ bool copyPngFileToClipboard(const QString &path, QString &error) {
     error = QStringLiteral("Screenshot snapshot is empty: %1").arg(path);
     return false;
   }
-  return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
+  return copyImageToWaylandClipboard(png, error);
 }
 
 bool copyImageToClipboard(const QImage &image, QString &error) {
@@ -1775,7 +1831,12 @@ bool copyImageToClipboard(const QImage &image, QString &error) {
     error = QStringLiteral("Could not encode screenshot as PNG");
     return false;
   }
-  return copyToWaylandClipboard(QStringLiteral("image/png"), png, error);
+  return copyImageToWaylandClipboard(png, error);
+}
+
+void setClipboardHelperProgramForTest(const QString &program) {
+  const std::scoped_lock lock(clipboardHelperOverrideMutex());
+  clipboardHelperOverride() = program;
 }
 
 bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
