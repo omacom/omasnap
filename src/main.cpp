@@ -143,15 +143,8 @@ int main(int argc, char **argv) {
   // Window::get below gives only the capture surface a layer-shell role.
   // Dialogs and pinned windows keep Qt's normal xdg-shell integration.
   qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
-  // Omarchy exports QT_QPA_PLATFORMTHEME=gtk3 session-wide. Honouring it
-  // loads the qgtk3 plugin, which initialises GTK inside this process
-  // (measured 81-112 ms of QApplication construction, plus ~20-24 MiB of
-  // RSS) for hand-painted chrome and Qt's own file chooser.
-  // Qt's built-in generic theme is all it needs, so select it by name
-  // (an empty value would let Qt pick a theme from XDG_CURRENT_DESKTOP
-  // instead). The chrome font is pinned in chromeFont() rather than taken
-  // from the theme. `-platformtheme gtk3` on the command line still
-  // overrides this for debugging.
+  // Omasnap sets its own fonts and colors; the session's platform theme
+  // (qtengine on Omarchy) would load Qt Quick and KF6 for nothing.
   qputenv("QT_QPA_PLATFORMTHEME", "generic");
   QGuiApplication::setDesktopFileName(QStringLiteral("omasnap"));
   QApplication application(argc, argv);
