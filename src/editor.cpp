@@ -7460,7 +7460,42 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   const bool hasMat =
       matStyle != BackgroundStyle::None && matStyle != BackgroundStyle::Off &&
       (matStyle != BackgroundStyle::Custom || !customBackdrop_.isNull());
-  if (imageShadow_ && opaqueBackdrop && !hasMat && !visibleSourceImage.isEmpty()) {
+  const QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
+                         qRound(sourceImage.height() * devicePixelRatioF()));
+  // Cache the un-annotated selection at display resolution. Rebuilding it
+  // from the native source every pointer move would stall large captures.
+  if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
+      cachedRedactionSelection_ != selection_) {
+    redactionBase_ = renderSelectionBase(capture_, selection_, targetSize);
+    redactionBaseSize_ = targetSize;
+    cachedRedactionSelection_ = selection_;
+    redactionLayerCache_ = {};
+    cachedCommittedRedactions_.clear();
+    redactionBaseStale_ = false;
+  }
+
+  QVector<Annotation> committedRedactions;
+  for (const Annotation &annotation : annotations_) {
+    if (annotationLayer(annotation.kind) == AnnotationLayer::Redaction)
+      committedRedactions.push_back(annotation);
+  }
+  if (redactionLayerCache_.isNull() ||
+      cachedCommittedRedactions_ != committedRedactions) {
+    cachedCommittedRedactions_ = committedRedactions;
+    redactionLayerCache_ =
+        committedRedactions.isEmpty()
+            ? redactionBase_
+            : applyRedactionsScaled(redactionBase_, committedRedactions,
+                                    selection_, QSizeF(targetSize));
+    captureShape_ = captureIsCard(capture_, selection_)
+                        ? QImage()
+                        : captureImageShape(redactionLayerCache_, selection_.size());
+  }
+
+  // A see-through picture is no card: it casts its own shape's shadow on a
+  // backdrop, and none on the table.
+  if (imageShadow_ && opaqueBackdrop && !hasMat && captureShape_.isNull() &&
+      !visibleSourceImage.isEmpty()) {
     // Two shadows, the macOS model: a tight even ambient halo that sits
     // the source card on the mat, and a wider key shadow offset downward.
     // The expanded canvas is not itself a card and never gets a shadow.
@@ -7505,45 +7540,18 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     painter.setClipRect(backing, Qt::IntersectClip);
     paintCaptureBackground(painter, backing, matStyle, customBackdrop_);
     if (imageShadow_ && hasMat)
-      paintCaptureImageShadow(painter, sourceImage, imageScale, imageScale);
+      paintCaptureImageShadow(painter, sourceImage, imageScale, imageScale,
+                              captureShape_);
     painter.restore();
   }
 
   QPainterPath clip;
   const qreal sourceRadius =
-      !matGrown && hasMat && canvasBoundaryMode_ == CanvasBoundaryMode::Framed
+      !matGrown && hasMat && captureShape_.isNull() &&
+              canvasBoundaryMode_ == CanvasBoundaryMode::Framed
           ? kCaptureImageRadius * imageScale
           : 0.0;
   clip.addRoundedRect(sourceImage, sourceRadius, sourceRadius);
-  const QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
-                         qRound(sourceImage.height() * devicePixelRatioF()));
-  // Cache the un-annotated selection at display resolution. Rebuilding it
-  // from the native source every pointer move would stall large captures.
-  if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
-      cachedRedactionSelection_ != selection_) {
-    redactionBase_ = renderSelectionBase(capture_, selection_, targetSize);
-    redactionBaseSize_ = targetSize;
-    cachedRedactionSelection_ = selection_;
-    redactionLayerCache_ = {};
-    cachedCommittedRedactions_.clear();
-    redactionBaseStale_ = false;
-  }
-
-  QVector<Annotation> committedRedactions;
-  for (const Annotation &annotation : annotations_) {
-    if (annotationLayer(annotation.kind) == AnnotationLayer::Redaction)
-      committedRedactions.push_back(annotation);
-  }
-  if (redactionLayerCache_.isNull() ||
-      cachedCommittedRedactions_ != committedRedactions) {
-    cachedCommittedRedactions_ = committedRedactions;
-    redactionLayerCache_ =
-        committedRedactions.isEmpty()
-            ? redactionBase_
-            : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    selection_, QSizeF(targetSize));
-  }
-
   QImage redactionLayer = redactionLayerCache_;
   if (dragging_ && interaction_ == Interaction::None &&
       tool_ == Tool::Redact) {
@@ -7636,7 +7644,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
            !customBackdrop_.isNull());
       if (imageShadow_ && spotlightHasBackground)
         paintCaptureImageShadow(basePainter, sourcePixels, pixelScale,
-                                pixelScale);
+                                pixelScale, captureShape_);
       basePainter.drawImage(sourcePixels, redactionLayer);
       basePainter.end();
       defaultLayerBounds = spotlightCanvas;

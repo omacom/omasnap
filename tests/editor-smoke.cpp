@@ -14122,6 +14122,44 @@ int main(int argc, char **argv) {
   const QImage highDpiGrowthExport =
       renderCapture(highDpiGrowth, QRectF(0, 0, 100, 100), {croppedOut},
                     BackgroundStyle::None);
+  // A picture that does not fill its corners casts its own shape's shadow,
+  // and one that does is a card, with a transparent band in it or without.
+  {
+    CaptureData shaped = clippingCapture;
+    shaped.source = QImage(400, 300, QImage::Format_ARGB32_Premultiplied);
+    shaped.source.fill(Qt::transparent);
+    shaped.previewSize = shaped.source.size();
+    shaped.monitor.scale = 1.0;
+    QPainter(&shaped.source).fillRect(QRect(20, 20, 60, 60), Qt::white);
+    const auto render = [&](bool shadow) {
+      return renderCapture(shaped, QRectF(0, 0, 400, 300), {}, BackgroundStyle::Slate, shadow);
+    };
+    const QImage with = render(true);
+    const QImage without = render(false);
+    const QPoint origin((with.width() - 400) / 2, (with.height() - 300) / 2);
+    // A band just under the top, which shrinking the picture would blend
+    // into its corners.
+    CaptureData banded = shaped;
+    banded.source.fill(Qt::white);
+    QPainter band(&banded.source);
+    band.setCompositionMode(QPainter::CompositionMode_Clear);
+    band.fillRect(QRect(0, 1, 400, 50), Qt::transparent);
+    band.end();
+    // However large the picture, its shadow fades out before its mask ends.
+    QImage wide(80, 60, QImage::Format_ARGB32_Premultiplied);
+    wide.fill(Qt::transparent);
+    QPainter(&wide).fillRect(QRect(0, 10, 80, 40), Qt::white);
+    const QImage wideShape = captureImageShape(wide, QSizeF(8000, 6000));
+    if (with.pixel(origin + QPoint(390, 290)) != without.pixel(origin + QPoint(390, 290)) ||
+        with.pixel(origin + QPoint(50, 88)) == without.pixel(origin + QPoint(50, 88)) ||
+        captureIsCard(shaped, QRectF(0, 0, 400, 300)) ||
+        !captureIsCard(banded, QRectF(0, 0, 400, 300)) ||
+        qAlpha(wideShape.pixel(0, wideShape.height() / 2)) > 2) {
+      qCritical().noquote() << QStringLiteral(
+          "A see-through picture's shadow was not its own shape's");
+      return 65;
+    }
+  }
   const QColor slate(QStringLiteral("#242424"));
   const auto isSlateShadow = [&](const QColor &pixel) {
     return pixel.alpha() == 255 && pixel.red() < slate.red() &&
