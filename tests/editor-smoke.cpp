@@ -3976,6 +3976,167 @@ bool runTextCompositionCheck(QApplication &application, QString &error) {
   return true;
 }
 
+/** Parent Undo/Redo accepts an unfocused text draft instead of duplicating its label. */
+bool runTextCompositionUndoRedoCheck(QApplication &application, QString &error) {
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.monitor.pixelSize = {800, 600};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(300, 200, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(Qt::white);
+  capture.previewSize = capture.source.size();
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+
+  QTest::keyClick(&editor, Qt::Key_T);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(40, 60)).toPoint());
+  auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+  if (!draft) {
+    error = QStringLiteral("Text draft did not open for the composition undo check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Original"));
+  QTest::keyClick(draft, Qt::Key_Return);
+  application.processEvents();
+
+  const auto textAnnotations = [&] {
+    QVector<Annotation> labels;
+    for (const Annotation &annotation : editor.currentAnnotationsForTest()) {
+      if (annotation.kind == Annotation::Kind::Text)
+        labels.push_back(annotation);
+    }
+    return labels;
+  };
+  const QVector<Annotation> initialLabels = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 1 ||
+      initialLabels.size() != 1 ||
+      initialLabels.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Initial text label did not commit");
+    return false;
+  }
+  const quint64 labelId = initialLabels.constFirst().id;
+
+  // Follow the label with another edit so parent Undo does not remove the
+  // original label itself.
+  QTest::keyClick(&editor, Qt::Key_C);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(240, 140)).toPoint());
+  application.processEvents();
+  if (editor.annotationCountForTest() != 2 || textAnnotations().size() != 1) {
+    error = QStringLiteral("Follow-up marker edit did not commit");
+    return false;
+  }
+
+  const auto reopenLabel = [&] {
+    const QVector<Annotation> labels = textAnnotations();
+    if (labels.size() != 1)
+      return false;
+    QTest::keyClick(&editor, Qt::Key_V);
+    const QPoint center =
+        editor
+            .annotationPointToWidgetForTest(
+                annotationTextBounds(labels.constFirst()).center())
+            .toPoint();
+    QTest::mouseDClick(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    application.processEvents();
+    return QApplication::focusWidget() == draft && draft->isVisible();
+  };
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Double-clicking the label did not reopen its draft");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Edited: "));
+  QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("日本"));
+  QApplication::sendEvent(draft, &commit);
+  application.processEvents();
+  if (!editor.hasFocus() || !draft->isVisible() ||
+      draft->toPlainText() != QStringLiteral("Edited: 日本") ||
+      editor.annotationCountForTest() != 2 || textAnnotations().size() != 1) {
+    error = QStringLiteral("Edited label draft did not stay open after IME focus loss");
+    return false;
+  }
+
+  // Parent Undo accepts and closes the draft first, then undoes that patch
+  // instead of stranding an open draft that would later duplicate the label.
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterUndo = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterUndo.size() != 1 || afterUndo.constFirst().id != labelId ||
+      afterUndo.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Parent Undo left an edited draft open or duplicated the label");
+    return false;
+  }
+
+  // Redo restores the accepted edit in place with no duplicate label.
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterRedo = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterRedo.size() != 1 || afterRedo.constFirst().id != labelId ||
+      afterRedo.constFirst().text != QStringLiteral("Edited: 日本")) {
+    error = QStringLiteral("Parent Redo did not restore the updated label cleanly");
+    return false;
+  }
+
+  // Parent Redo while re-editing with a live redo stack also accepts the draft
+  // in place before history replay can clear editingAnnotation_.
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the redo check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Redo: "));
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent secondCommit;
+  secondCommit.setCommitString(QStringLiteral("語"));
+  QApplication::sendEvent(draft, &secondCommit);
+  application.processEvents();
+  if (!editor.hasFocus() || !draft->isVisible() ||
+      draft->toPlainText() != QStringLiteral("Redo: 語") ||
+      editor.operationIndex() >= static_cast<int>(editor.operationLog().size())) {
+    error = QStringLiteral("Second edited draft did not keep a pending redo stack");
+    return false;
+  }
+
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+  application.processEvents();
+  const QVector<Annotation> afterRedoOnDraft = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterRedoOnDraft.size() != 1 ||
+      afterRedoOnDraft.constFirst().id != labelId ||
+      afterRedoOnDraft.constFirst().text != QStringLiteral("Redo: 語")) {
+    error = QStringLiteral("Parent Redo left an edited draft open or duplicated the label");
+    return false;
+  }
+
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterFinalUndo = textAnnotations();
+  if (editor.annotationCountForTest() != 2 || afterFinalUndo.size() != 1 ||
+      afterFinalUndo.constFirst().id != labelId ||
+      afterFinalUndo.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Undo after accepting the draft did not restore the previous label text");
+    return false;
+  }
+
+  editor.close();
+  return true;
+}
+
 /** The draft's cream pill sits exactly where the committed pill lands. */
 bool runDraftPillStaysPutCheck(QApplication &application, QString &error) {
   CaptureData capture;
@@ -13137,6 +13298,10 @@ int main(int argc, char **argv) {
     return 236;
   }
   if (!runTextCompositionCheck(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runTextCompositionUndoRedoCheck(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return EXIT_FAILURE;
   }

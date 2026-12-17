@@ -3343,6 +3343,11 @@ int CaptureEditor::raiseAnnotation(int index) {
 }
 
 void CaptureEditor::undoEdit() {
+  // History shortcuts can reach the editor while a draft kept open through
+  // input-method focus loss is still active. Accept it before replayLog()
+  // clears editingAnnotation_ under the open draft.
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   cancelActiveDragForHistory();
   if (opIndex_ <= 0) {
@@ -3356,6 +3361,8 @@ void CaptureEditor::undoEdit() {
 }
 
 void CaptureEditor::redoEdit() {
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   cancelActiveDragForHistory();
   if (opIndex_ >= ops_.size()) {
