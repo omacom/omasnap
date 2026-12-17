@@ -14,6 +14,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QPainter>
 #include <QTest>
 
 namespace {
@@ -391,16 +392,14 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
     application.processEvents();
     editor.applyCutForTest(CutOp{Qt::Horizontal, 5 * kBand, 6 * kBand,
                                  5 * kBand, 6 * kBand});
-    const QImage output = editor.renderCurrentOutput();
-    const QColor hidden = source.pixelColor(4, kHidden * kBand + kBand / 2);
-    for (int y = 0; y < output.height(); ++y) {
-      if (output.pixelColor(4, y) == hidden) {
-        error = QStringLiteral("a redaction on a dragged region left row %1 of "
-                               "what it hid readable after a cut above it")
-                    .arg(y);
-        return false;
-      }
-    }
+    QImage expected = rowBandsKept(kWidth, kBand, {3, 4, 6, 7, 8, 9});
+    QPainter painter(&expected);
+    painter.fillRect(0, 3 * kBand, kWidth, kBand, QColor(0x12, 0x12, 0x16));
+    painter.end();
+    if (!checkCut(editor, expected,
+                  QStringLiteral("redaction after a cut on a dragged region"),
+                  error))
+      return false;
     editor.close();
   }
 
