@@ -6595,27 +6595,28 @@ bool runNotificationArgvCheck(QString &error) {
     error = QStringLiteral("--image does not carry the saved path");
     return false;
   }
-  // Under --notify, Open and Edit are buttons that both receive the path
-  // through --with, which must therefore end the line as one word.
+  // All actions receive the same literal path; Open remains the default.
   QTemporaryDir directory;
-  const QString shotPath = directory.filePath(QStringLiteral("it's a shot 1.png"));
+  const QString shotPath = directory.filePath(QStringLiteral("it's a shot; $HOME --action.png"));
   QImage shot(1920, 1080, QImage::Format_RGB32);
   shot.fill(Qt::darkCyan);
   if (!directory.isValid() || !shot.save(shotPath))
     return false;
   const QStringList toast = captureNotificationArguments(
-      QStringLiteral("Screenshot saved"), shotPath, {}, true);
-  const qsizetype open = toast.indexOf(QStringLiteral("Open"));
-  const qsizetype edit = toast.indexOf(QStringLiteral("Edit"));
+      QStringLiteral("Screenshot saved"), shotPath, QStringLiteral("recent-fixture"), true);
+  const qsizetype firstAction = toast.indexOf(QStringLiteral("--action"));
+  const QStringList actions{
+      QStringLiteral("--action"), QStringLiteral("Open"),
+      QStringLiteral("xdg-open"), QStringLiteral("--action"),
+      QStringLiteral("Edit"), program, QStringLiteral("--recent"),
+      QStringLiteral("recent-fixture"), QStringLiteral("--action"),
+      QStringLiteral("Pin"), program, QStringLiteral("--pin"),
+      QStringLiteral("--with"), shotPath};
   const qsizetype headline = toast.indexOf(QStringLiteral("Screenshot saved"));
-  if (toast.contains(QStringLiteral("--exec")) || open < 1 || edit < 1 ||
-      toast.at(open - 1) != QStringLiteral("--action") ||
-      toast.at(open + 1) != QStringLiteral("xdg-open") ||
-      toast.at(edit - 1) != QStringLiteral("--action") ||
-      !toast.at(edit + 1).endsWith(QStringLiteral("omasnap")) ||
-      toast.at(toast.indexOf(QStringLiteral("--image")) + 1) != shotPath ||
-      toast.at(toast.size() - 2) != QStringLiteral("--with") ||
-      toast.last() != shotPath ||
+  if (toast.contains(QStringLiteral("--exec")) || firstAction < 2 ||
+      toast.sliced(firstAction) != actions ||
+      toast.at(firstAction - 2) != QStringLiteral("--image") ||
+      toast.at(firstAction - 1) != shotPath || headline < 0 ||
       !toast.at(headline + 1).startsWith(QLocale().toString(1920) +
                                          QStringLiteral(" × ") +
                                          QLocale().toString(1080))) {
@@ -6630,6 +6631,7 @@ bool runNotificationArgvCheck(QString &error) {
       i18n.write("#!/bin/sh\ncase \"$1\" in\n"
                  "  capture.screenshotSaved) printf 'Sk\303\246rmbillede gemt' ;;\n"
                  "  capture.screenshotOpen) printf '\303\205bn' ;;\n"
+                 "  capture.screenshotPin) [ -z \"$OMASNAP_TEST_PIN_LABEL\" ] && printf '%s' \"$1\" || printf '%s' \"$OMASNAP_TEST_PIN_LABEL\" ;;\n"
                  "  *) printf '%s' \"$1\" ;;\nesac\n") < 0 ||
       !i18n.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner))
     return false;
@@ -6638,21 +6640,29 @@ bool runNotificationArgvCheck(QString &error) {
   const auto restore = qScopeGuard([&] {
     qputenv("PATH", oldPath);
     qunsetenv("OMASNAP_NOTIFY");
+    qunsetenv("OMASNAP_TEST_PIN_LABEL");
   });
   qputenv("PATH", directory.path().toUtf8() + ':' + oldPath);
   qputenv("OMASNAP_NOTIFY", "1");
-  QStringList worded;
-  sendCaptureNotification(QStringLiteral("Screenshot saved"), shotPath, {},
-                          [&](const QString &, const QStringList &args) {
-                            worded = args;
-                            return true;
-                          });
-  if (!worded.contains(QStringLiteral("Skærmbillede gemt")) ||
-      !worded.contains(QStringLiteral("Åbn")) ||
-      !worded.contains(QStringLiteral("Edit"))) {
-    error = QStringLiteral("--notify toast did not use Omarchy's wording: %1")
-                .arg(worded.join(QStringLiteral(" | ")));
-    return false;
+  for (const QByteArray &label : {QByteArray{}, QByteArray("Fastgør")}) {
+    qputenv("OMASNAP_TEST_PIN_LABEL", label);
+    QStringList worded;
+    sendCaptureNotification(QStringLiteral("Screenshot saved"), shotPath, {},
+                            [&](const QString &, const QStringList &args) {
+                              worded = args;
+                              return true;
+                            });
+    QStringList expected = actions;
+    expected.remove(6, 2); // No recent ID for this save.
+    expected[1] = QStringLiteral("Åbn");
+    expected[7] = label.isEmpty() ? QStringLiteral("Pin") : QString::fromUtf8(label);
+    const qsizetype start = worded.indexOf(QStringLiteral("--action"));
+    if (!worded.contains(QStringLiteral("Skærmbillede gemt")) || start < 0 ||
+        worded.sliced(start) != expected) {
+      error = QStringLiteral("--notify toast did not use Omarchy's wording: %1")
+                  .arg(worded.join(QStringLiteral(" | ")));
+      return false;
+    }
   }
   sendCaptureNotification(QStringLiteral("smoke"));
   return true;
