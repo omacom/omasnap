@@ -204,6 +204,10 @@ void drawToolbarIcon(QPainter &painter, const QRectF &bounds,
     path.lineTo(14, 12);
     path.lineTo(21, 19);
     painter.drawPath(path);
+  } else if (action == QStringLiteral("torn-edge")) {
+    painter.drawPolyline(QPolygonF{{4, 14}, {4, 4}, {20, 4}, {20, 14}});
+    painter.drawPolyline(QPolygonF{
+        {4, 14}, {7, 20}, {10, 15}, {13, 20}, {16, 15}, {20, 14}});
   } else if (action == QStringLiteral("undo") ||
              action == QStringLiteral("redo")) {
     const bool forward = action == QStringLiteral("redo");

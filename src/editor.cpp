@@ -2674,7 +2674,9 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
   const qreal y = toolbarTop();
   auto add = [&](qreal buttonWidth, QString action, QString label,
                  QString tooltip, QColor color = {}) {
-    const qreal scaledWidth = buttonWidth * scale;
+    // 2 px narrower than nominal: the room for one more button inside the
+    // envelope, so the canvas fit geometry stays put.
+    const qreal scaledWidth = (buttonWidth - 2) * scale;
     buttons.push_back({QRectF(x, y, scaledWidth, height), std::move(action),
                        std::move(label), std::move(tooltip), color});
     x += scaledWidth + gap;
@@ -2696,6 +2698,8 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
   // Style: canvas backdrop and annotation color.
   add(36, QStringLiteral("background"), {},
       QStringLiteral("Cycle backdrop · B"));
+  add(36, QStringLiteral("torn-edge"), {},
+      QStringLiteral("Torn edge · J"));
   add(36, QStringLiteral("palette"), {}, QStringLiteral("Annotation color"),
       annotationColor());
   endGroup();
@@ -2812,7 +2816,7 @@ void CaptureEditor::setStatus(QString status) {
 
 CaptureEditor::EditState CaptureEditor::editState() const {
   return {annotations_,       backgroundStyle_,     imageShadow_,
-          canvasBoundaryMode_, selection_,           selectedAnnotation_,
+          tornEdge_,          canvasBoundaryMode_, selection_,           selectedAnnotation_,
           selectedAnnotations_, nextMarker_,         cuts_};
 }
 
@@ -2864,6 +2868,7 @@ void CaptureEditor::applyEditState(const EditState &state) {
   annotations_ = state.annotations;
   backgroundStyle_ = state.backgroundStyle;
   imageShadow_ = state.imageShadow;
+  tornEdge_ = state.tornEdge;
   canvasBoundaryMode_ = state.canvasBoundary;
   selection_ = state.selection;
   selectedAnnotation_ = std::clamp(state.selectedAnnotation, -1,
@@ -3044,6 +3049,21 @@ void CaptureEditor::commitBackground(BackgroundStyle style, bool imageShadow) {
   commitOp(std::move(op));
 }
 
+void CaptureEditor::cycleTornEdge() {
+  // Committing replays the log, which would drop a move or resize in progress.
+  if (dragging_)
+    return;
+  Operation op;
+  op.type = Operation::Type::TornEdge;
+  op.tornEdge = static_cast<TornEdge>((static_cast<int>(tornEdge_) + 1) % 4);
+  constexpr std::array<const char *, 4> names{"off", "all sides", "bottom",
+                                              "top and bottom"};
+  setStatus(QStringLiteral("Torn edge: %1 · J cycles")
+                .arg(QLatin1String(
+                    names.at(static_cast<std::size_t>(op.tornEdge)))));
+  commitOp(std::move(op));
+}
+
 void CaptureEditor::commitCanvasBoundary(CanvasBoundaryMode mode) {
   Operation op;
   op.type = Operation::Type::CanvasBoundary;
@@ -3175,6 +3195,7 @@ void CaptureEditor::replayLog() {
   QRectF selection{QPointF(), QSizeF(startSize)};
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
+  TornEdge tornEdge = TornEdge::Off;
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
   QVector<Annotation> annotations;
   QVector<CutOp> cuts;
@@ -3198,6 +3219,9 @@ void CaptureEditor::replayLog() {
     case Operation::Type::Background:
       background = op.background;
       imageShadow = op.imageShadow;
+      break;
+    case Operation::Type::TornEdge:
+      tornEdge = op.tornEdge;
       break;
     case Operation::Type::CanvasBoundary:
       canvasBoundary = op.canvasBoundary;
@@ -3276,6 +3300,7 @@ void CaptureEditor::replayLog() {
   annotations_ = std::move(annotations);
   backgroundStyle_ = background;
   imageShadow_ = imageShadow;
+  tornEdge_ = tornEdge;
   canvasBoundaryMode_ = canvasBoundary;
   if (cuts != cuts_) {
     cuts_ = std::move(cuts);
@@ -3369,7 +3394,8 @@ void CaptureEditor::scheduleSnapshot() {
 
 QImage CaptureEditor::renderCurrentOutput() const {
   return renderCapture(capture_, selection_, annotations_, backgroundStyle_,
-                       imageShadow_, canvasBoundaryMode_, customBackdrop_);
+                       imageShadow_, canvasBoundaryMode_, customBackdrop_,
+                       tornEdge_);
 }
 
 void CaptureEditor::startSnapshotRender() {
@@ -3521,12 +3547,13 @@ void CaptureEditor::pinSnapshot() {
   const auto launcher = processLauncher_;
   pinWatcher_.setFuture(QtConcurrent::run(
       [captureCopy, source, log, previous, annotations, selection, background,
-       imageShadow, canvasBoundary, backdrop, launcher](QPromise<PinResult> &completion) {
+       imageShadow, canvasBoundary, backdrop, launcher,
+       torn = tornEdge_](QPromise<PinResult> &completion) {
         PinResult result;
         RecentSnapWriter recent(log.recentId);
         const QImage image =
             renderCapture(captureCopy, selection, annotations, background,
-                          imageShadow, canvasBoundary, backdrop);
+                          imageShadow, canvasBoundary, backdrop, torn);
         result.path = launchPinnedCapture(
             image, renderedCaptureLogicalSize(captureCopy, image.size()),
             false, PinLifetime::Persistent, result.error, launcher, log.recentId);
@@ -3709,7 +3736,8 @@ void CaptureEditor::dismissEditor(bool remember) {
   });
   dismissFuture_ = QtConcurrent::run(
       [document, capture, source, previous, remember, selection, annotations,
-       background, shadow, boundary, backdrop, log](QPromise<QString> &completion) {
+       background, shadow, boundary, backdrop, log,
+       torn = tornEdge_](QPromise<QString> &completion) {
     QString error;
     // Reserve before updating the pin: an immediate Edit waits for its full
     // working document rather than opening an older or flattened version.
@@ -3717,7 +3745,7 @@ void CaptureEditor::dismissEditor(bool remember) {
     if (remember)
       recent.emplace(log.recentId);
     const QImage image = renderCapture(capture, selection, annotations, background,
-                                       shadow, boundary, backdrop);
+                                       shadow, boundary, backdrop, torn);
     // Commit the log last: its atomic replacement tells the pin that both
     // the preview and the editable document are ready to read.
     if (document && savePinnedSnapshot(image, document->previewPath(),
@@ -4218,7 +4246,7 @@ void CaptureEditor::finish(OutputMode mode) {
   finishWatcher_.setFuture(QtConcurrent::run([captureCopy, source, log, previous, selection,
                                               annotations, background,
                                               imageShadow, canvasBoundary,
-                                              backdrop, appSlug, mode, launcher, savedPreview,
+                                              backdrop, appSlug, mode, launcher, savedPreview, torn = tornEdge_,
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
@@ -4236,7 +4264,7 @@ void CaptureEditor::finish(OutputMode mode) {
     };
     const QImage image = renderCapture(captureCopy, selection, annotations,
                                        background, imageShadow,
-                                       canvasBoundary, backdrop);
+                                       canvasBoundary, backdrop, torn);
     const auto retainAfterOutput = qScopeGuard([&] {
       startupTimingMark("capture output ready");
       completion.addResult(result);
@@ -4439,6 +4467,8 @@ void CaptureEditor::handleToolbar(const QString &action) {
     customColorPickerOpen_ = !customColorPickerOpen_;
   } else if (action == QStringLiteral("background"))
     cycleBackground();
+  else if (action == QStringLiteral("torn-edge"))
+    cycleTornEdge();
   else if (action == QStringLiteral("undo")) {
     undoEdit();
   } else if (action == QStringLiteral("redo")) {
@@ -4854,6 +4884,8 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   } else if (event->key() == Qt::Key_W) {
     handOffEditor(!windowedPresentation_);
     return;
+  } else if (event->key() == Qt::Key_J) {
+    cycleTornEdge();
   } else if (event->key() == Qt::Key_B) {
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
       const bool next = !imageShadow_;
@@ -5063,6 +5095,9 @@ QRegion CaptureEditor::liveCanvasDamage(const LiveCanvas &before,
                                         const LiveCanvas &after) const {
   if (before == after)
     return {};
+  // A tear and its shadow re-jag all round the canvas and reach past its edge.
+  if (tornEdge_ != TornEdge::Off)
+    return QRegion(rect());
   // The mat is laid out against the live canvas, so a canvas that grows or
   // shrinks repaints all of it, not only the strip a carried layer happens to
   // cover. A spotlight's dimming spans the whole live canvas too: it arrives
@@ -7413,6 +7448,7 @@ QVector<QPair<QString, QString>> editorHotkeyEntries() {
           {QStringLiteral("Wheel"), QStringLiteral("Zoom selected / tool size")},
           {QStringLiteral("D / O"), QStringLiteral("Redact / OCR text")},
           {QStringLiteral("B / P"), QStringLiteral("Backdrop / Pin on screen")},
+          {QStringLiteral("J"), QStringLiteral("Torn edge")},
           {QStringLiteral("W"), QStringLiteral("Editor to window / overlay")},
           {QStringLiteral("Ctrl+Z"), QStringLiteral("Undo")},
           {QStringLiteral("Ctrl+Shift+Z"), QStringLiteral("Redo")},
@@ -7654,6 +7690,35 @@ void CaptureEditor::paintEdit(QPainter &painter) {
       paintAnnotation(painter, annotation, editScale());
   }
   painter.restore();
+  if (tornEdge_ != TornEdge::Off) {
+    const bool framed =
+        hasMat && canvasBoundaryMode_ == CanvasBoundaryMode::Framed;
+    const qreal margin = !matGrown && framed ? kBackdropMargin : 0.0;
+    const QRectF frame =
+        (matGrown ? previewClip : QRectF(QPointF(), selection_.size()))
+            .adjusted(-margin, -margin, margin, margin);
+    QPainterPath bitten;
+    bitten.addRect(frame);
+    QPainterPath kept;
+    kept.addPolygon(
+        tornOutline(frame.size(), tornEdge_).translated(frame.topLeft()));
+    kept.closeSubpath();
+    // Source mode puts the surround itself back, translucent scrim included.
+    painter.save();
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillPath(bitten.subtracted(kept),
+                     opaqueBackdrop ? chromeTheme().canvasSurface
+                                    : chromeAlpha(chromeTheme().scrim, 160));
+    painter.restore();
+    if (imageShadow_) {
+      QPainterPath outside;
+      outside.addRect(frame.adjusted(-8, -8, 8, 8));
+      painter.save();
+      painter.setClipPath(outside.subtracted(kept), Qt::IntersectClip);
+      paintTornShadow(painter, kept, 1.0);
+      painter.restore();
+    }
+  }
   if (highlighterPreview_) {
     const qreal height =
         highlighterPreviewHeight(highlighterPreview_->annotationSize);
