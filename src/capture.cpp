@@ -41,6 +41,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <utility>
 #include <cerrno>
 #include <cmath>
@@ -479,14 +480,18 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
     const int transform = object.value(QStringLiteral("transform")).toInt();
     int logicalWidth = qRound(rawWidth / std::max<qreal>(scale, 0.01));
     int logicalHeight = qRound(rawHeight / std::max<qreal>(scale, 0.01));
-    if (transform == 1 || transform == 3 || transform == 5 || transform == 7)
+    int pixelWidth = rawWidth;
+    int pixelHeight = rawHeight;
+    if (transform == 1 || transform == 3 || transform == 5 || transform == 7) {
       std::swap(logicalWidth, logicalHeight);
+      std::swap(pixelWidth, pixelHeight);
+    }
 
     monitor.name = object.value(QStringLiteral("name")).toString();
     monitor.geometry = {object.value(QStringLiteral("x")).toInt(),
                         object.value(QStringLiteral("y")).toInt(), logicalWidth,
                         logicalHeight};
-    monitor.pixelSize = {rawWidth, rawHeight};
+    monitor.pixelSize = {pixelWidth, pixelHeight};
     monitor.scale = scale;
     monitor.workspaceId = object.value(QStringLiteral("activeWorkspace"))
                               .toObject()
@@ -1383,8 +1388,13 @@ bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
 }
 
 bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
-                          bool includeWindows, QString &error) {
+                          bool includeWindows, QString &error,
+                          const std::atomic<bool> *cancel) {
   StartupTimingScope timing("monitor pixels + window discovery");
+  if (cancel && cancel->load(std::memory_order_acquire)) {
+    error = QStringLiteral("Screen capture cancelled");
+    return false;
+  }
   capture.monitor = monitor;
   capture.preserveSourceResolution = false;
   const QRect geometry = capture.monitor.geometry;
@@ -1418,9 +1428,13 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
                   .arg(testCapture);
       return false;
     }
-  } else if (!captureOutputSurface(monitor, capture.source, error)) {
+  } else if (!captureOutputSurface(monitor, capture.source, error, cancel)) {
     if (!error.startsWith(QStringLiteral("Screen capture failed:")))
       error = QStringLiteral("Screen capture failed: %1").arg(error);
+    return false;
+  }
+  if (cancel && cancel->load(std::memory_order_acquire)) {
+    error = QStringLiteral("Screen capture cancelled");
     return false;
   }
   startupTimingMark("output pixels available");
@@ -1428,7 +1442,22 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   capture.previewSize = geometry.size();
 
   if (includeWindows) {
-    if (!clients.waitForFinished(10000)) {
+    QDeadlineTimer deadline(10000);
+    bool finished = false;
+    while (!deadline.hasExpired()) {
+      if (cancel && cancel->load(std::memory_order_acquire)) {
+        error = QStringLiteral("Screen capture cancelled");
+        return false;
+      }
+      const qint64 remaining = std::max<qint64>(1, deadline.remainingTime());
+      const int stepMs = static_cast<int>(
+          cancel ? std::min<qint64>(25, remaining) : remaining);
+      if (clients.waitForFinished(stepMs)) {
+        finished = true;
+        break;
+      }
+    }
+    if (!finished) {
       clients.kill();
       clients.waitForFinished(1000);
     } else if (clients.exitStatus() == QProcess::NormalExit &&
@@ -2780,6 +2809,74 @@ bool notifySavedCaptures() {
   return qEnvironmentVariableIntValue("OMASNAP_NOTIFY") == 1;
 }
 
+QString formatCaptureSizeSummary(const QSize &size, qint64 fileBytes) {
+  if (!size.isValid() || fileBytes < 0)
+    return {};
+  const QLocale locale;
+  return QStringLiteral("%1 × %2 · %3")
+      .arg(locale.toString(size.width()), locale.toString(size.height()),
+           locale.formattedDataSize(fileBytes, 1, QLocale::DataSizeSIFormat));
+}
+
+bool isNotificationLayerOccludedInJson(const QByteArray &layersJson,
+                                       const QString &monitorName) {
+  if (monitorName.isEmpty() || layersJson.isEmpty())
+    return false;
+  QJsonParseError parseError;
+  const QJsonDocument doc = QJsonDocument::fromJson(layersJson, &parseError);
+  if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+    return false;
+  const QJsonValue monitorValue = doc.object().value(monitorName);
+  if (!monitorValue.isObject())
+    return false;
+  const QJsonValue levelsValue =
+      monitorValue.toObject().value(QStringLiteral("levels"));
+  if (!levelsValue.isObject())
+    return false;
+  const QJsonValue overlayValue =
+      levelsValue.toObject().value(QStringLiteral("3"));
+  if (!overlayValue.isArray())
+    return false;
+
+  const QJsonArray layers = overlayValue.toArray();
+  qsizetype notifIndex = -1;
+  for (qsizetype i = 0; i < layers.size(); ++i) {
+    const QJsonObject obj = layers.at(i).toObject();
+    if (obj.value(QStringLiteral("namespace")).toString() ==
+        QLatin1String("omarchy-notifications")) {
+      notifIndex = i;
+    }
+  }
+  if (notifIndex < 0)
+    return false;
+
+  for (qsizetype i = notifIndex + 1; i < layers.size(); ++i) {
+    const QJsonObject obj = layers.at(i).toObject();
+    const QString ns = obj.value(QStringLiteral("namespace")).toString();
+    if (ns == QLatin1String("omarchy-notifications") ||
+        isOmasnapLayerNamespace(ns)) {
+      continue;
+    }
+    const double alpha = obj.value(QStringLiteral("alpha")).toDouble(1.0);
+    const double w = obj.value(QStringLiteral("w")).toDouble(0.0);
+    const double h = obj.value(QStringLiteral("h")).toDouble(0.0);
+    if (alpha > 0.0 && w > 0.0 && h > 0.0)
+      return true;
+  }
+  return false;
+}
+
+bool isNotificationLayerOccluded(const QString &monitorName) {
+  if (monitorName.isEmpty())
+    return false;
+  const ProcessResult result = runProcess(
+      QStringLiteral("hyprctl"),
+      {QStringLiteral("-j"), QStringLiteral("layers")}, {}, 400);
+  if (!result.finished || result.exitCode != 0)
+    return false;
+  return isNotificationLayerOccludedInJson(result.output, monitorName);
+}
+
 namespace {
 
 // The --notify toast's wording lives in Omarchy's catalog under these keys.
@@ -2790,8 +2887,8 @@ constexpr std::array<std::pair<const char *, const char *>, 4> kOmarchyText{{
     {"Edit", "capture.screenshotEdit"},
 }};
 
-/// Looks up the toast's wording with omarchy-i18n, all at once. English
-/// stays wherever a lookup fails or Omarchy has no entry and echoes the key.
+} // namespace
+
 std::function<QString(const QString &)> omarchyText() {
   std::array<QProcess, kOmarchyText.size()> lookups;
   for (std::size_t index = 0; index < kOmarchyText.size(); ++index)
@@ -2812,8 +2909,6 @@ std::function<QString(const QString &)> omarchyText() {
   }
   return [words](const QString &english) { return words.value(english, english); };
 }
-
-} // namespace
 
 QStringList captureNotificationArguments(
     const QString &message, const QString &imagePath, const QString &recentId,
@@ -2845,12 +2940,9 @@ QStringList captureNotificationArguments(
   const QSize size = QImageReader(imagePath).size();
   const QFileInfo file(imagePath);
   if (size.isValid() && file.exists()) {
-    const QLocale locale;
-    arguments << QStringLiteral("%1 × %2 · %3")
-                     .arg(locale.toString(size.width()),
-                          locale.toString(size.height()),
-                          locale.formattedDataSize(file.size(), 1,
-                                                   QLocale::DataSizeSIFormat));
+    const QString summary = formatCaptureSizeSummary(size, file.size());
+    if (!summary.isEmpty())
+      arguments << summary;
   }
   // Each action's argv runs without shell parsing, with the --with words
   // appended, so the path stays one word however it is spelled.
@@ -2870,12 +2962,14 @@ QStringList captureNotificationArguments(
 
 void sendCaptureNotification(
     const QString &message, const QString &imagePath, const QString &recentId,
-    const std::function<bool(const QString &, const QStringList &)> &launcher) {
+    const std::function<bool(const QString &, const QStringList &)> &launcher,
+    const std::function<QString(const QString &)> &text) {
   const QString program = QStringLiteral("omarchy-notification-send");
   const bool toast = notifySavedCaptures() && !imagePath.isEmpty();
-  const QStringList arguments = captureNotificationArguments(
-      message, imagePath, recentId, toast,
-      toast ? omarchyText() : std::function<QString(const QString &)>{});
+  const auto lookup = toast ? (text ? text : omarchyText())
+                            : std::function<QString(const QString &)>{};
+  const QStringList arguments =
+      captureNotificationArguments(message, imagePath, recentId, toast, lookup);
   if (!(launcher ? launcher(program, arguments)
                  : QProcess::startDetached(program, arguments)))
     qWarning("Could not start %s", qPrintable(program));
