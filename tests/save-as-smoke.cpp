@@ -1,6 +1,7 @@
 /** @fileoverview Save As atomically exports PNG and returns a saved preview. */
 #include "save-as-smoke.hpp"
 #include "capture.hpp"
+#include "cli-path.hpp"
 #include "editor.hpp"
 #include "recent-snaps.hpp"
 #include "pin-file.hpp"
@@ -22,6 +23,7 @@
 #include <QWidget>
 #include <QWindow>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QPlainTextEdit>
@@ -35,6 +37,8 @@
 #include <QtTest/qtestkeyboard.h>
 
 #include <memory>
+
+#include <unistd.h>
 
 namespace {
 template <typename Predicate> bool waitUntil(Predicate ready) {
@@ -435,6 +439,200 @@ bool runSaveAsSmoke(QString &error) {
     editor.reset();
     if (QImage(output).isNull()) {
       error = QStringLiteral("Destroying editor interrupted accepted Save As output");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool runOpenedFileSaveSmoke(QString &error) {
+  // An image opened from a file saves beside it, in its folder's own
+  // spelling, even when the screenshots folder differs from it only in case.
+  const QTemporaryDir directory;
+  if (!directory.isValid()) {
+    error = QStringLiteral("Could not create opened-file test directory");
+    return false;
+  }
+  const QByteArray previousRecents = qgetenv("OMASNAP_RECENT_DIR");
+  const QByteArray previousOutput = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  const auto restoreEnvironment = qScopeGuard([&] {
+    previousRecents.isNull() ? qunsetenv("OMASNAP_RECENT_DIR")
+                             : qputenv("OMASNAP_RECENT_DIR", previousRecents);
+    previousOutput.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
+                            : qputenv("OMASNAP_SCREENSHOT_DIR", previousOutput);
+  });
+  qputenv("OMASNAP_RECENT_DIR", directory.filePath(QStringLiteral("recent")).toUtf8());
+  const QString screenshots = directory.filePath(QStringLiteral("Screenshots"));
+  const QString opened = directory.filePath(QStringLiteral("screenshots"));
+  qputenv("OMASNAP_SCREENSHOT_DIR", screenshots.toUtf8());
+  if (!QDir().mkpath(screenshots) || !QDir().mkpath(opened)) {
+    error = QStringLiteral("Could not create the opened-file folders");
+    return false;
+  }
+  QImage original(100, 80, QImage::Format_ARGB32);
+  original.fill(Qt::red);
+  const QString originalPath = QDir(opened).filePath(QStringLiteral("photo.png"));
+  if (!savePngFile(original, originalPath, error))
+    return false;
+  QFile originalFile(originalPath);
+  if (!originalFile.open(QIODevice::ReadOnly)) {
+    error = QStringLiteral("Could not read the opened-file fixture");
+    return false;
+  }
+  const QByteArray originalBytes = originalFile.readAll();
+  originalFile.close();
+
+  if (openedImageSaveDirectory(originalPath) != opened) {
+    error = QStringLiteral("An opened image's folder was not its save folder: %1")
+                .arg(openedImageSaveDirectory(originalPath));
+    return false;
+  }
+  // An image in a state or cache folder, such as Omarchy's clipboard
+  // history, which Omarchy sweeps, keeps the screenshots folder.
+  {
+    const QByteArray previousState = qgetenv("XDG_STATE_HOME");
+    const auto restoreState = qScopeGuard([&] {
+      previousState.isNull() ? qunsetenv("XDG_STATE_HOME")
+                             : qputenv("XDG_STATE_HOME", previousState);
+    });
+    const QString state = directory.filePath(QStringLiteral("state"));
+    qputenv("XDG_STATE_HOME", state.toUtf8());
+    const QString history = QDir(state).filePath(QStringLiteral("omarchy/clipboard-images"));
+    const QString historyImage = QDir(history).filePath(QStringLiteral("photo.png"));
+    if (!QDir().mkpath(history) || !savePngFile(original, historyImage, error) ||
+        !openedImageSaveDirectory(historyImage).isEmpty()) {
+      error = QStringLiteral("An image in the state folder became the save folder: %1")
+                  .arg(openedImageSaveDirectory(historyImage));
+      return false;
+    }
+  }
+  // A folder that can't be written falls back to the screenshots folder.
+  // Root ignores the permission bits this relies on.
+  if (::geteuid() != 0) {
+    const QString locked = directory.filePath(QStringLiteral("read-only"));
+    const QString lockedImage = QDir(locked).filePath(QStringLiteral("photo.png"));
+    const bool prepared =
+        QDir().mkpath(locked) && savePngFile(original, lockedImage, error) &&
+        QFile::setPermissions(locked, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+    const QString fallback = openedImageSaveDirectory(lockedImage);
+    static_cast<void>(QFile::setPermissions(
+        locked, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    if (!prepared || !fallback.isEmpty()) {
+      error = QStringLiteral("A read-only folder became the save folder: %1").arg(fallback);
+      return false;
+    }
+  }
+
+  // The folder travels with the document: handoffs, pins and the recent
+  // shelf all reopen from a written log.
+  OperationLog log;
+  log.saveDirectory = opened;
+  const QString logPath = directory.filePath(QStringLiteral("log.json"));
+  OperationLog reloaded;
+  if (!saveOperationLog(logPath, log, error) ||
+      !loadOperationLog(logPath, reloaded, error) ||
+      reloaded.saveDirectory != opened) {
+    error = QStringLiteral("The operation log lost its save folder: %1").arg(error);
+    return false;
+  }
+
+  QStringList previews;
+  const auto cleanupPreviews = qScopeGuard([&] {
+    for (const QString &path : previews) {
+      const PinSnapshotFile owned(path);
+    }
+  });
+  const auto pngsIn = [](const QString &folder) {
+    return QDir(folder).entryList({QStringLiteral("*.png")}, QDir::Files);
+  };
+  CaptureData capture;
+  describeFileCapture(capture, original, log);
+  {
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    editor.setProcessLauncherForTest([&](const QString &, const QStringList &args) {
+      if (args.size() != 2 || args.first() != QStringLiteral("--preview"))
+        return false;
+      previews.push_back(args.last());
+      return true;
+    });
+    editor.show();
+    const QImage expected = editor.renderCurrentOutput();
+    QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
+    editor.waitForExport();
+    const QStringList saved = pngsIn(opened);
+    const QString savedPath =
+        saved.size() == 2 ? QDir(opened).filePath(saved.value(
+                                saved.first() == QStringLiteral("photo.png") ? 1 : 0))
+                          : QString();
+    if (savedPath.isEmpty() || !pngsIn(screenshots).isEmpty() ||
+        QImage(savedPath).convertToFormat(expected.format()) != expected) {
+      error = QStringLiteral("Save of an opened image did not land beside it: "
+                             "opened=[%1] screenshots=[%2]")
+                  .arg(saved.join(QStringLiteral(", ")),
+                       pngsIn(screenshots).join(QStringLiteral(", ")));
+      return false;
+    }
+    if (!originalFile.open(QIODevice::ReadOnly) ||
+        originalFile.readAll() != originalBytes) {
+      error = QStringLiteral("Saving an opened image changed the original");
+      return false;
+    }
+    originalFile.close();
+    OperationLog retained;
+    const auto recent = findRecentSnap(editor.recentId_, &error);
+    if (!recent || !loadOperationLog(recent->logPath, retained, error) ||
+        retained.saveDirectory != opened) {
+      error = QStringLiteral("The recent capture lost the opened image's folder");
+      return false;
+    }
+  }
+  {
+    // Save As starts in the same folder.
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    editor.show();
+    QCoreApplication::processEvents();
+    editor.saveAs();
+    if (!waitUntil([] { return saveDialog() != nullptr; })) {
+      error = QStringLiteral("Opened image's Save As did not open");
+      return false;
+    }
+    auto *dialog = saveDialog();
+    const QString start = dialog->directory().absolutePath();
+    dialog->reject();
+    if (!waitUntil([&] { return !editor.busy_ && saveDialog() == nullptr; }) ||
+        start != opened) {
+      error = QStringLiteral("Opened image's Save As started in %1").arg(start);
+      return false;
+    }
+    // Back in Select (a dismissed scroll panel), the next capture is a new
+    // document and saves to the screenshots folder.
+    editor.returnToSelectForTest();
+    if (!editor.currentOperationLog().saveDirectory.isEmpty()) {
+      error = QStringLiteral("Returning to Select kept the opened image's folder");
+      return false;
+    }
+    editor.close();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  }
+  {
+    // Control: a document with no folder of its own (a capture) still saves
+    // to the screenshots folder.
+    CaptureData fresh;
+    describeFileCapture(fresh, original, {});
+    CaptureEditor editor(fresh, CaptureEditor::CaptureMode::File);
+    editor.setProcessLauncherForTest([&](const QString &, const QStringList &args) {
+      if (args.size() != 2 || args.first() != QStringLiteral("--preview"))
+        return false;
+      previews.push_back(args.last());
+      return true;
+    });
+    editor.show();
+    QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
+    editor.waitForExport();
+    if (pngsIn(screenshots).size() != 1 || pngsIn(opened).size() != 2) {
+      error = QStringLiteral("A capture's Save left the screenshots folder");
       return false;
     }
   }

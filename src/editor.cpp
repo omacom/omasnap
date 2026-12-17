@@ -823,6 +823,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   pristineLogicalSize_ = capture_.previewSize;
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
+  saveDirectory_ = log.saveDirectory;
   paletteConfig_ = loadPaletteConfig(defaultConfigPath());
   startupTimingMark("palette config loaded");
   customColor_ = paletteConfig_.custom;
@@ -2925,6 +2926,7 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  log.saveDirectory = saveDirectory_;
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -2945,6 +2947,7 @@ bool CaptureEditor::restoreOperationLog(const QString &path, QString &error) {
     return false;
   if (!log.recentId.isEmpty())
     recentId_ = log.recentId;
+  saveDirectory_ = log.saveDirectory;
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
   nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
@@ -4280,7 +4283,8 @@ void CaptureEditor::finish(OutputMode mode) {
       }
     }
     if (mode == OutputMode::Save || mode == OutputMode::Both || autosave) {
-      result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
+      result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug,
+                                               log.saveDirectory);
       if (result.saved.isEmpty()) {
         QFile::remove(exportPath);
         result.error = error;
@@ -6889,6 +6893,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   pinDocument_.reset();
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
+  saveDirectory_ = log.saveDirectory;
   editingRecent_.reset();
   // The editor normally works on a region of the frozen screen. Here it is
   // handed an image instead (a stitched scroll, a shelved capture, a file)
@@ -6939,6 +6944,7 @@ void CaptureEditor::returnToSelect() {
   pinDocument_.reset();
   editingRecent_.reset();
   recentId_ = QUuid::createUuid().toString(QUuid::Id128);
+  saveDirectory_.clear();
   if (textEditing()) {
     textEditor_->clear();
     textEditor_->hide();

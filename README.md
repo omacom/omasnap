@@ -269,6 +269,11 @@ omasnap ~/Pictures/Screenshots/screenshot-2026-08-11_10-00-00.png
 omasnap --file /path/to/capture.png
 ```
 
+Saving an opened image writes a new timestamped PNG beside the original, which
+is left as it is, and Save As starts in that folder. Captures, clipboard images,
+and images in folders that can't be written or that sit under the state or cache
+directories (such as Omarchy's clipboard history) use the screenshots directory.
+
 New PNG exports retain their logical display size, so reopening a 2× capture
 from Omaroll or a file browser keeps its original size in the annotator while
 preserving every native pixel. This also covers cropped, framed, and scrolling
@@ -384,7 +389,7 @@ The default keeps the date first so the folder always sorts chronologically:
 literal text (`screenshot-` is just a string). A name that already exists
 gets `-2`, `-3`, … appended.
 
-Environment overrides (`OMASNAP_SCREENSHOT_DIR` takes precedence over the config):
+Environment overrides (`OMASNAP_SCREENSHOT_DIR` takes precedence over the config; an image opened from a file saves in its own folder before either):
 
 ```bash
 OMASNAP_SCREENSHOT_DIR="$HOME/Pictures/Captures" omasnap

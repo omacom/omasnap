@@ -664,6 +664,7 @@ private:
   void redoEdit();
   void selectWindowInDirection(int key);
   friend bool runSaveAsSmoke(QString &error);
+  friend bool runOpenedFileSaveSmoke(QString &error);
   void cancelSaveAs();
   void restoreSaveAsFocus();
   void saveAs();
@@ -774,6 +775,8 @@ private:
   CaptureMode editedMode_ = CaptureMode::Region;
   std::optional<RecentSnap> editingRecent_;
   QString recentId_;
+  /// OperationLog::saveDirectory of the document being edited.
+  QString saveDirectory_;
   QVector<RecentSnap> recents_;
   QFutureWatcher<QVector<RecentSnap>> recentsWatcher_;
   bool recentsLoading_ = false;
