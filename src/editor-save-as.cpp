@@ -196,7 +196,7 @@ void CaptureEditor::saveAsToPath(const QString &path) {
        boundary = canvasBoundaryMode_, backdrop = customBackdrop_,
        source = pristineSource_, log = currentOperationLog(),
        previous = editingRecent_, document = pinDocument_,
-       launcher = processLauncher_, path](QPromise<QString> &completion) {
+       launcher = processLauncher_, path](QPromise<QString> &completion) mutable {
     RecentSnapWriter recent(log.recentId);
     const QImage image = renderCapture(capture, selection, annotations,
                                        background, shadow, boundary, backdrop);
@@ -219,6 +219,9 @@ void CaptureEditor::saveAsToPath(const QString &path) {
       if (announced && document)
         document->finishSavedPreview(log, path);
     }
+    // Release the shared pin lock before publishing completion so closing the
+    // originating pin does not race the worker thread's QRunnable teardown.
+    document.reset();
     // Close as soon as the file is announced; retain the editable source and
     // log afterward, just as other completed captures do. Skip retention when
     // writing the file failed so an earlier recent entry is not evicted while

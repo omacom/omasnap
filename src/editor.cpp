@@ -1127,6 +1127,7 @@ CaptureEditor::~CaptureEditor() {
   finishWatcher_.waitForFinished();
   pinWatcher_.waitForFinished();
   dismissFuture_.waitForFinished();
+  handoffFuture_.waitForFinished();
   clipboardCopyWatcher_.waitForFinished();
   if (!pendingClipboardHex_.isEmpty()) {
     QString clipboardError;
@@ -3435,7 +3436,6 @@ void CaptureEditor::handOffEditor(bool toWindow) {
   const OperationLog log = currentOperationLog();
   const QString program = QCoreApplication::applicationFilePath();
   const auto launcher = processLauncher_;
-  const auto pinDocument = pinDocument_;
   const QString monitor = windowedPresentation_ && screen()
                               ? screen()->name() : capture_.monitor.name;
   auto *watcher = new QFutureWatcher<QString>(this);
@@ -3452,7 +3452,7 @@ void CaptureEditor::handOffEditor(bool toWindow) {
       setStatus(error);
     }
   });
-  watcher->setFuture(QtConcurrent::run([source, log, program, toWindow, launcher, pendingSnapshot, monitor, pinDocument]() mutable {
+  handoffFuture_ = QtConcurrent::run([source, log, program, toWindow, launcher, pendingSnapshot, monitor, pinDocument = pinDocument_]() mutable {
     // A replacement process waits only briefly for the instance lock.
     // Finish existing persistence here, without blocking the GUI, before it
     // can ask this process to exit. Coalesced autosaves are suppressed above.
@@ -3485,7 +3485,8 @@ void CaptureEditor::handOffEditor(bool toWindow) {
     QFile::remove(operationLogPath(path));
     QFile::remove(path + QStringLiteral(".handoff"));
     return error;
-  }));
+  });
+  watcher->setFuture(handoffFuture_);
 }
 
 void CaptureEditor::waitForReopen() {
@@ -3685,7 +3686,6 @@ void CaptureEditor::dismissEditor(bool remember) {
   setEnabled(false);
   setStatus(pinDocument_ ? QStringLiteral("Returning to pinned capture…")
                         : QStringLiteral("Keeping recent capture…"));
-  const auto document = pinDocument_;
   const CaptureData capture = capture_;
   const QImage source = pristineSource_;
   const auto previous = editingRecent_;
@@ -3708,8 +3708,8 @@ void CaptureEditor::dismissEditor(bool remember) {
       setStatus(error);
   });
   dismissFuture_ = QtConcurrent::run(
-      [document, capture, source, previous, remember, selection, annotations,
-       background, shadow, boundary, backdrop, log](QPromise<QString> &completion) {
+      [document = pinDocument_, capture, source, previous, remember, selection, annotations,
+       background, shadow, boundary, backdrop, log](QPromise<QString> &completion) mutable {
     QString error;
     // Reserve before updating the pin: an immediate Edit waits for its full
     // working document rather than opening an older or flattened version.
@@ -3724,6 +3724,9 @@ void CaptureEditor::dismissEditor(bool remember) {
                             renderedCaptureLogicalSize(capture, image.size()),
                             error, log.recentId))
       static_cast<void>(saveOperationLog(operationLogPath(document->path()), log, error));
+    // Release the shared pin lock before publishing completion so closing the
+    // originating pin does not race the worker thread's QRunnable teardown.
+    document.reset();
     completion.addResult(error);
     if (recent)
       rememberCapture(*recent, source, log, image, previous);
@@ -4238,6 +4241,7 @@ void CaptureEditor::finish(OutputMode mode) {
                                        background, imageShadow,
                                        canvasBoundary, backdrop);
     const auto retainAfterOutput = qScopeGuard([&] {
+      document.reset();
       startupTimingMark("capture output ready");
       completion.addResult(result);
       const bool remembered = rememberCapture(recent, source, log, image, previous);
