@@ -75,8 +75,7 @@ QImage preparePngColorSpace(const QImage &image) {
   if (icc.size() >= kMinIccProfileBytes) {
     const quint32 declared = qFromBigEndian<quint32>(icc.constData());
     if (declared >= static_cast<quint32>(kMinIccProfileBytes) &&
-        static_cast<quint64>(declared) < static_cast<quint64>(icc.size()) &&
-        (declared & 3) == 0) {
+        static_cast<quint64>(declared) < static_cast<quint64>(icc.size())) {
       const QColorSpace trimmed = QColorSpace::fromIccProfile(
           icc.left(static_cast<qsizetype>(declared)));
       if (trimmed.isValid() && trimmed == original &&

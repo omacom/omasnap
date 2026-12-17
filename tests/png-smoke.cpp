@@ -260,6 +260,14 @@ bool runPngSmoke(QString &error) {
                           QStringLiteral("DisplayP3-non-4-byte-aligned-declared"))) {
     return false;
   }
+  QByteArray version2Icc = unalignedHeader;
+  version2Icc[8] = 2;
+  version2Icc[9] = 0x20;
+  if (!checkMismatchedIcc(cleanP3, version2Icc,
+                          version2Icc + QByteArray(2, '\0'), true,
+                          QStringLiteral("DisplayP3-v2-trailing-2-byte"))) {
+    return false;
+  }
 
   // Exercise the file-open -> render -> save + recent-snap path with a
   // disposable JPEG carrying the odd-length Display P3 ICC profile.
