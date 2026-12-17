@@ -371,6 +371,9 @@ public:
   /// Whether the shelf is fanned out. Test accessor.
   [[nodiscard]] bool recentsOpenForTest() const { return recentsOpen_; }
   [[nodiscard]] bool recentsHiddenForTest() const { return recentsHidden_; }
+  [[nodiscard]] bool recentsYieldingForTest() const {
+    return recentsYieldToDrag();
+  }
   /// Widget rect of shelf card `index` at its settled position (fanned when
   /// open, stacked when not), or null. Test accessor.
   [[nodiscard]] QRectF recentCardRectForTest(int index) const;
@@ -617,6 +620,7 @@ private:
   void loadRecents();
   [[nodiscard]] QVector<RecentCard> recentCards(qreal fan) const;
   [[nodiscard]] QRectF recentsHotZone() const;
+  [[nodiscard]] bool recentsYieldToDrag() const;
   [[nodiscard]] int recentAt(const QPointF &position) const;
   void setRecentsOpen(bool open);
   void trackRecentsHover();

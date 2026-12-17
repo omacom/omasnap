@@ -303,7 +303,9 @@ on a shelf of the five most recent under
 `~/.local/state/omasnap/recent/` (`OMASNAP_RECENT_DIR` overrides). The shelf is
 hidden by default: press `Space` in the select overlay to show them as a small
 stack of cards on the right; hovering fans them out and clicking one reopens that
-capture in the editor, undo history intact, in place of a new screenshot. Later
+capture in the editor, undo history intact, in place of a new screenshot. A
+region drag that reaches the stack hides it, so the pixels underneath stay
+visible while they are selected. Later
 captures keep the shelf shown until `Space` hides it again. No annotation, Copy, Save, or pin action is required: the
 shot remains available after its floating preview expires or closes. Dismissing
 the editor with `Esc` also remembers its current edits. Editing the same shot
