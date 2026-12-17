@@ -422,13 +422,16 @@ QString runtimePath(const QString &name) {
   return runtime.isEmpty() ? QString() : QDir(runtime).filePath(name);
 }
 
-QString suggestedScreenshotPathImpl(const QString &appSlug) {
-  // Precedence: OMASNAP_SCREENSHOT_DIR, then [output] directory in the
-  // config, then ~/Pictures/Screenshots. The filename pattern comes from
-  // [output] filename; its default keeps the date first so the folder always
-  // sorts chronologically.
+QString suggestedScreenshotPathImpl(const QString &appSlug,
+                                   const QString &directory) {
+  // Precedence: the opened image's own folder, then OMASNAP_SCREENSHOT_DIR,
+  // then [output] directory in the config, then ~/Pictures/Screenshots. The
+  // filename pattern comes from [output] filename; its default keeps the date
+  // first so the folder always sorts chronologically.
   const OutputConfig config = loadOutputConfig(defaultConfigPath());
-  QString root = qEnvironmentVariable("OMASNAP_SCREENSHOT_DIR");
+  QString root = directory;
+  if (root.isEmpty())
+    root = qEnvironmentVariable("OMASNAP_SCREENSHOT_DIR");
   if (root.isEmpty())
     root = config.directory;
   if (root.isEmpty())
@@ -439,8 +442,9 @@ QString suggestedScreenshotPathImpl(const QString &appSlug) {
       config.filename, QDateTime::currentDateTime(), appSlug));
 }
 
-QString screenshotTargetPath(QString &error, const QString &appSlug) {
-  const QString suggested = suggestedScreenshotPathImpl(appSlug);
+QString screenshotTargetPath(QString &error, const QString &appSlug,
+                             const QString &directory = {}) {
+  const QString suggested = suggestedScreenshotPathImpl(appSlug, directory);
   const QFileInfo file(suggested);
   const QString root = file.absolutePath();
   if (!QDir().mkpath(root)) {
@@ -1861,13 +1865,15 @@ QString dominantAppClass(const QVector<WindowTarget> &windows,
   return best;
 }
 
-QString suggestedScreenshotPath(const QString &appSlug) {
-  return suggestedScreenshotPathImpl(appSlug);
+QString suggestedScreenshotPath(const QString &appSlug,
+                                const QString &directory) {
+  return suggestedScreenshotPathImpl(appSlug, directory);
 }
 
 QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
-                                  const QString &appSlug) {
-  const QString targetPath = screenshotTargetPath(error, appSlug);
+                                  const QString &appSlug,
+                                  const QString &directory) {
+  const QString targetPath = screenshotTargetPath(error, appSlug, directory);
   if (targetPath.isEmpty())
     return {};
   if (QFile::rename(sourcePath, targetPath))
@@ -2619,6 +2625,8 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
     root.insert(QStringLiteral("recentId"), log.recentId);
   if (!log.savedPath.isEmpty())
     root.insert(QStringLiteral("savedPath"), log.savedPath);
+  if (!log.saveDirectory.isEmpty())
+    root.insert(QStringLiteral("saveDirectory"), log.saveDirectory);
   if (log.previewSize.isValid()) {
     root.insert(QStringLiteral("previewWidth"), log.previewSize.width());
     root.insert(QStringLiteral("previewHeight"), log.previewSize.height());
@@ -2685,6 +2693,8 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
   loaded.nextMarker = root.value(QStringLiteral("nextMarker")).toInt(1);
   loaded.recentId = root.value(QStringLiteral("recentId")).toString();
   loaded.savedPath = root.value(QStringLiteral("savedPath")).toString();
+  loaded.saveDirectory =
+      root.value(QStringLiteral("saveDirectory")).toString();
   loaded.previewSize =
       QSize(root.value(QStringLiteral("previewWidth")).toInt(),
             root.value(QStringLiteral("previewHeight")).toInt());

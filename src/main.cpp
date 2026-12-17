@@ -358,7 +358,13 @@ int main(int argc, char **argv) {
       }
       // Ownership of private handoff files ends once both source and log
       // are in memory. Ordinary user files are excluded by the helper.
-      removeEditorHandoff(localFile, parser.value(QStringLiteral("handoff-token")));
+      const QString handoffToken = parser.value(QStringLiteral("handoff-token"));
+      removeEditorHandoff(localFile, handoffToken);
+      // An image of the user's own saves beside it, where it can. Omasnap's
+      // own documents (a handoff, a pin, a shelved capture) keep the folder
+      // their log has.
+      if (handoffToken.isEmpty() && !pinDocument && !reopenedRecent)
+        restoredLog.saveDirectory = openedImageSaveDirectory(localFile);
     }
     describeFileCapture(capture, image, restoredLog);
     capture.monitor.name = parser.value(QStringLiteral("handoff-monitor"));
