@@ -14,6 +14,7 @@
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -33,7 +34,9 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QStandardPaths>
+#include <QtTypes>
 
 #include <QUrl>
 #include <QUuid>
@@ -319,11 +322,16 @@ struct ProcessResult {
   QByteArray error;
   int exitCode = -1;
   bool finished = false;
+  bool outputTooLarge = false;
 };
 
+/// Runs `program` and collects its output. With `maxOutputBytes` set, stdout
+/// is read as it arrives and the process is stopped as soon as it exceeds
+/// that size, so a large or endless stream is never buffered in full.
 ProcessResult runProcess(const QString &program, const QStringList &arguments,
                          const QByteArray &input = {}, int timeoutMs = 10000,
-                         const QProcessEnvironment &environment = {}) {
+                         const QProcessEnvironment &environment = {},
+                         qint64 maxOutputBytes = -1) {
   QProcess process;
   process.setProcessChannelMode(QProcess::SeparateChannels);
   if (!environment.isEmpty())
@@ -335,11 +343,51 @@ ProcessResult runProcess(const QString &program, const QStringList &arguments,
   if (!input.isEmpty())
     process.write(input);
   process.closeWriteChannel();
+  if (maxOutputBytes >= 0) {
+    QByteArray output;
+    const QDeadlineTimer deadline(timeoutMs);
+    while (process.state() != QProcess::NotRunning && !deadline.hasExpired()) {
+      const int remaining =
+          static_cast<int>(std::max<qint64>(1, deadline.remainingTime()));
+      const bool ready = process.waitForReadyRead(remaining);
+      output += process.readAllStandardOutput();
+      if (output.size() > maxOutputBytes)
+        break;
+      // Once the child closes stdout before exiting, waitForReadyRead()
+      // returns false immediately; wait for exit instead of busy-spinning.
+      if (!ready && process.state() != QProcess::NotRunning) {
+        const qint64 waitMs = deadline.remainingTime();
+        if (waitMs > 0)
+          process.waitForFinished(static_cast<int>(waitMs));
+      }
+    }
+    output += process.readAllStandardOutput();
+    if (output.size() > maxOutputBytes) {
+      process.kill();
+      process.waitForFinished(1000);
+      ProcessResult refused;
+      refused.outputTooLarge = true;
+      return refused;
+    }
+    const bool finished = process.state() == QProcess::NotRunning;
+    if (!finished) {
+      process.kill();
+      process.waitForFinished(1000);
+    }
+    const bool normalExit =
+        finished && process.exitStatus() == QProcess::NormalExit;
+    return {output, process.readAllStandardError(),
+            normalExit ? process.exitCode() : -1, normalExit};
+  }
   const bool finished = process.waitForFinished(timeoutMs);
-  if (!finished)
+  if (!finished) {
     process.kill();
+    process.waitForFinished(1000);
+  }
+  const bool normalExit =
+      finished && process.exitStatus() == QProcess::NormalExit;
   return {process.readAllStandardOutput(), process.readAllStandardError(),
-          finished ? process.exitCode() : -1, finished};
+          normalExit ? process.exitCode() : -1, normalExit};
 }
 
 bool copyToWaylandClipboard(const QString &mimeType, const QByteArray &payload,
@@ -1320,11 +1368,12 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
   painter.restore();
 }
 
-bool probeFocusedMonitor(MonitorInfo &monitor, QString &error) {
+bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
   StartupTimingScope timing("hyprctl monitors + parse");
   const ProcessResult monitors =
       runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("monitors"), QStringLiteral("-j")});
+                 {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
+                 timeoutMs);
   if (!monitors.finished || monitors.exitCode != 0 ||
       !parseMonitor(monitors.output, monitor, error)) {
     if (error.isEmpty())
@@ -1348,6 +1397,12 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   // Window discovery is independent of the screen grab, so let the hyprctl
   // round trip overlap the in-process output capture.
   QProcess clients;
+  const auto reapClients = qScopeGuard([&clients] {
+    if (clients.state() != QProcess::NotRunning) {
+      clients.kill();
+      clients.waitForFinished(1000);
+    }
+  });
   if (includeWindows) {
     clients.setProcessChannelMode(QProcess::SeparateChannels);
     clients.start(QStringLiteral("hyprctl"),
@@ -1380,11 +1435,14 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   capture.previewSize = geometry.size();
 
   if (includeWindows) {
-    if (!clients.waitForFinished(10000))
+    if (!clients.waitForFinished(10000)) {
       clients.kill();
-    else if (clients.exitCode() == 0)
+      clients.waitForFinished(1000);
+    } else if (clients.exitStatus() == QProcess::NormalExit &&
+               clients.exitCode() == 0) {
       capture.windows =
           parseWindows(clients.readAllStandardOutput(), capture.monitor);
+    }
     startupTimingMark("hyprctl clients collected");
   }
   return true;
@@ -1412,9 +1470,26 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       capture.source.width() / static_cast<qreal>(capture.previewSize.width());
   const qreal sourceScaleY =
       capture.source.height() / static_cast<qreal>(capture.previewSize.height());
-  // A document already has its final pixels. Its integer logical size can
-  // round at fractional scales; do not resize the image to undo that rounding.
-  const bool highDpi = capture.monitor.scale > 1.0 && !capture.preserveSourceResolution;
+  // Loaded documents keep their own density; fresh buffers may differ by
+  // one pixel because the monitor's logical dimensions are rounded.
+  const bool highDpi =
+      capture.monitor.scale > 1.0 && !capture.preserveSourceResolution;
+  const QSize nativeSize(
+      qRound(capture.previewSize.width() * capture.monitor.scale),
+      qRound(capture.previewSize.height() * capture.monitor.scale));
+  const bool nativeDensity =
+      !highDpi ||
+      (std::abs(capture.source.width() - nativeSize.width()) <= 1 &&
+       std::abs(capture.source.height() - nativeSize.height()) <= 1);
+  // Keep an unedited native crop intact instead of resampling its rounded
+  // edges. Other source densities retain the existing normalization path.
+  if (nativeDensity && annotations.isEmpty() &&
+      (backgroundStyle == BackgroundStyle::None ||
+       backgroundStyle == BackgroundStyle::Off)) {
+    setPngLogicalSize(cropped,
+                      renderedCaptureLogicalSize(capture, cropped.size()));
+    return cropped;
+  }
   const QSizeF outputScale = captureOutputScale(capture);
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
@@ -1552,7 +1627,14 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   painter.save();
   painter.translate(marginX, marginY);
   painter.scale(scaleX, scaleY);
-  painter.setClipRect(QRectF(QPointF(), selection.size()));
+  if (framedBackground) {
+    QPainterPath cardClip;
+    cardClip.addRoundedRect(QRectF(QPointF(), selection.size()),
+                            kCaptureImageRadius, kCaptureImageRadius);
+    painter.setClipPath(cardClip);
+  } else {
+    painter.setClipRect(QRectF(QPointF(), selection.size()));
+  }
   paintDefaultLayer(painter, cropped, QRectF(QPointF(), selection.size()),
                     annotations);
   painter.restore();
@@ -1597,7 +1679,7 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
   return image;
 }
 
-bool loadClipboardImage(QImage &image, QString &error) {
+bool loadClipboardImage(QImage &image, QString &error, qint64 maxImageBytes) {
   image = {};
   error.clear();
 
@@ -1637,12 +1719,19 @@ bool loadClipboardImage(QImage &image, QString &error) {
   }
 
   bool receivedImageData = false;
+  bool refusedTooLarge = false;
   QString readError;
   for (const QString &mimeType : imageTypes) {
+    // The clipboard owner decides how much wl-paste delivers; stop reading
+    // at the limit and try the next, perhaps smaller, offered format.
     const ProcessResult pasted = runProcess(
         QStringLiteral("wl-paste"),
         {QStringLiteral("--no-newline"), QStringLiteral("--type"), mimeType},
-        {}, 5000);
+        {}, 5000, {}, maxImageBytes);
+    if (pasted.outputTooLarge) {
+      refusedTooLarge = true;
+      continue;
+    }
     if (!pasted.finished || pasted.exitCode != 0) {
       const QString detail = QString::fromUtf8(pasted.error).trimmed();
       if (!detail.isEmpty())
@@ -1655,6 +1744,11 @@ bool loadClipboardImage(QImage &image, QString &error) {
       return true;
   }
 
+  if (refusedTooLarge) {
+    error = QStringLiteral("Clipboard image is too large to open (over %1 MiB)")
+                .arg(maxImageBytes >> 20);
+    return false;
+  }
   if (!receivedImageData) {
     error = readError.isEmpty()
                 ? QStringLiteral("Could not read clipboard image")
@@ -1715,26 +1809,19 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   if (path.isEmpty() || !saveTemporarySnapshot(image, path, error))
     return false;
 
-  if (mode == QuickOutputMode::Copy || mode == QuickOutputMode::Both) {
+  if (mode == QuickOutputMode::Both) {
     if (!copyPngFileToClipboard(path, error)) {
       QFile::remove(path);
       return false;
     }
   }
-  if (mode == QuickOutputMode::Save || mode == QuickOutputMode::Both) {
-    const QString saved = moveSnapshotToScreenshots(path, error);
-    if (saved.isEmpty())
-      return false;
-    if (mode == QuickOutputMode::Save)
-      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved,
-                              log.recentId);
-    else
-      sendCaptureNotification(QStringLiteral("Screenshot saved and copied"),
-                              saved, log.recentId);
-  } else {
-    QFile::remove(path);
-    sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
-  }
+  const QString saved = moveSnapshotToScreenshots(path, error);
+  if (saved.isEmpty())
+    return false;
+  sendCaptureNotification(mode == QuickOutputMode::Save
+                              ? QStringLiteral("Screenshot saved")
+                              : QStringLiteral("Screenshot saved and copied"),
+                          saved, log.recentId);
   return true;
 }
 
@@ -1866,14 +1953,20 @@ QString editorHandoffPath() {
 bool saveEditorHandoff(const QImage &source, const QString &path,
                        const OperationLog &log, const QString &token,
                        QString &error) {
-  if (!saveTemporarySnapshot(source, path, error) ||
-      !saveOperationLog(operationLogPath(path), log, error))
+  if (!saveTemporarySnapshot(source, path, error))
     return false;
+  const QString logPath = operationLogPath(path);
+  if (!saveOperationLog(logPath, log, error)) {
+    QFile::remove(path);
+    return false;
+  }
   QSaveFile marker(path + QStringLiteral(".handoff"));
   const QByteArray bytes = token.toUtf8();
   if (bytes.size() != 32 || !marker.open(QIODevice::WriteOnly) ||
       !marker.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
       marker.write(bytes) != bytes.size() || !marker.commit()) {
+    QFile::remove(path);
+    QFile::remove(logPath);
     error = QStringLiteral("Could not record editor handoff ownership");
     return false;
   }
@@ -1954,7 +2047,8 @@ bool savePinnedSnapshot(QImage image, const QString &path,
   sidecar.recentId = recentId;
   if (!savedPath.isEmpty())
     sidecar.savedPath = QFileInfo(savedPath).absoluteFilePath();
-  if (!logicalSize.isEmpty() &&
+  if ((!logicalSize.isEmpty() || !recentId.isEmpty() ||
+       !savedPath.isEmpty()) &&
       !saveOperationLog(operationLogPath(path), sidecar, error)) {
     QFile::remove(path);
     return false;
@@ -2546,8 +2640,13 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
                 .arg(file.errorString());
     return false;
   }
-  file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-  file.putChar('\n');
+  const QByteArray json = QJsonDocument(root).toJson(QJsonDocument::Compact);
+  if (file.write(json) != json.size() || !file.putChar('\n')) {
+    file.cancelWriting();
+    error = QStringLiteral("Could not write operation log: %1")
+                .arg(file.errorString());
+    return false;
+  }
   if (!file.commit()) {
     error = QStringLiteral("Could not write operation log: %1")
                 .arg(file.errorString());
@@ -2556,7 +2655,10 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
   return true;
 }
 
-bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
+bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
+                      bool *notOperationLog) {
+  if (notOperationLog)
+    *notOperationLog = false;
   QFile file(path);
   if (!file.open(QIODevice::ReadOnly)) {
     error = QStringLiteral("Could not read operation log: %1").arg(path);
@@ -2567,11 +2669,21 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
   if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
     error = QStringLiteral("Could not parse operation log: %1")
                 .arg(parseError.errorString());
+    // Well-formed JSON that is not an object is another program's; text that
+    // does not parse may be omasnap's own log, cut short.
+    if (notOperationLog)
+      *notOperationLog = parseError.error == QJsonParseError::NoError;
     return false;
   }
   const QJsonObject root = document.object();
-  if (root.value(QStringLiteral("version")).toInt() != 1) {
+  if (root.value(QStringLiteral("version")).toInt() != 1 ||
+      !root.value(QStringLiteral("ops")).isArray()) {
     error = QStringLiteral("Unsupported operation log version");
+    // Every log omasnap writes has a numeric version and an ops array; an
+    // object without both is some other program's JSON sharing the name.
+    if (notOperationLog)
+      *notOperationLog = !root.value(QStringLiteral("version")).isDouble() ||
+                         !root.value(QStringLiteral("ops")).isArray();
     return false;
   }
   OperationLog loaded;
@@ -2600,6 +2712,30 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
   return true;
 }
 
+bool loadSidecarOperationLog(const QString &imagePath, OperationLog &log,
+                             QString &error) {
+  const QString sidecar = operationLogPath(imagePath);
+  if (!QFile::exists(sidecar))
+    return true;
+  // The sidecar is only a naming convention: report.png opened from a
+  // download folder can sit beside another program's report.json. That file
+  // is not this image's edit history, so open the image plain instead of
+  // refusing it. A damaged omasnap log is still an error.
+  bool notOperationLog = false;
+  OperationLog loaded;
+  if (loadOperationLog(sidecar, loaded, error, &notOperationLog)) {
+    log = std::move(loaded);
+    return true;
+  }
+  if (!notOperationLog)
+    return false;
+  qWarning().noquote() << QStringLiteral("Ignoring %1: not an omasnap "
+                                         "operation log")
+                              .arg(sidecar);
+  error.clear();
+  return true;
+}
+
 bool copyTextToClipboard(const QString &text, QString &error) {
   if (text.isEmpty()) {
     error = QStringLiteral("No text found in selection");
@@ -2612,7 +2748,7 @@ bool copyTextToClipboard(const QString &text, QString &error) {
 QString recognizeText(const QImage &image, QString &error) {
   QByteArray payload;
   QBuffer buffer(&payload);
-  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
     error = QStringLiteral("Could not prepare image for OCR");
     return {};
   }
@@ -2760,9 +2896,9 @@ void describeFileCapture(CaptureData &capture, QImage image,
   QSize logicalSize = pngLogicalSize(image);
   // Editable documents take precedence: their operations use the source
   // canvas's coordinates, whereas a PNG tag describes its flattened pixels.
-  if (log.previewSize.isValid() && !log.previewSize.isEmpty() &&
-      log.previewSize.width() <= image.width() &&
-      log.previewSize.height() <= image.height()) {
+  // Both obey the same scale bound.
+  if (log.previewSize.isValid() &&
+      logicalScaleAllowed(image.size(), log.previewSize)) {
     logicalSize = log.previewSize;
   }
   if (!logicalSize.isEmpty()) {
