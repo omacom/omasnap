@@ -36,6 +36,7 @@
 #include <utility>
 #include <optional>
 
+class QApplication;
 class QWindow;
 
 namespace LayerShellQt {
@@ -78,13 +79,7 @@ class Window;
   return QRect(x + index * (pillWidth + gap), y, pillWidth, pillHeight);
 }
 
-/// The status pill's slot: a row bound to the button row — centered on it
-/// and clamped inside `surface` the same way the buttons are — placed below
-/// the row when that stays clear of the capture region, above the row when
-/// the row itself is above the region (a bottom-reaching selection), and
-/// clamped inside the surface as a last resort for a surface too small to
-/// hold both rows. The region is trimmed up front (reserveChromeStrip) so
-/// the below-row slot always exists for a full-surface selection.
+/// The status pill sits next to the button row when there is room for it.
 [[nodiscard]] inline QRect statusPillSlot(const QRect &surface,
                                           const QRect &region,
                                           const QRect &buttonRow,
@@ -105,8 +100,7 @@ class Window;
   if (!fits(y))
     y = buttonRow.top() - kGap - height;
   if (!fits(y))
-    y = std::clamp(y, kMargin,
-                   std::max(kMargin, surface.height() - height - kMargin));
+    return {};
   return QRect(x, y, pillSize.width(), height);
 }
 

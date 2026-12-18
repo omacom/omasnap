@@ -60,16 +60,9 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
                               const QVector<QPair<QString, QString>> &entries,
                               const QRectF &anchorAbove);
 
-/// The pill's own size for `text`: caller computes it, then hands the
-/// finished rect to drawStatusPill.
-[[nodiscard]] QSize statusPillSize(const QString &text,
-                                  int pixelSize = 13, int padding = 28);
+[[nodiscard]] QSize statusPillSize(const QString &text);
 /// The instruction line along the bottom of `bounds`, editor-style.
 void drawStatusPill(QPainter &painter, const QRect &bounds,
                     const QString &text);
-/// The same pill at an exact rect, for callers that place it themselves:
-/// the scroll overlay puts it in the button row, which is laid out clear of
-/// the capture region, so the status line is never captured and never
-/// covers a control.
 void drawStatusPillAt(QPainter &painter, const QRect &pillRect,
                       const QString &text);

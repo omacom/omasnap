@@ -54,6 +54,7 @@ constexpr int kMaxSettleMs = 2000;
 /// speed, and the notch count is fitted to it after the first verified step.
 constexpr double kTargetStepFraction = 0.45;
 constexpr int kMinRegion = 32; // logical px
+constexpr int kChromeStrip = 40 + 18 + 12 + 30 + 12;
 /// How far outside the region its grips and its draggable border reach. The
 /// region itself has to stay untouched: it is what the capture crops.
 constexpr int kGripBand = 16;
@@ -996,8 +997,16 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
                                 surface.right() - updated.width() + 1));
     updated.moveTop(std::clamp(updated.top(), surface.top(),
                                surface.bottom() - updated.height() + 1));
+    const int bottomLimit = surface.height() - kChromeStrip;
+    if (updated.top() < kChromeStrip && updated.bottom() > bottomLimit &&
+        updated.height() <= bottomLimit + 1) {
+      if (updated.height() <= bottomLimit &&
+          kChromeStrip - updated.top() < updated.bottom() - bottomLimit)
+        updated.moveTop(kChromeStrip);
+      else
+        updated.moveBottom(bottomLimit);
+    }
     region_ = updated;
-    reserveChromeStrip(); // a move can span the strip on both sides
     return;
   }
   const bool movesLeft = activeGrip_ == Grip::TopLeft ||
@@ -1028,9 +1037,14 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
     updated.setBottom(std::clamp(point.y(),
                                  gripStartRegion_.top() + kMinRegion,
                                  surface.bottom()));
+  const int bottomLimit = surface.height() - kChromeStrip;
+  if (updated.top() < kChromeStrip && updated.bottom() > bottomLimit) {
+    if (movesTop && updated.bottom() - kChromeStrip + 1 >= kMinRegion)
+      updated.setTop(kChromeStrip);
+    if (movesBottom && bottomLimit - updated.top() + 1 >= kMinRegion)
+      updated.setBottom(bottomLimit);
+  }
   region_ = updated;
-  reserveChromeStrip(); // an edit can span the strip on both sides; keep the
-                        // buttons outside the captured region
 }
 
 QRect ScrollCapturePanel::backButtonRect() const {
@@ -1155,24 +1169,15 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  // The status pill rides in a row bound to the button row — centered on
-  // it, clamped with it — below the buttons, above them when the buttons
-  // sit above a bottom-reaching region. The slot is reserved from the first
-  // moment (chromeStrip trims the region for it), so the controls never move
-  // when a message appears.
   if (!status_.isEmpty()) {
-    const int rowCount =
-        phase_ == Phase::Selected ? kModeButtonCount + 1
-                                  : capturePillCount();
-    const QRect firstButton =
-        scrollOverlayPillRect(rect(), region_, rowCount, 0, 132, 40, 12);
-    const QRect lastButton =
-        scrollOverlayPillRect(rect(), region_, rowCount, rowCount - 1, 132,
-                              40, 12);
-    drawStatusPillAt(
-        painter, statusPillSlot(rect(), region_, firstButton.united(lastButton),
-                                statusPillSize(status_)),
-        status_);
+    const QRect buttonRow =
+        phase_ == Phase::Selected
+            ? modeButtonRect(0).united(selectedCancelButtonRect())
+            : doneButtonRect().united(cancelButtonRect());
+    const QRect slot =
+        statusPillSlot(rect(), region_, buttonRow, statusPillSize(status_));
+    if (!slot.isEmpty())
+      drawStatusPillAt(painter, slot, status_);
   }
 }
 
@@ -1293,22 +1298,11 @@ void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void ScrollCapturePanel::reserveChromeStrip() {
-  // The chrome strip (button row + status row, 112px with margins) must fit
-  // beside the region: below it when the region leaves that room, above it
-  // when it does not. Below needs no trim at all whenever there is room; only
-  // a region spanning the strip on both sides is trimmed — at the bottom,
-  // preserving the pre-status-line behavior, with the top as the last resort
-  // for strips that can still clear it. Trimming only the bottom left tall
-  // regions without room on either side, where the row and the status line
-  // were clamped inside the region and captured with every frame.
-  constexpr int chromeStrip = 40 + 18 + 12 + 30 + 12;
-  if (region_.bottom() > height() - chromeStrip &&
-      region_.top() < chromeStrip) {
-    if (region_.height() - chromeStrip >= kMinRegion)
-      region_.setBottom(height() - chromeStrip);
-    else if (region_.top() == 0 && region_.height() >= chromeStrip + kMinRegion)
-      region_.setTop(chromeStrip);
-  }
+  // Trim a new selection if it leaves insufficient room on both sides.
+  const int bottomLimit = height() - kChromeStrip;
+  if (region_.top() < kChromeStrip && region_.bottom() > bottomLimit &&
+      bottomLimit - region_.top() + 1 >= kMinRegion)
+    region_.setBottom(bottomLimit);
 }
 
 void ScrollCapturePanel::begin(const QRect &region) {

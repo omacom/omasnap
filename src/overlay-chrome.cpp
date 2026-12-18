@@ -213,10 +213,9 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
   }
 }
 
-QSize statusPillSize(const QString &text, int pixelSize, int padding) {
-  const QFont font = chromeFont(pixelSize);
-  const QFontMetrics fm(font);
-  return {fm.horizontalAdvance(text) + padding, pixelSize + 17};
+QSize statusPillSize(const QString &text) {
+  const QFontMetrics metrics(chromeFont(13));
+  return {metrics.horizontalAdvance(text) + 28, 30};
 }
 
 void drawStatusPill(QPainter &painter, const QRect &bounds,
