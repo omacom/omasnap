@@ -92,5 +92,9 @@ pinInsertionPlan(QVector<QPair<QString, QRect>> column,
 /// the center, drag/path/folder at top-left, and pin/close at top-right.
 [[nodiscard]] QRectF pinControlRect(const QSize &frame, int index);
 
+/** Formats a preview duration in milliseconds for pin labels and tooltips. */
+[[nodiscard]] QString pinDurationLabel(int durationMs);
+
 /** Hover tips for icon controls; labeled actions and unknown controls are empty. */
-[[nodiscard]] QString pinControlTip(int index, bool kept = false);
+[[nodiscard]] QString pinControlTip(int index, bool kept = false,
+                                    int durationMs = 7000);

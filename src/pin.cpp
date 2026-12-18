@@ -12,6 +12,7 @@
 #include "pin-expiry.hpp"
 #include "pin-layout.hpp"
 #include "icons.hpp"
+#include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
 #include "startup-timing.hpp"
@@ -589,8 +590,10 @@ class PinWindow final : public QWidget {
   friend bool runPinRevealSmoke(QString &error);
 public:
   explicit PinWindow(QImage image, QString path, const QSize &frame,
-                      PinLifetime lifetime = PinLifetime::Persistent)
-      : image_(std::move(image)), expiry_(lifetime == PinLifetime::Persistent),
+                     PinLifetime lifetime = PinLifetime::Persistent,
+                     int previewDurationMs = PinExpiry::kDefaultDurationMs)
+      : image_(std::move(image)),
+        expiry_(lifetime == PinLifetime::Persistent, previewDurationMs),
         path_(std::move(path)), snapshotFile_(path_) {
     setWindowTitle(pinTitle());
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
@@ -1398,7 +1401,8 @@ protected:
     if (event->type() == QEvent::ToolTip) {
       auto *help = static_cast<QHelpEvent *>(event);
       const int control = controlRectAt(help->pos());
-      const QString tip = pinControlTip(control, expiry_.kept());
+      const QString tip =
+          pinControlTip(control, expiry_.kept(), expiry_.durationMs());
       if (!tip.isEmpty()) {
         QToolTip::showText(help->globalPos(), tip, this,
                            controlRect(control).toAlignedRect());
@@ -1586,8 +1590,10 @@ private:
   void toggleKept() {
     expiry_.setKept(!expiry_.kept());
     QToolTip::hideText();
-    showToast(expiry_.kept() ? QStringLiteral("Pinned")
-                             : QStringLiteral("Fades after 7 seconds"));
+    showToast(expiry_.kept()
+                  ? QStringLiteral("Pinned")
+                  : QStringLiteral("Fades after %1")
+                        .arg(pinDurationLabel(expiry_.durationMs())));
   }
 
   QPainterPath cardPath() const {
@@ -1752,7 +1758,9 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
     return 1;
   }
 
-  PinWindow window(std::move(image), path, pinFrameSize({}), lifetime);
+  const int previewDurationMs = loadPreviewDurationMs(defaultConfigPath());
+  PinWindow window(std::move(image), path, pinFrameSize({}), lifetime,
+                   previewDurationMs);
   if (!window.hasPinLock()) {
     qWarning("omasnap: could not lock pinned image %s", qUtf8Printable(path));
     return 1;
