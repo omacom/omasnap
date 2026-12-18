@@ -97,8 +97,8 @@ No native platform-theme plugin or new dependency is needed.
 ## The one config file
 
 `~/.config/omasnap/omasnap.conf` is optional INI, read with `QSettings`.
-Its existing overrides cover screenshot destination/filename patterns, preset
-colors, editor presentation, and custom backdrop defaults. It is not a
+Its existing overrides cover screenshot destination/filename patterns, preview
+duration, preset colors, editor presentation, and custom backdrop defaults. It is not a
 general settings mechanism. See the "minimally configurable" principle in
 [AGENTS.md](../AGENTS.md) before adding a new key: the bar is "this is a
 real escape hatch for a real divergent need," the same bar the existing
