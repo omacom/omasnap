@@ -50,6 +50,7 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QThread>
+#include <QThreadPool>
 #include <QFile>
 #include <QSaveFile>
 #include <QFileInfo>
@@ -61,7 +62,9 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPixmap>
+#include <QFuture>
 #include <QScrollBar>
+#include <QSet>
 #include <QLocale>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -73,12 +76,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <csignal>
 #include <limits>
 #include <numbers>
 #include <optional>
 #include <sys/resource.h>
+#include <utility>
 
 namespace {
 /**
@@ -3384,6 +3389,114 @@ bool runScreenshotFilenameChecks(QString &error) {
     error = QStringLiteral("Saved filename did not match <date>-<app>: %1 %2")
                 .arg(name, moveError);
     return false;
+  }
+  return true;
+}
+
+/**
+ * Saves that land in the same second share a timestamped name. Each one must
+ * still claim its own file: none may fail and none may replace another, both
+ * when the snapshot is renamed on the same disk and when it is copied in from
+ * another filesystem (the runtime folder is usually tmpfs), and for the
+ * source-keeping copy used by previews and pins.
+ */
+bool runSameSecondSaveChecks(QString &error) {
+  const QTemporaryDir screenshots;
+  QTemporaryDir sameDisk;
+  // RAM-backed sources, as from a tmpfs XDG_RUNTIME_DIR, force the copy path.
+  QTemporaryDir otherDisk(QStringLiteral("/dev/shm/omasnap-smoke-XXXXXX"));
+  if (!screenshots.isValid() || !sameDisk.isValid()) {
+    error = QStringLiteral("Could not create same-second save folders");
+    return false;
+  }
+  const QByteArray previousDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  qputenv("OMASNAP_SCREENSHOT_DIR", QFile::encodeName(screenshots.path()));
+  const auto restoreDir = qScopeGuard([&previousDir] {
+    if (previousDir.isEmpty())
+      qunsetenv("OMASNAP_SCREENSHOT_DIR");
+    else
+      qputenv("OMASNAP_SCREENSHOT_DIR", previousDir);
+  });
+  // Keep the developer's own [output] filename out of this check.
+  QStandardPaths::setTestModeEnabled(true);
+  const auto restoreTestMode =
+      qScopeGuard([] { QStandardPaths::setTestModeEnabled(false); });
+
+  struct Round {
+    QTemporaryDir *sources;
+    bool keepSource;
+    const char *label;
+  };
+  const Round rounds[] = {{&sameDisk, false, "moved on the same disk"},
+                          {&otherDisk, false, "moved from another filesystem"},
+                          {&sameDisk, true, "copied"}};
+  for (const auto &[sources, keepSource, label] : rounds) {
+    if (!sources->isValid())
+      continue; // no /dev/shm: the same-disk rounds still run
+    const QStringList stale = QDir(screenshots.path()).entryList(QDir::Files);
+    for (const QString &name : stale)
+      QFile::remove(screenshots.filePath(name));
+    constexpr int savers = 8;
+    constexpr int bursts = 10;
+    QSet<QString> published;
+    for (int burst = 0; burst < bursts; ++burst) {
+      QVector<QString> paths;
+      QVector<QByteArray> bodies;
+      for (int saver = 0; saver < savers; ++saver) {
+        const QByteArray body = QByteArray("capture ") +
+                                QByteArray::number(burst) + '-' +
+                                QByteArray::number(saver);
+        const QString path = sources->filePath(
+            QStringLiteral("snapshot-%1-%2.png").arg(burst).arg(saver));
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size()) {
+          error = QStringLiteral("Could not write a same-second save source");
+          return false;
+        }
+        paths.push_back(path);
+        bodies.push_back(body);
+      }
+      // Every saver starts at once, like two captures saved in one second, in a
+      // pool sized for all of them; the global pool is only as wide as the CPU.
+      std::atomic<int> ready = 0;
+      QThreadPool pool;
+      pool.setMaxThreadCount(savers);
+      QVector<QFuture<QString>> saves;
+      for (const QString &path : std::as_const(paths)) {
+        saves.push_back(QtConcurrent::run(&pool, [path, keepSource, &ready] {
+          ++ready;
+          while (ready.load() < savers)
+            QThread::yieldCurrentThread();
+          QString saveError;
+          return keepSource ? copySnapshotToScreenshots(path, saveError)
+                            : moveSnapshotToScreenshots(
+                                  path, saveError, QStringLiteral("race"));
+        }));
+      }
+      pool.waitForDone();
+      for (int saver = 0; saver < savers; ++saver) {
+        const QString path = saves[saver].result();
+        QFile file(path);
+        if (path.isEmpty() || published.contains(path) ||
+            QFileInfo::exists(paths[saver]) != keepSource ||
+            !file.open(QIODevice::ReadOnly) || file.readAll() != bodies[saver]) {
+          error = QStringLiteral("A same-second save did not preserve its "
+                                 "own capture or source lifetime (%1)")
+                      .arg(QString::fromUtf8(label));
+          return false;
+        }
+        published.insert(path);
+      }
+    }
+    const QStringList saved = QDir(screenshots.path()).entryList(
+        QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+    if (saved.size() != savers * bursts) {
+      error = QStringLiteral("Same-second saves left %1 files for %2 captures (%3)")
+                  .arg(saved.size())
+                  .arg(savers * bursts)
+                  .arg(QString::fromUtf8(label));
+      return false;
+    }
   }
   return true;
 }
@@ -12847,6 +12960,10 @@ int main(int argc, char **argv) {
   if (!runScreenshotFilenameChecks(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 126;
+  }
+  if (!runSameSecondSaveChecks(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 228;
   }
   if (!runStuckModifierSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
