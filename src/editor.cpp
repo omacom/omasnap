@@ -3010,6 +3010,9 @@ void CaptureEditor::commitPatch(const QVector<int> &indices) {
   }
   if (op.annotations.isEmpty())
     return;
+  // acceptText() also patches the label being edited.
+  if (textEditing() && !indices.contains(editingAnnotation_))
+    acceptText();
   commitOp(std::move(op));
 }
 
@@ -3023,6 +3026,8 @@ void CaptureEditor::commitDelete(const QVector<int> &indices) {
   }
   if (op.ids.isEmpty())
     return;
+  if (textEditing())
+    acceptText();
   commitOp(std::move(op));
 }
 
@@ -3521,6 +3526,8 @@ void CaptureEditor::pinSnapshot() {
   if (busy_ || pinPending_ || selection_.isEmpty())
     return;
 
+  if (textEditing())
+    acceptText();
   if (pinDocument_) {
     handleEscape();
     return;
@@ -4535,8 +4542,6 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   }
   if (phase_ == Phase::Edit && event->key() == Qt::Key_P &&
       event->modifiers() == Qt::ControlModifier) {
-    if (textEditing())
-      acceptText();
     pinSnapshot();
     return;
   }
@@ -4853,8 +4858,12 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
                   : QStringLiteral("Cut: drag across a band to remove it"));
   } else if (event->key() == Qt::Key_T &&
              event->modifiers() == Qt::ShiftModifier) {
+    if (textEditing())
+      acceptText();
     cycleTextFont();
   } else if (event->key() == Qt::Key_T) {
+    if (textEditing())
+      acceptText();
     const bool textSelected =
         selectedAnnotation_ >= 0 && selectedAnnotation_ < annotations_.size() &&
         annotations_.at(selectedAnnotation_).kind == Annotation::Kind::Text;
@@ -4873,12 +4882,16 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     pinSnapshot();
     return;
   } else if (event->key() == Qt::Key_G) {
+    if (textEditing())
+      acceptText();
     cycleCanvasBoundary(
         event->modifiers().testFlag(Qt::ShiftModifier));
   } else if (event->key() == Qt::Key_W) {
     handOffEditor(!windowedPresentation_);
     return;
   } else if (event->key() == Qt::Key_B) {
+    if (textEditing())
+      acceptText();
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
       const bool next = !imageShadow_;
       setStatus(QStringLiteral("Drop shadow: %1 · Shift+B toggles")
@@ -4889,6 +4902,8 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   } else if (tool_ == Tool::Cut && event->key() == Qt::Key_Control) {
     setStatus(QStringLiteral("Insert a band · drag across"));
   } else if (event->key() >= Qt::Key_1 && event->key() <= Qt::Key_8) {
+    if (textEditing())
+      acceptText();
     colorIndex_ = event->key() - Qt::Key_1;
     usingCustomColor_ = false;
     if (selectedAnnotation_ >= 0 && selectedAnnotation_ < annotations_.size() &&

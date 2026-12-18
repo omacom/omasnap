@@ -3155,9 +3155,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       }
     }
   }
-  // Explicit pinning stays on screen, including a text draft committed by
-  // Ctrl+P before the renderer takes its snapshot.
-  for (const bool textDraft : {false, true}) {
+  // Explicit pinning includes text drafts whether the draft or editor has focus.
+  enum class PinDraft { None, Focused, Composed };
+  for (const PinDraft draftMode :
+       {PinDraft::None, PinDraft::Focused, PinDraft::Composed}) {
     CaptureEditor editor(capture, Mode::File);
     editor.setSuppressSnapshots(true);
     QString pin;
@@ -3169,7 +3170,7 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     });
     editor.resize(800, 600);
     editor.show();
-    if (textDraft) {
+    if (draftMode != PinDraft::None) {
       editor.activateWindow();
       QApplication::processEvents();
       QTest::keyClick(&editor, Qt::Key_T);
@@ -3181,7 +3182,23 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
         return false;
       }
       QTest::keyClicks(draft, QStringLiteral("Keep this annotation"));
-      QTest::keyClick(draft, Qt::Key_P, Qt::ControlModifier);
+      if (draftMode == PinDraft::Composed) {
+        QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+        QApplication::sendEvent(draft, &preedit);
+        editor.setFocus();
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("日本"));
+        QApplication::sendEvent(draft, &commit);
+        QApplication::processEvents();
+        if (!editor.hasFocus() || !draft->isVisible() ||
+            editor.annotationCountForTest() != 0) {
+          error = QStringLiteral("Composed draft did not stay open before pinning");
+          return false;
+        }
+        QTest::keyClick(&editor, Qt::Key_P);
+      } else {
+        QTest::keyClick(draft, Qt::Key_P, Qt::ControlModifier);
+      }
     } else {
       QTest::keyClick(&editor, Qt::Key_P, Qt::ControlModifier);
     }
@@ -3192,9 +3209,12 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       QFile::remove(operationLogPath(pin));
       QFile::remove(PinSnapshotFile::thumbnailPath(pin));
     });
+    const auto &annotations = editor.currentAnnotationsForTest();
     if (editor.isVisible() || pin.isEmpty() ||
-        (textDraft && editor.annotationCountForTest() != 1)) {
-      error = QStringLiteral("Ctrl+P did not keep the capture or lost its text draft");
+        (draftMode != PinDraft::None && annotations.size() != 1) ||
+        (draftMode == PinDraft::Composed &&
+         !annotations.constFirst().text.endsWith(QStringLiteral("日本")))) {
+      error = QStringLiteral("Pin shortcut did not keep the capture or lost its text draft");
       return false;
     }
     const auto document = copyPinDocument(pin, error);
@@ -4130,6 +4150,43 @@ bool runTextCompositionUndoRedoCheck(QApplication &application, QString &error) 
       afterFinalUndo.constFirst().id != labelId ||
       afterFinalUndo.constFirst().text != QStringLiteral("Original")) {
     error = QStringLiteral("Undo after accepting the draft did not restore the previous label text");
+    return false;
+  }
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the background check");
+    return false;
+  }
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent backgroundCommit;
+  backgroundCommit.setCommitString(QStringLiteral("背景"));
+  QApplication::sendEvent(draft, &backgroundCommit);
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_B);
+  const QVector<Annotation> afterBackground = textAnnotations();
+  if (draft->isVisible() || afterBackground.size() != 1 ||
+      afterBackground.constFirst().id != labelId ||
+      afterBackground.constFirst().text != QStringLiteral("背景") ||
+      editor.operationLog().constLast().type != Operation::Type::Background) {
+    error = QStringLiteral("Background shortcut did not accept the composed label in place");
+    return false;
+  }
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the delete check");
+    return false;
+  }
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent deleteCommit;
+  deleteCommit.setCommitString(QStringLiteral("削除"));
+  QApplication::sendEvent(draft, &deleteCommit);
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::keyClick(&editor, Qt::Key_Delete);
+  if (draft->isVisible() || editor.annotationCountForTest() != 0) {
+    error = QStringLiteral("Deleting the selected layers left a composed label draft open");
     return false;
   }
 
