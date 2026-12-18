@@ -2159,20 +2159,22 @@ bool CaptureEditor::focusNextPrevChild(bool next) {
   return QWidget::focusNextPrevChild(next);
 }
 
-QSizeF CaptureEditor::windowLegendSize() const {
+int CaptureEditor::windowLegendHeight(int windowWidth) const {
   if (!shortcutGuide_->expanded())
-    return {0, 0};
+    return 0;
   // Chrome fonts are pinned in code; only available width changes layout.
-  if (legendWidth_ != width()) {
-    legendWidth_ = width();
-    legendSize_ = hotkeyLegendAnchoredSize(editorHotkeyEntries(), width() - 28.0);
+  if (legendWidth_ != windowWidth) {
+    legendWidth_ = windowWidth;
+    legendHeight_ =
+        hotkeyLegendAnchoredSize(editorHotkeyEntries(), windowWidth - 28.0)
+            .height();
   }
-  return legendSize_;
+  return legendHeight_;
 }
 
 qreal CaptureEditor::toolbarTop() const {
   if (windowedPresentation_)
-    return 14 + windowLegendSize().height() + 42;
+    return 14 + windowLegendHeight(width()) + 42;
   return kToolbarTop;
 }
 
@@ -2197,9 +2199,7 @@ qreal CaptureEditor::chromeAnchorTop() const {
 qreal CaptureEditor::contentBandTop() const {
   if (!windowedPresentation_)
     return 60;
-  return 14 +
-         windowLegendSize().height() +
-         42 + 36;
+  return toolbarTop() + 36;
 }
 
 QRectF CaptureEditor::baseImageRect() const {
