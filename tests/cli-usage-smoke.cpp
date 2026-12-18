@@ -97,6 +97,8 @@ bool runCliUsageSmoke(QString &error) {
 
   QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+  env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+  env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C.UTF-8"));
 
   const CliCase cases[] = {
       {{QStringLiteral("--some-invalid-option")},
