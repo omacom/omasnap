@@ -3438,10 +3438,10 @@ bool runSameSecondSaveChecks(QString &error) {
       QFile::remove(screenshots.filePath(name));
     constexpr int savers = 8;
     constexpr int bursts = 10;
-    QSet<QByteArray> expected;
     QSet<QString> published;
     for (int burst = 0; burst < bursts; ++burst) {
       QVector<QString> paths;
+      QVector<QByteArray> bodies;
       for (int saver = 0; saver < savers; ++saver) {
         const QByteArray body = QByteArray("capture ") +
                                 QByteArray::number(burst) + '-' +
@@ -3453,8 +3453,8 @@ bool runSameSecondSaveChecks(QString &error) {
           error = QStringLiteral("Could not write a same-second save source");
           return false;
         }
-        expected.insert(body);
         paths.push_back(path);
+        bodies.push_back(body);
       }
       // Every saver starts at once, like two captures saved in one second, in a
       // pool sized for all of them; the global pool is only as wide as the CPU.
@@ -3476,29 +3476,24 @@ bool runSameSecondSaveChecks(QString &error) {
       pool.waitForDone();
       for (int saver = 0; saver < savers; ++saver) {
         const QString path = saves[saver].result();
+        QFile file(path);
         if (path.isEmpty() || published.contains(path) ||
-            QFileInfo::exists(paths[saver]) != keepSource) {
-          error = QStringLiteral("A same-second save failed, reused a path, or "
-                                 "handled the source incorrectly (%1)")
+            QFileInfo::exists(paths[saver]) != keepSource ||
+            !file.open(QIODevice::ReadOnly) || file.readAll() != bodies[saver]) {
+          error = QStringLiteral("A same-second save did not preserve its "
+                                 "own capture or source lifetime (%1)")
                       .arg(QString::fromUtf8(label));
           return false;
         }
         published.insert(path);
       }
     }
-    QSet<QByteArray> found;
     const QStringList saved = QDir(screenshots.path()).entryList(
         QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
-    for (const QString &name : saved) {
-      QFile file(screenshots.filePath(name));
-      if (file.open(QIODevice::ReadOnly))
-        found.insert(file.readAll());
-    }
-    if (found != expected || saved.size() != expected.size()) {
-      error = QStringLiteral("Same-second saves replaced each other: %1 of %2 "
-                             "captures kept (%3)")
-                  .arg(found.size())
-                  .arg(expected.size())
+    if (saved.size() != savers * bursts) {
+      error = QStringLiteral("Same-second saves left %1 files for %2 captures (%3)")
+                  .arg(saved.size())
+                  .arg(savers * bursts)
                   .arg(QString::fromUtf8(label));
       return false;
     }
