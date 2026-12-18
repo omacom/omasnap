@@ -203,9 +203,8 @@ omasnap smart
 ```
 
 These options choose what is initially selected. Completing a selection saves it, copies it,
-and shows a preview that fades after 7 seconds of idle time unless kept. Existing
-previews and pins are ordinary compositor windows and remain visible in later
-screen captures; close or move them aside when they cover the next capture area.
+and shows a preview that fades after 7 seconds of idle time unless kept. Timed
+previews briefly hide for the initial screen grab. Kept pins stay visible.
 
 For annotation before any output, add `--editor overlay` or `--editor window`.
 You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
@@ -505,9 +504,6 @@ pin icon in the active window-border color, even when the other controls are
 hidden. Unpinning starts a fresh
 7-second countdown.
 New captures always go in front of the existing stack, including kept shots.
-A timed preview still on screen turns invisible for the moment of the next
-capture and comes back after it, so it never ends up in that screenshot;
-kept shots stay in the picture.
 Opening Edit leaves the preview's expiry policy unchanged; pin it first to keep
 the preview available throughout annotation.
 

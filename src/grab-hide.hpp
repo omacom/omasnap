@@ -4,21 +4,17 @@
  *  screen grab.
  *
  *  A capture taken while the previous capture's preview card is still up
- *  (its 10 seconds) would otherwise contain that card. A timed card announces
- *  itself with a marker in the private runtime folder. Before grabbing, the
- *  capturing process writes a request; each card paints itself fully
- *  transparent, makes sure the compositor has that frame, and acknowledges.
- *  The grab runs, the request is removed, and the cards come back. Kept pins
- *  stay in the picture: the user pinned them on purpose. The pins already
- *  watch the runtime folder, so this needs no new IPC channel. */
+ *  would otherwise contain that card. Timed cards advertise their presence
+ *  in the private runtime folder. The capture asks them to repaint transparent
+ *  and waits briefly for their acknowledgement before requesting the frame.
+ *  Removing the request restores the cards. Kept pins stay in the picture.
+ *  The existing instance lock serializes the requests. */
 
 #include <QString>
 #include <QVector>
 
 /// `timed-<pid>`: this pin process shows a timed (not kept) preview card.
 [[nodiscard]] QString timedPreviewMarkerPath(const QString &runtime, qint64 pid);
-/// `grab-request`: holds the pid of the process about to grab the screen.
-[[nodiscard]] QString grabRequestPath(const QString &runtime);
 /// `grab-ack-<pid>`: the card of pin process `pid` is hidden for that grab.
 [[nodiscard]] QString grabAckPath(const QString &runtime, qint64 pid);
 

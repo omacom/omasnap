@@ -5,7 +5,6 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QDir>
-#include <QEventLoop>
 #include <QFile>
 #include <QFileDevice>
 #include <QIODevice>
@@ -31,14 +30,14 @@ qint64 readPid(const QString &path) {
     return 0;
   return file.read(32).trimmed().toLongLong();
 }
+
+QString grabRequestPath(const QString &runtime) {
+  return QDir(runtime).filePath(QStringLiteral("grab-request"));
+}
 } // namespace
 
 QString timedPreviewMarkerPath(const QString &runtime, qint64 pid) {
   return QDir(runtime).filePath(QStringLiteral("timed-%1").arg(pid));
-}
-
-QString grabRequestPath(const QString &runtime) {
-  return QDir(runtime).filePath(QStringLiteral("grab-request"));
 }
 
 QString grabAckPath(const QString &runtime, qint64 pid) {
@@ -80,14 +79,11 @@ TimedPreviewsHidden::TimedPreviewsHidden(QString runtime, int timeoutMs)
       request.write(self) != self.size() || !request.commit())
     return;
   requested_ = true;
-  // Each card paints itself transparent and round-trips the compositor
-  // before it acknowledges, so the next composited frame is without it.
-  // Events are processed while waiting: nothing of this process is on screen
-  // yet, and it lets a card in this same process (the smoke suite) answer.
+  // The previews run in separate processes. If one cannot acknowledge
+  // in time, take the screenshot anyway.
   const QDeadlineTimer deadline(timeoutMs);
   QVector<qint64> waiting = pids_;
   while (!waiting.isEmpty() && !deadline.hasExpired()) {
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
     for (qsizetype index = waiting.size() - 1; index >= 0; --index) {
       if (readPid(grabAckPath(runtime_, waiting.at(index))) ==
           QCoreApplication::applicationPid())

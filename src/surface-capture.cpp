@@ -1,5 +1,6 @@
 /** @fileoverview Captures native monitor outputs through Wayland protocols. */
 #include "capture.hpp"
+#include "grab-hide.hpp"
 #include "startup-timing.hpp"
 
 #include "ext-image-capture-source-v1-client-protocol.h"
@@ -532,12 +533,15 @@ static bool captureCurrentSource(CaptureState &state, QImage &image, QString &er
                           const QString &transformError) {
   if (!openCaptureSession(state, error, stoppedError))
     return false;
-  if (!captureFrame(state, error, 2000)) {
-    if (state.stopped)
-      error = stoppedError;
-    else if (error.isEmpty())
-      error = failedError;
-    return false;
+  {
+    const TimedPreviewsHidden previewsHidden(secureRuntimeDirectory());
+    if (!captureFrame(state, error, 2000)) {
+      if (state.stopped)
+        error = stoppedError;
+      else if (error.isEmpty())
+        error = failedError;
+      return false;
+    }
   }
   QImage captured = takeCapturedImage(state);
   if (captured.isNull()) {

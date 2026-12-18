@@ -62,6 +62,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
+#include <wayland-client.h>
 
 #include <algorithm>
 #include <climits>
@@ -640,7 +641,7 @@ public:
     grabRestoreTimer_.setSingleShot(true);
     grabRestoreTimer_.setInterval(2000);
     connect(&grabRestoreTimer_, &QTimer::timeout, this,
-            [this] { restoreAfterGrab(); });
+            [this] { checkGrabRequest(); });
     connect(&stackStateWatcher_, &QFutureWatcher<PinStackState>::finished, this, [this] {
       stackStateQueryPending_ = false;
       if (!closing_) {
@@ -872,7 +873,7 @@ protected:
       painted_ = true;
     }
     QPainter painter(this);
-    if (grabHidden_) {
+    if (grabRequester_ != 0) {
       // Another omasnap is grabbing the screen: nothing of this card shows.
       painter.setCompositionMode(QPainter::CompositionMode_Source);
       painter.fillRect(rect(), Qt::transparent);
@@ -1623,47 +1624,61 @@ private:
             file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
           static_cast<void>(file.commit());
       }
+      checkGrabRequest();
     } else {
       QFile::remove(marker);
-      if (grabHidden_)
+      if (grabRequester_ != 0)
         restoreAfterGrab();
     }
   }
 
-  /// A capture is about to grab the screen: a timed card paints itself
-  /// transparent (it stays mapped, so it keeps its place in the stack),
-  /// waits for the compositor to have that frame, then says so. It comes
-  /// back when the request goes, or after two seconds if the capture died.
   void checkGrabRequest() {
-    if (runtimeRoot_.isEmpty())
+    if (runtimeRoot_.isEmpty() || expiry_.kept() || closing_ || !isVisible())
       return;
     const qint64 requester = activeGrabRequest(runtimeRoot_);
     if (requester == 0) {
-      if (grabHidden_)
+      if (grabRequester_ != 0)
         restoreAfterGrab();
       return;
     }
-    if (expiry_.kept() || closing_ || !isVisible() || grabAckFor_ == requester)
+    if (!grabRestoreTimer_.isActive())
+      grabRestoreTimer_.start();
+    if (grabRequester_ == requester)
       return;
-    grabHidden_ = true;
+
+    grabRequester_ = requester;
     repaint();
-    QGuiApplication::sync();
-    QSaveFile ack(grabAckPath(runtimeRoot_, QCoreApplication::applicationPid()));
-    if (ack.open(QIODevice::WriteOnly) &&
-        ack.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
-      ack.write(QByteArray::number(requester));
-      if (ack.commit())
-        grabAckFor_ = requester;
+    // Acknowledge after Wayland processes the transparent commit.
+    auto *wayland = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
+    if (!wayland) {
+      acknowledgeGrab();
+      return;
     }
-    grabRestoreTimer_.start();
+    static constexpr wl_callback_listener listener{
+        [](void *data, wl_callback *, uint32_t) {
+          auto *pin = static_cast<PinWindow *>(data);
+          pin->grabSync_.reset();
+          pin->acknowledgeGrab();
+        }};
+    grabSync_.reset(wl_display_sync(wayland->display()));
+    if (grabSync_)
+      wl_callback_add_listener(grabSync_.get(), &listener, this);
+  }
+
+  void acknowledgeGrab() {
+    QSaveFile ack(grabAckPath(runtimeRoot_, QCoreApplication::applicationPid()));
+    const QByteArray requester = QByteArray::number(grabRequester_);
+    if (ack.open(QIODevice::WriteOnly) &&
+        ack.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) &&
+        ack.write(requester) == requester.size())
+      static_cast<void>(ack.commit());
   }
 
   void restoreAfterGrab() {
-    grabHidden_ = false;
-    grabAckFor_ = 0;
+    grabSync_.reset();
+    grabRequester_ = 0;
     grabRestoreTimer_.stop();
-    if (!runtimeRoot_.isEmpty())
-      QFile::remove(grabAckPath(runtimeRoot_, QCoreApplication::applicationPid()));
+    QFile::remove(grabAckPath(runtimeRoot_, QCoreApplication::applicationPid()));
     update();
   }
 
@@ -1767,9 +1782,9 @@ private:
   qreal opacity_ = 1.0;
   /// Private runtime folder, once known (resolved on a worker at start).
   QString runtimeRoot_;
-  /// Painted transparent while another process grabs the screen.
-  bool grabHidden_ = false;
-  qint64 grabAckFor_ = 0;
+  qint64 grabRequester_ = 0;
+  std::unique_ptr<wl_callback, decltype(&wl_callback_destroy)> grabSync_{
+      nullptr, wl_callback_destroy};
   QTimer grabRestoreTimer_;
   bool expired_ = false;
   bool stackInteracting_ = false;
