@@ -897,7 +897,6 @@ private:
   RedactionStyle redactionStyle_ = RedactionStyle::Pixelate;
   quint32 activeRedactionSeed_ = 0;
   QRectF cachedRedactionSelection_;
-  QRectF cachedRedactionBounds_;
   QVector<Annotation> cachedCommittedRedactions_;
   // Committed redaction layer at display resolution. Live drag paints the
   // in-progress rect on a copy so committed blocks are not rebuilt per move.

@@ -7614,9 +7614,6 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   const qreal pixelScale = imageScale * deviceRatio;
   const QSize targetSize(qRound(sourceImage.width() * deviceRatio),
                          qRound(sourceImage.height() * deviceRatio));
-  const QRectF sourceInAnnotationSpace(
-      (sourceImage.topLeft() - annotationOrigin) / previewScale,
-      sourceImage.size() / previewScale);
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
@@ -7635,15 +7632,13 @@ void CaptureEditor::paintEdit(QPainter &painter) {
       committedRedactions.push_back(annotation);
   }
   if (redactionLayerCache_.isNull() ||
-      cachedRedactionBounds_ != sourceInAnnotationSpace ||
       cachedCommittedRedactions_ != committedRedactions) {
     cachedCommittedRedactions_ = committedRedactions;
-    cachedRedactionBounds_ = sourceInAnnotationSpace;
     redactionLayerCache_ =
         committedRedactions.isEmpty()
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    sourceInAnnotationSpace);
+                                    capture_, selection_);
   }
 
   QImage redactionLayer = redactionLayerCache_;
@@ -7655,8 +7650,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     preview.end = toUnclampedAnnotationPoint(cursor_);
     preview.redactionStyle = redactionStyle_;
     preview.redactionSeed = activeRedactionSeed_;
-    redactionLayer = applyRedactionsScaled(redactionLayerCache_, {preview},
-                                           sourceInAnnotationSpace);
+    redactionLayer =
+        applyRedactionsScaled(redactionLayerCache_, {preview}, capture_, selection_);
   }
 
   painter.save();
@@ -7669,6 +7664,9 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   painter.restore();
 
   QImage defaultLayerSource = redactionLayer;
+  const QRectF sourceInAnnotationSpace(
+      (sourceImage.topLeft() - annotationOrigin) / previewScale,
+      sourceImage.size() / previewScale);
   QRectF defaultLayerBounds = sourceInAnnotationSpace;
   QRectF defaultLayerSourceRect; // null: the source image is the whole canvas
   QPoint defaultLayerSourceOrigin;

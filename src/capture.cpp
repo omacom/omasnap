@@ -1005,12 +1005,26 @@ QVector<QColor> aggregateRedactionPalette(const QImage &image,
 
 void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
                      qreal scaleX, qreal scaleY,
-                     const QPointF &originOffset = {}) {
+                     const QPointF &originOffset = {},
+                     const QSize &sourceSize = {}) {
+  if (image.isNull())
+    return;
+  const QSize rasterSize = sourceSize.isEmpty() ? image.size() : sourceSize;
+  const qreal resizeX = image.width() / static_cast<qreal>(rasterSize.width());
+  const qreal resizeY = image.height() / static_cast<qreal>(rasterSize.height());
   for (const Annotation &annotation : annotations) {
     if (annotation.kind != Annotation::Kind::Redaction)
       continue;
-    const QRect region = redactionPixelRect(annotation, image.size(), scaleX,
-                                            scaleY, originOffset);
+    QRect region = redactionPixelRect(annotation, rasterSize, scaleX, scaleY,
+                                      originOffset);
+    if (rasterSize != image.size()) {
+      // Only obscure display pixels inside the projected native mask.
+      const int left = qCeil(region.x() * resizeX);
+      const int top = qCeil(region.y() * resizeY);
+      region = QRect(left, top,
+                     qFloor((region.x() + region.width()) * resizeX) - left,
+                     qFloor((region.y() + region.height()) * resizeY) - top);
+    }
     if (region.isEmpty())
       continue;
     QVector<QColor> palette;
@@ -1033,8 +1047,8 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
                     static_cast<quint32>(region.width()) * 83492791U ^
                     static_cast<quint32>(region.height()) * 2654435761U;
     }
-    const int blockWidth = std::max(1, qRound(12.0 * scaleX));
-    const int blockHeight = std::max(1, qRound(12.0 * scaleY));
+    const int blockWidth = std::max(1, qRound(12.0 * scaleX * resizeX));
+    const int blockHeight = std::max(1, qRound(12.0 * scaleY * resizeY));
     for (int y = region.top(); y <= region.bottom(); y += blockHeight) {
       for (int x = region.left(); x <= region.right(); x += blockWidth) {
         const QColor color = palette.at(
@@ -1699,14 +1713,15 @@ QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
 }
 
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &sourceInAnnotationSpace) {
-  if (image.isNull() || redactions.isEmpty() || sourceInAnnotationSpace.isEmpty())
+                             const CaptureData &capture, const QRectF &selection) {
+  if (image.isNull() || redactions.isEmpty() || capture.previewSize.isEmpty())
     return image;
-  const qreal scaleX = image.width() / sourceInAnnotationSpace.width();
-  const qreal scaleY = image.height() / sourceInAnnotationSpace.height();
-  const QPointF origin(-sourceInAnnotationSpace.left() * scaleX,
-                       -sourceInAnnotationSpace.top() * scaleY);
-  applyRedactions(image, redactions, scaleX, scaleY, origin);
+  const QRect crop = pixelSelection(capture, selection);
+  if (crop.isEmpty())
+    return image;
+  const QSizeF density = sourcePixelDensity(capture);
+  applyRedactions(image, redactions, density.width(), density.height(),
+                  sourceOffsetInCrop(selection, density, crop), crop.size());
   return image;
 }
 

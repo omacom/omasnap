@@ -979,6 +979,31 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
       return false;
     }
   }
+  for (int step = 0; step < 4; ++step)
+    QTest::keyClick(&eyedropper, Qt::Key_Plus, Qt::ControlModifier);
+  QTest::keyClick(&eyedropper, Qt::Key_D);
+  QTest::keyClick(&eyedropper, Qt::Key_D);
+  drag(eyedropper, eyedropper.annotationPointToWidgetForTest({10.2, 20.5}),
+        eyedropper.annotationPointToWidgetForTest({65, 45.5}));
+  const QImage zoomedOutput = eyedropper.renderCurrentOutput();
+  const QImage zoomedPreview = eyedropper.grab().toImage();
+  const QRectF zoomedFrame = eyedropper.sourceFrameWidgetRectForTest();
+  for (const int x : {10, 12}) {
+    const QPointF at(zoomedFrame.left() + (x + 0.5) * zoomedFrame.width() / pixels.width(),
+                     zoomedFrame.top() + 30.5 * zoomedFrame.height() / pixels.height());
+    const QColor expected = x == 10 ? marker : solid;
+    const QPoint atDevice(
+        qFloor(at.x() * zoomedPreview.width() / eyedropper.width()),
+        qFloor(at.y() * zoomedPreview.height() / eyedropper.height()));
+    const QColor previewPixel = zoomedPreview.pixelColor(atDevice);
+    const QColor exportPixel = zoomedOutput.pixelColor(x, 30);
+    if (exportPixel != expected || colorNear(previewPixel, solid, 2) != (x == 12)) {
+      error = QStringLiteral("Zoomed redaction at column %1 reads %2 on screen "
+                             "and %3 on export (expected %4 on export)")
+                  .arg(x).arg(previewPixel.name(), exportPixel.name(), expected.name());
+      return false;
+    }
+  }
   eyedropper.close();
   return true;
 }
