@@ -75,6 +75,7 @@
 #include <array>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <limits>
 #include <numbers>
 #include <optional>
@@ -434,6 +435,576 @@ bool runSelectUndimHoleCheck(QString &error) {
       return false;
   }
 
+  return true;
+}
+
+/**
+ * A display denser than the document must not inflate it. When the screen's
+ * device ratio exceeds the pixels the capture actually carries — a
+ * fractional-scale monitor whose surface ratio Qt still reports rounded up, or
+ * a coarse capture reopened on a finer screen — fitting the frame to the screen
+ * resamples the source into invented pixels while the export keeps every native
+ * one. The frame must stop at one device pixel per document pixel, and each
+ * native pixel must read back as itself: no interpolated in-betweens anywhere
+ * in its footprint. Reopened 2x documents keep their existing presentation.
+ * This is one mechanism behind a soft preview, not the only one: a region
+ * dragged between pixels hits the same resample at any density, which
+ * runFractionalRegionPaintingCheck covers.
+ */
+bool runScaledSourcePaintingCheck(QString &error) {
+  const QSize native(300, 300);
+  const QSize logical(600, 600);
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = QRect(QPoint(), logical);
+  capture.monitor.pixelSize = native;
+  capture.monitor.scale = 0.5;
+  capture.previewSize = logical;
+  capture.source = QImage(native, QImage::Format_ARGB32_Premultiplied);
+  // Highest-frequency ink there is: one native pixel per device pixel is the
+  // only density at which this checkerboard can read back unchanged.
+  const QColor ink(QStringLiteral("#102040"));
+  const QColor marker(QStringLiteral("#ff40c0"));
+  for (int y = 0; y < native.height(); ++y)
+    for (int x = 0; x < native.width(); ++x)
+      capture.source.setPixelColor(x, y, (x + y) % 2 ? Qt::white : ink);
+  for (int y = 24; y < 40; ++y)
+    for (int x = 24; x < 40; ++x)
+      capture.source.setPixelColor(x, y, marker);
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.setSuppressSnapshots(true);
+  editor.resize(1200, 1200);
+  editor.show();
+  QApplication::processEvents();
+  const QRectF frame = editor.sourceFrameWidgetRectForTest();
+  const QImage ui = editor.grab().toImage();
+  // Map the widget-logical frame into the grab exactly as the suite's other
+  // pixel probes do: a grab can be denser than the widget it came from.
+  const qreal grabScaleX =
+      ui.width() / static_cast<qreal>(std::max(1, editor.width()));
+  const qreal grabScaleY =
+      ui.height() / static_cast<qreal>(std::max(1, editor.height()));
+  const QRect deviceFrame(qRound(frame.left() * grabScaleX),
+                          qRound(frame.top() * grabScaleY),
+                          qRound(frame.width() * grabScaleX),
+                          qRound(frame.height() * grabScaleY));
+  if (deviceFrame.width() > native.width() ||
+      deviceFrame.height() > native.height()) {
+    error = QStringLiteral("A %1x%2 source was enlarged into a %3x%4 frame")
+                .arg(native.width()).arg(native.height())
+                .arg(deviceFrame.width()).arg(deviceFrame.height());
+    return false;
+  }
+  // A display denser than the document may still resolve every native pixel.
+  if (deviceFrame.size() != native) {
+    error = QStringLiteral("A %1x%2 source was drawn at %3x%4")
+                .arg(native.width()).arg(native.height())
+                .arg(deviceFrame.width()).arg(deviceFrame.height());
+    return false;
+  }
+  const auto matches = [](const QColor &actual, const QColor &wanted) {
+    return std::abs(actual.red() - wanted.red()) <= 2 &&
+           std::abs(actual.green() - wanted.green()) <= 2 &&
+           std::abs(actual.blue() - wanted.blue()) <= 2;
+  };
+  // Every device pixel in a native pixel's footprint has to read back as that
+  // native pixel. At one device pixel each this is identity; at any other
+  // density the surroundings blend, which is exactly the soft preview this
+  // guard exists to catch.
+  const qreal stepX =
+      deviceFrame.width() / static_cast<qreal>(native.width());
+  const qreal stepY =
+      deviceFrame.height() / static_cast<qreal>(native.height());
+  const auto blendedSourcePixel = [&](const QPoint &point) {
+    const QColor wanted = capture.source.pixelColor(point);
+    const int firstX = int(std::floor(point.x() * stepX));
+    const int lastX =
+        std::max(firstX, int(std::ceil((point.x() + 1) * stepX)) - 1);
+    const int firstY = int(std::floor(point.y() * stepY));
+    const int lastY =
+        std::max(firstY, int(std::ceil((point.y() + 1) * stepY)) - 1);
+    for (int y = firstY; y <= lastY; ++y)
+      for (int x = firstX; x <= lastX; ++x) {
+        const QColor got =
+            ui.pixelColor(deviceFrame.left() + x, deviceFrame.top() + y);
+        if (!matches(got, wanted))
+          return got;
+      }
+    return QColor();
+  };
+  // Inside the checkerboard, then across the marker block: a blend anywhere
+  // means the editor resampled the source instead of showing it.
+  for (int y = 2; y < native.height() - 3; y += 23) {
+    for (int x = 2; x < native.width() - 3; x += 23) {
+      if (const QColor got = blendedSourcePixel(QPoint(x, y)); got.isValid()) {
+        error = QStringLiteral("Native pixel %1,%2 painted as %3, not %4")
+                    .arg(x).arg(y).arg(got.name(),
+                                       capture.source.pixelColor(x, y).name());
+        return false;
+      }
+    }
+  }
+  // The display path is the only thing the density limit may touch: the
+  // document still exports its own pixels.
+  if (editor.renderCurrentOutput().convertToFormat(capture.source.format()) !=
+      capture.source) {
+    error = QStringLiteral("The source density limit changed the exported pixels");
+    return false;
+  }
+  editor.close();
+
+  // A reopened 2x document is at least as dense as the screen, so it keeps
+  // its logical presentation and exports every captured pixel.
+  const QSize captured(300, 240);
+  CaptureData scaled;
+  scaled.monitor.name = QStringLiteral("TEST");
+  scaled.monitor.geometry = QRect(QPoint(), captured);
+  scaled.monitor.pixelSize = captured * 2;
+  scaled.monitor.scale = 2.0;
+  scaled.previewSize = captured;
+  scaled.source = QImage(captured * 2, QImage::Format_ARGB32_Premultiplied);
+  scaled.source.fill(QColor(QStringLiteral("#527196")));
+  CaptureEditor reopened(scaled, CaptureEditor::CaptureMode::File);
+  reopened.setSuppressSnapshots(true);
+  reopened.resize(1000, 900);
+  reopened.show();
+  QApplication::processEvents();
+  const QRectF reopenedFrame = reopened.sourceFrameWidgetRectForTest();
+  if (reopenedFrame.size() != QSizeF(captured) ||
+      reopened.renderCurrentOutput() != scaled.source) {
+    error = QStringLiteral("A reopened scaled capture changed size or pixels");
+    return false;
+  }
+  reopened.close();
+  return true;
+}
+
+/**
+ * A region drag normally ends between source pixels: Wayland reports pointer
+ * coordinates as fixed point, so the selection is fractional and the crop
+ * pixelSelection takes is up to a pixel wider than the selection itself. That
+ * crop is what the export carries, and the annotator has to show exactly those
+ * pixels at one device pixel each. Drawing the fractional selection instead
+ * resampled the whole preview through a sub-pixel scale: soft on screen while
+ * the PNG kept every native pixel, which is the low-resolution annotator
+ * preview the reporter in issue #170 described. The editor's own export is the
+ * reference here: what is on screen is the image the export carries, pixel for
+ * pixel.
+ */
+bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot) {
+  // Eyedropper samples also copy text. Keep every asynchronous copy off the
+  // host clipboard, including when a check returns early.
+  QTemporaryDir clipboardCommands;
+  if (!clipboardCommands.isValid()) {
+    error = QStringLiteral("Could not create isolated preview clipboard commands");
+    return false;
+  }
+  for (const QString &name : {QStringLiteral("wl-copy"), QStringLiteral("wl-paste")}) {
+    QFile command(QDir(clipboardCommands.path()).filePath(name));
+    if (!command.open(QIODevice::WriteOnly) ||
+        command.write("#!/bin/sh\nexit 1\n") < 0 ||
+        !command.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner)) {
+      error = QStringLiteral("Could not create isolated clipboard command %1").arg(name);
+      return false;
+    }
+  }
+  const QByteArray oldPath = qgetenv("PATH");
+  const auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+  qputenv("PATH", clipboardCommands.path().toUtf8() + ':' + oldPath);
+  const QSize monitor(1400, 1000);
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = QRect(QPoint(), monitor);
+  capture.monitor.pixelSize = monitor;
+  capture.monitor.scale = 1.0;
+  capture.previewSize = monitor;
+  capture.source = QImage(monitor, QImage::Format_ARGB32_Premultiplied);
+  // Highest-frequency ink there is: one native pixel per device pixel is the
+  // only density at which this checkerboard reads back unchanged.
+  const QColor ink(QStringLiteral("#102040"));
+  const QColor marker(QStringLiteral("#ff40c0"));
+  for (int y = 0; y < monitor.height(); ++y)
+    for (int x = 0; x < monitor.width(); ++x)
+      capture.source.setPixelColor(x, y, (x + y) % 2 ? Qt::white : ink);
+  for (int y = 598; y < 640; ++y)
+    for (int x = 498; x < 560; ++x)
+      capture.source.setPixelColor(x, y, marker);
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::Region);
+  editor.setSuppressSnapshots(true);
+  // This width puts the unsnapped native frame between device pixels at 1.5x.
+  // Check its geometry too: Qt can round the bitmap draw without aligning the
+  // frame's chrome and input coordinates.
+  editor.resize(monitor + QSize(2, 0));
+  editor.show();
+  QApplication::processEvents();
+
+  const auto send = [](CaptureEditor &target, QEvent::Type type,
+                       const QPointF &point, Qt::MouseButton button,
+                       Qt::MouseButtons buttons) {
+    QMouseEvent event(type, point, target.mapToGlobal(point.toPoint()), button,
+                      buttons, Qt::NoModifier);
+    QApplication::sendEvent(&target, &event);
+  };
+  const auto drag = [&](CaptureEditor &target, const QPointF &from,
+                        const QPointF &to) {
+    send(target, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    send(target, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+    send(target, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    QApplication::processEvents();
+  };
+
+  // The pointer lands between pixels: 300.37 x 180.21 logical units cover
+  // 301 x 181 source pixels, which is what the export keeps.
+  drag(editor, QPointF(500.35, 600.42), QPointF(800.72, 780.63));
+  if (!editor.editingForTest()) {
+    error = QStringLiteral("A fractional region drag did not reach the editor");
+    return false;
+  }
+  const QImage reference = editor.renderCurrentOutput().convertToFormat(
+      QImage::Format_ARGB32_Premultiplied);
+  if (reference.size() != QSize(301, 181)) {
+    error = QStringLiteral("A fractional region exported %1x%2, not 301x181")
+                .arg(reference.width())
+                .arg(reference.height());
+    return false;
+  }
+  const QRectF frame = editor.sourceFrameWidgetRectForTest();
+  const qreal frameRatio = editor.devicePixelRatioF();
+  const QPointF deviceOrigin = frame.topLeft() * frameRatio;
+  if (std::abs(deviceOrigin.x() - std::round(deviceOrigin.x())) > 0.000001 ||
+      std::abs(deviceOrigin.y() - std::round(deviceOrigin.y())) > 0.000001) {
+    error = QStringLiteral("Native preview origin %1,%2 is between device pixels")
+                .arg(frame.left()).arg(frame.top());
+    return false;
+  }
+  const QImage ui = editor.grab().toImage();
+  if (!ui.save(outputRoot + QStringLiteral("-fractional-preview.png"))) {
+    error = QStringLiteral("Could not save the fractional preview artifact");
+    return false;
+  }
+  const qreal grabScaleX =
+      ui.width() / static_cast<qreal>(std::max(1, editor.width()));
+  const qreal grabScaleY =
+      ui.height() / static_cast<qreal>(std::max(1, editor.height()));
+  const QSize frameDevice(qRound(frame.width() * grabScaleX),
+                          qRound(frame.height() * grabScaleY));
+  if (frameDevice != reference.size()) {
+    error = QStringLiteral("A %1x%2 preview showed %3x%4 of the exported image")
+                .arg(reference.width())
+                .arg(reference.height())
+                .arg(frameDevice.width())
+                .arg(frameDevice.height());
+    return false;
+  }
+  // Child widgets (the shortcut guide) paint over the image, and the dashed
+  // boundary guide plus the crop handles own the outermost pixels: check what
+  // is left, which is still nearly the whole frame.
+  QRegion chrome;
+  for (QWidget *child : editor.findChildren<QWidget *>()) {
+    if (child->isVisible() && child->geometry().isValid())
+      chrome += child->geometry();
+  }
+  constexpr int kBoundaryMargin = 2;
+  const QRect inspected(
+      kBoundaryMargin, kBoundaryMargin,
+      std::max(0, frameDevice.width() - 2 * kBoundaryMargin),
+      std::max(0, frameDevice.height() - 2 * kBoundaryMargin));
+  int checked = 0;
+  for (int y = inspected.top(); y <= inspected.bottom(); ++y) {
+    for (int x = inspected.left(); x <= inspected.right(); ++x) {
+      const QPoint at(qRound(frame.left() * grabScaleX) + x,
+                      qRound(frame.top() * grabScaleY) + y);
+      if (chrome.contains(QPoint(qRound(at.x() / grabScaleX),
+                                 qRound(at.y() / grabScaleY))))
+        continue;
+      const QColor wanted = reference.pixelColor(x, y);
+      const QColor actual = ui.pixelColor(at);
+      ++checked;
+      if (std::abs(actual.red() - wanted.red()) > 2 ||
+          std::abs(actual.green() - wanted.green()) > 2 ||
+          std::abs(actual.blue() - wanted.blue()) > 2) {
+        error = QStringLiteral(
+                    "The preview resampled a fractional region: device pixel "
+                    "%1,%2 reads %3, the export carries %4")
+                    .arg(x)
+                    .arg(y)
+                    .arg(actual.name(), wanted.name());
+        return false;
+      }
+    }
+  }
+  if (checked < frameDevice.width() * frameDevice.height() / 2) {
+    error = QStringLiteral("The fractional region preview was never painted");
+    return false;
+  }
+  const auto checkCropHandles = [&](CaptureEditor &target) {
+    const QRectF before = target.sourceFrameWidgetRectForTest();
+    const qreal scale = target.editScaleForTest();
+    const QImage output = target.renderCurrentOutput();
+    const std::array<QPointF, 8> handles{
+        before.topLeft() + QPointF(-7, -7),
+        QPointF(before.center().x(), before.top() - 7),
+        before.topRight() + QPointF(7, -7),
+        QPointF(before.right() + 7, before.center().y()),
+        before.bottomRight() + QPointF(7, 7),
+        QPointF(before.center().x(), before.bottom() + 7),
+        before.bottomLeft() + QPointF(-7, 7),
+        QPointF(before.left() - 7, before.center().y())};
+    for (size_t index = 0; index < handles.size(); ++index) {
+      const QPoint point = handles[index].toPoint();
+      QTest::mousePress(&target, Qt::LeftButton, Qt::NoModifier, point);
+      QApplication::processEvents();
+      if (!target.croppingForTest()) {
+        error = QStringLiteral("Native preview crop handle %1 is missing").arg(index);
+        return false;
+      }
+      if (!qFuzzyCompare(target.editScaleForTest(), scale) ||
+          target.sourceFrameWidgetRectForTest() != before) {
+        error = QStringLiteral("Pressing a crop handle rescaled the fractional preview");
+        return false;
+      }
+      QTest::mouseRelease(&target, Qt::LeftButton, Qt::NoModifier, point);
+      QApplication::processEvents();
+      if (target.renderCurrentOutput() != output) {
+        error = QStringLiteral("A crop press without movement changed exported pixels");
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!checkCropHandles(editor))
+    return false;
+
+  // Drag the top-left handle within the first source pixel, out across its
+  // left edge, then across both inward edges. A retained pixel must stay
+  // under the same screen point until release.
+  const QRectF initialCrop = editor.currentSelection();
+  const int initialHistory = editor.operationIndex();
+  const QPoint sample = deviceOrigin.toPoint() + QPoint(250, 150);
+  const std::array<QPointF, 3> cropMoves{
+      QPointF(0.55, 0.2), QPointF(-0.46, 0.2), QPointF(0.8, 0.65)};
+  const std::array<QPoint, 3> pixelMoves{
+      QPoint(0, 0), QPoint(-1, 0), QPoint(1, 1)};
+  const QPointF cropOrigin = editor.annotationPointToWidgetForTest({});
+  const QPointF cropPress = frame.topLeft() - QPointF(7, 7);
+  send(editor, QEvent::MouseButtonPress, cropPress,
+       Qt::LeftButton, Qt::LeftButton);
+  QPointF cropPointer;
+  for (size_t index = 0; index < cropMoves.size(); ++index) {
+    cropPointer = cropOrigin + cropMoves[index] / frameRatio;
+    send(editor, QEvent::MouseMove, cropPointer, Qt::NoButton, Qt::LeftButton);
+    const QRectF moved = editor.sourceFrameWidgetRectForTest();
+    const QPointF pixelMove = (moved.topLeft() - frame.topLeft()) * frameRatio;
+    if (!editor.croppingForTest() ||
+        QLineF(editor.currentSelection().topLeft(),
+               initialCrop.topLeft() + cropMoves[index]).length() > 0.000001 ||
+        QLineF(pixelMove, pixelMoves[index]).length() > 0.000001 ||
+        QLineF(moved.bottomRight(), frame.bottomRight()).length() > 0.000001) {
+      error = QStringLiteral("Native crop move %1 shifted the frame by %2,%3 "
+                             "with an expected shift of %4,%5 pixels")
+                  .arg(index).arg(pixelMove.x()).arg(pixelMove.y())
+                  .arg(pixelMoves[index].x()).arg(pixelMoves[index].y());
+      return false;
+    }
+    if (editor.operationIndex() != initialHistory ||
+        editor.grab().toImage().pixelColor(sample) != ui.pixelColor(sample)) {
+      error = QStringLiteral("Native crop drag moved a retained pixel or committed before release");
+      return false;
+    }
+  }
+  send(editor, QEvent::MouseButtonRelease, cropPointer, Qt::LeftButton,
+       Qt::NoButton);
+  if (editor.operationIndex() != initialHistory + 1 ||
+      editor.renderCurrentOutput() != reference.copy(1, 1, 300, 180)) {
+    error = QStringLiteral("Native crop release did not commit the moved pixel bounds");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.sourceFrameWidgetRectForTest() != frame ||
+      editor.renderCurrentOutput() != reference) {
+    error = QStringLiteral("Undo did not restore the fractional preview crop");
+    return false;
+  }
+  const QPointF bottomRightPress = frame.bottomRight() + QPointF(7, 7);
+  const QPointF bottomRightMove = frame.bottomRight() - QPointF(1, 1) / frameRatio;
+  const QPointF expectedCorner(std::ceil(initialCrop.right()) - 1,
+                               std::ceil(initialCrop.bottom()) - 1);
+  send(editor, QEvent::MouseButtonPress, bottomRightPress, Qt::LeftButton,
+       Qt::LeftButton);
+  send(editor, QEvent::MouseMove, bottomRightMove, Qt::NoButton, Qt::LeftButton);
+  if (QLineF(editor.currentSelection().bottomRight(), expectedCorner).length() >
+          0.000001 ||
+      editor.sourceFrameWidgetRectForTest().topLeft() != frame.topLeft()) {
+    error = QStringLiteral("Dragging the bottom-right handle moved the crop away from the pointer");
+    return false;
+  }
+  send(editor, QEvent::MouseButtonRelease, bottomRightMove, Qt::LeftButton,
+       Qt::NoButton);
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+
+  // Input must share the snapped painting origin, including at 1.5x scale.
+  const QPointF lineStart(90, 80), lineEnd(150, 120);
+  QTest::keyClick(&editor, Qt::Key_L);
+  drag(editor, editor.annotationPointToWidgetForTest(lineStart),
+        editor.annotationPointToWidgetForTest(lineEnd));
+  if (editor.currentAnnotationsForTest().size() != 1 ||
+      QLineF(editor.currentAnnotationsForTest().first().start, lineStart).length() > 0.000001 ||
+      QLineF(editor.currentAnnotationsForTest().first().end, lineEnd).length() > 0.000001) {
+    error = QStringLiteral("Annotation input drifted from the native preview pixels");
+    return false;
+  }
+  // Compare through the middle of the stroke, away from editor handles.
+  // Its antialiased edge catches a subpixel move even if its bounds round
+  // to the same whole pixels.
+  const QImage markedPreview = editor.grab().toImage();
+  const QImage markedOutput = editor.renderCurrentOutput();
+  const QRect stroke(108, 88, 25, 26);
+  bool foundLineInk = false;
+  for (int y = stroke.top(); y <= stroke.bottom(); ++y) {
+    for (int x = stroke.left(); x <= stroke.right(); ++x) {
+      const QPoint pixel(x, y);
+      const QColor onScreen = markedPreview.pixelColor(deviceOrigin.toPoint() + pixel);
+      const QColor exported = markedOutput.pixelColor(pixel);
+      if (!colorNear(onScreen, exported, 3)) {
+        error = QStringLiteral("Line position differs on export at %1,%2").arg(x).arg(y);
+        return false;
+      }
+      foundLineInk |= exported != reference.pixelColor(pixel);
+    }
+  }
+  if (!foundLineInk) {
+    error = QStringLiteral("No line pixels were compared in the native preview");
+    return false;
+  }
+
+  // Fractional pointer edges straddle different pixels if scaled by the
+  // rounded 301 x 181 raster instead of the annotation view transform.
+  QTest::keyClick(&editor, Qt::Key_D);
+  QTest::keyClick(&editor, Qt::Key_D);
+  const QPointF redactStart =
+      frame.topLeft() + QPointF(230.7, 120.8) / frameRatio;
+  const QPointF redactEnd = frame.topLeft() + QPointF(270.8, 150.8) / frameRatio;
+  const QRect mask(230, 120, 41, 31);
+  const QColor solid(QStringLiteral("#121216"));
+  const auto checkRedaction = [&](const QString &phase) {
+    const QImage preview = editor.grab().toImage();
+    const QRect inspect = mask.adjusted(-1, -1, 1, 1);
+    for (int y = inspect.top(); y <= inspect.bottom(); ++y) {
+      for (int x = inspect.left(); x <= inspect.right(); ++x) {
+        const QPoint pixel(x, y);
+        const QColor expected =
+            mask.contains(pixel) ? solid : reference.pixelColor(pixel);
+        const QColor actual = preview.pixelColor(deviceOrigin.toPoint() + pixel);
+        if (actual != expected) {
+          error = QStringLiteral("%1 redaction at %2,%3 reads %4, expected %5")
+                      .arg(phase).arg(x).arg(y).arg(actual.name(), expected.name());
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  send(editor, QEvent::MouseButtonPress, redactStart, Qt::LeftButton,
+       Qt::LeftButton);
+  send(editor, QEvent::MouseMove, redactEnd, Qt::NoButton, Qt::LeftButton);
+  if (!checkRedaction(QStringLiteral("Live preview")))
+    return false;
+  send(editor, QEvent::MouseButtonRelease, redactEnd, Qt::LeftButton,
+       Qt::NoButton);
+  if (!checkRedaction(QStringLiteral("Committed preview")))
+    return false;
+  // The preview and export must cover the same source pixels on all four
+  // edges: a pixel that appears hidden must never ship in the PNG.
+  const QImage redactedOutput = editor.renderCurrentOutput();
+  const QRect inspect = mask.adjusted(-1, -1, 1, 1);
+  for (int y = inspect.top(); y <= inspect.bottom(); ++y) {
+    for (int x = inspect.left(); x <= inspect.right(); ++x) {
+      const QPoint pixel(x, y);
+      const QColor expected = mask.contains(pixel) ? solid : reference.pixelColor(pixel);
+      if (redactedOutput.pixelColor(pixel) != expected) {
+        error = QStringLiteral("Export and preview masks disagree at %1,%2").arg(x).arg(y);
+        return false;
+      }
+    }
+  }
+  editor.close();
+
+  // The same region dragged between whole pixels is the control: it matched
+  // before this rule existed too, so a failure here is the fixture, not the
+  // fractional path.
+  CaptureEditor whole(capture, CaptureEditor::CaptureMode::Region);
+  whole.setSuppressSnapshots(true);
+  whole.resize(monitor + QSize(2, 0));
+  whole.show();
+  QApplication::processEvents();
+  drag(whole, QPointF(500, 600), QPointF(801, 781));
+  const QRectF wholeFrame = whole.sourceFrameWidgetRectForTest();
+  const qreal deviceRatio = whole.devicePixelRatioF();
+  if (!whole.editingForTest() ||
+      QSize(qRound(wholeFrame.width() * deviceRatio),
+            qRound(wholeFrame.height() * deviceRatio)) != QSize(301, 181)) {
+    error = QStringLiteral("A whole-pixel region did not keep its frame size");
+    return false;
+  }
+  if (!checkCropHandles(whole))
+    return false;
+  whole.close();
+
+  // A fractional origin near the next source pixel reveals a proportional
+  // eyedropper mapping that samples the neighbour rather than the shown pixel.
+  CaptureEditor eyedropper(capture, CaptureEditor::CaptureMode::Region);
+  eyedropper.setSuppressSnapshots(true);
+  eyedropper.resize(monitor + QSize(2, 0));
+  eyedropper.show();
+  QApplication::processEvents();
+  drag(eyedropper, QPointF(500.9, 600.9), QPointF(800.72, 780.63));
+  const QRectF eyedropperFrame = eyedropper.sourceFrameWidgetRectForTest();
+  const QImage pixels = eyedropper.renderCurrentOutput();
+  QTest::keyClick(&eyedropper, Qt::Key_A);
+  drag(eyedropper, eyedropper.annotationPointToWidgetForTest(lineStart),
+        eyedropper.annotationPointToWidgetForTest(lineEnd));
+  QTest::keyClick(&eyedropper, Qt::Key_V);
+  QTest::mouseClick(&eyedropper, Qt::LeftButton, Qt::NoModifier,
+                    eyedropper.annotationPointToWidgetForTest((lineStart + lineEnd) / 2).toPoint());
+  for (int x = 4; x < pixels.width() - 4; x += 7) {
+    const QPointF at = eyedropperFrame.topLeft() +
+                        QPointF(x + 0.5, 60.5) / eyedropper.devicePixelRatioF();
+    QTest::keyClick(&eyedropper, Qt::Key_I);
+    drag(eyedropper, at, at);
+    if (eyedropper.currentAnnotationsForTest().size() != 1 ||
+        eyedropper.currentAnnotationsForTest().first().color != pixels.pixelColor(x, 60)) {
+      error = QStringLiteral("Eyedropper sampled the wrong native preview pixel at %1").arg(x);
+      return false;
+    }
+  }
+  for (int step = 0; step < 4; ++step)
+    QTest::keyClick(&eyedropper, Qt::Key_Plus, Qt::ControlModifier);
+  QTest::keyClick(&eyedropper, Qt::Key_D);
+  QTest::keyClick(&eyedropper, Qt::Key_D);
+  drag(eyedropper, eyedropper.annotationPointToWidgetForTest({10.2, 20.5}),
+        eyedropper.annotationPointToWidgetForTest({65, 45.5}));
+  const QImage zoomedOutput = eyedropper.renderCurrentOutput();
+  const QImage zoomedPreview = eyedropper.grab().toImage();
+  const QRectF zoomedFrame = eyedropper.sourceFrameWidgetRectForTest();
+  for (const int x : {10, 12}) {
+    const QPointF at(zoomedFrame.left() + (x + 0.5) * zoomedFrame.width() / pixels.width(),
+                     zoomedFrame.top() + 30.5 * zoomedFrame.height() / pixels.height());
+    const QColor expected = x == 10 ? marker : solid;
+    const QPoint atDevice(
+        qFloor(at.x() * zoomedPreview.width() / eyedropper.width()),
+        qFloor(at.y() * zoomedPreview.height() / eyedropper.height()));
+    const QColor previewPixel = zoomedPreview.pixelColor(atDevice);
+    const QColor exportPixel = zoomedOutput.pixelColor(x, 30);
+    if (exportPixel != expected || colorNear(previewPixel, solid, 2) != (x == 12)) {
+      error = QStringLiteral("Zoomed redaction at column %1 reads %2 on screen "
+                             "and %3 on export (expected %4 on export)")
+                  .arg(x).arg(previewPixel.name(), exportPixel.name(), expected.name());
+      return false;
+    }
+  }
+  eyedropper.close();
   return true;
 }
 
@@ -5163,26 +5734,6 @@ bool runAnnotationLayerChecks(QApplication &application, QString &error) {
           AnnotationLayer::Default ||
       annotationLayer(Annotation::Kind::Text) != AnnotationLayer::Default) {
     error = QStringLiteral("Annotation kinds did not map onto two layers");
-    return false;
-  }
-
-  // Selection-relative redactions must stay put when the crop is not at the
-  // origin. The old applyRedactionsScaled offset subtracted selection.topLeft()
-  // and slid the block off the secret.
-  QImage scaledBase(100, 80, QImage::Format_ARGB32_Premultiplied);
-  scaledBase.fill(secret);
-  Annotation scaledRedaction;
-  scaledRedaction.kind = Annotation::Kind::Redaction;
-  scaledRedaction.start = {10, 10};
-  scaledRedaction.end = {40, 40};
-  scaledRedaction.redactionStyle = RedactionStyle::Solid;
-  const QImage scaled = applyRedactionsScaled(
-      scaledBase, {scaledRedaction}, QRectF(200, 150, 100, 80), QSizeF(100, 80));
-  if (scaled.pixelColor(20, 20) != solid ||
-      scaled.pixelColor(2, 2) != secret) {
-    error = QStringLiteral(
-        "Scaled redaction layer used capture coordinates instead of "
-        "selection-relative ones");
     return false;
   }
 
@@ -12607,6 +13158,102 @@ bool runNativeExportCheck(QString &error) {
   return true;
 }
 
+bool runResampledMarkAlignmentCheck(QString &error) {
+  constexpr qreal density = 1.5;
+  CaptureData capture;
+  capture.monitor.scale = density;
+  capture.previewSize = {600, 400};
+  capture.source = QImage(900, 600, QImage::Format_RGB32);
+  capture.monitor.pixelSize = capture.source.size();
+  const QRectF selection(33.9, 47.15, 250.4, 190.9);
+  const QSize outputSize(376, 286);
+  // Align each mark with the center of a source pixel.
+  // Downsampling the rounded crop changes both its origin and density.
+  const QPoint sourcePixel(70, 311);
+  const QPointF mark = (QPointF(sourcePixel) + QPointF(0.5, 0.5)) / density -
+                       selection.topLeft();
+  for (const bool vertical : {true, false}) {
+    capture.source.fill(Qt::white);
+    {
+      QPainter painter(&capture.source);
+      const QRect stripe = vertical
+                               ? QRect(sourcePixel.x(), 0, 1, capture.source.height())
+                               : QRect(0, sourcePixel.y(), capture.source.width(), 1);
+      painter.fillRect(stripe, Qt::red);
+    }
+    Annotation line;
+    line.kind = Annotation::Kind::Line;
+    line.size = 2;
+    line.start = vertical ? QPointF(mark.x(), 0) : QPointF(0, mark.y());
+    line.end = vertical ? QPointF(mark.x(), selection.height())
+                        : QPointF(selection.width(), mark.y());
+    const auto render = [&](const QColor &color) {
+      line.color = color;
+      return renderCapture(capture, selection, {line}, BackgroundStyle::None,
+                           false, CanvasBoundaryMode::Image);
+    };
+    // Both exports contain a line annotation, so both resample the bitmap.
+    const QImage sourceOnly = render(Qt::transparent);
+    const QImage marked = render(Qt::blue);
+    if (sourceOnly.size() != outputSize || marked.size() != outputSize) {
+      error = QStringLiteral("The marked HiDPI crop did not resample to 376x286");
+      return false;
+    }
+    const auto stripeCenter = [&](const QImage &image, bool blue) {
+      qreal weightedPosition = 0;
+      int totalWeight = 0;
+      for (int i = 0; i < (vertical ? image.width() : image.height()); ++i) {
+        const QColor pixel = vertical ? image.pixelColor(i, image.height() / 2)
+                                      : image.pixelColor(image.width() / 2, i);
+        const int weight = qMax(0, (blue ? pixel.blue() : pixel.red()) - pixel.green());
+        weightedPosition += (i + 0.5) * weight;
+        totalWeight += weight;
+      }
+      return totalWeight > 0 ? weightedPosition / totalWeight : -1.0;
+    };
+    const qreal sourceCenter = stripeCenter(sourceOnly, false);
+    const qreal markCenter = stripeCenter(marked, true);
+    if (sourceCenter < 0 || markCenter < 0 || std::abs(markCenter - sourceCenter) > 0.2) {
+      error = QStringLiteral("HiDPI mark is at %1 but the source stripe is at %2")
+                  .arg(markCenter).arg(sourceCenter);
+      return false;
+    }
+  }
+  // Cuts can leave the composed source density different from the monitor.
+  capture.previewSize = {100, 100};
+  capture.source = QImage(170, 150, QImage::Format_RGB32);
+  capture.source.fill(Qt::white);
+  capture.monitor.pixelSize = capture.source.size();
+  Annotation outside;
+  outside.kind = Annotation::Kind::Line;
+  outside.color = Qt::blue;
+  outside.size = 8;
+  outside.start = {-500, 22};
+  outside.end = {-500, 80};
+  Annotation inside = outside;
+  inside.start.setX(10);
+  inside.end.setX(10);
+  const QImage grown =
+      renderCapture(capture, QRectF(0, 0, 21.7, 90), {outside, inside},
+                    BackgroundStyle::Off, false, CanvasBoundaryMode::Overflow);
+  int outerInk = 0;
+  int innerInk = 0;
+  for (int x = 0; x < grown.width(); ++x) {
+    const QColor pixel = grown.pixelColor(x, grown.height() / 2);
+    if (pixel.alpha() > 200 && pixel.blue() > 230 && pixel.red() < 30) {
+      if (x < grown.width() / 2)
+        ++outerInk;
+      else
+        ++innerInk;
+    }
+  }
+  if (innerInk == 0 || outerInk < innerInk - 1) {
+    error = QStringLiteral("Resized export clipped a mark at the canvas edge");
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   if (qEnvironmentVariableIsSet(kPinSmokeEditorChild)) {
     QSaveFile arguments(qEnvironmentVariable(kPinSmokeEditorChild));
@@ -12636,8 +13283,11 @@ int main(int argc, char **argv) {
       QStringLiteral("directory"));
   const QCommandLineOption outputChecksOption(
       QStringLiteral("output-checks"), QStringLiteral("Run only output checks."));
+  const QCommandLineOption previewChecksOption(
+      QStringLiteral("preview-checks"), QStringLiteral("Run only native preview checks."));
   parser.addOption(outputDirectoryOption);
   parser.addOption(outputChecksOption);
+  parser.addOption(previewChecksOption);
   parser.process(application);
   if (!parser.positionalArguments().isEmpty()) {
     qCritical("Unexpected positional argument; use --output-dir <directory>.");
@@ -12687,6 +13337,16 @@ int main(int argc, char **argv) {
   notifier.close();
   qputenv("PATH", quietCommands.path().toUtf8() + ':' + qgetenv("PATH"));
 
+  if (parser.isSet(previewChecksOption)) {
+    QString error;
+    if (!runFractionalRegionPaintingCheck(error, outputRoot) ||
+        !runScaledSourcePaintingCheck(error)) {
+      std::fprintf(stderr, "%s\n", qPrintable(error));
+      return 227;
+    }
+    return 0;
+  }
+
   // Live output capture against a real compositor (the smoke's own Wayland
   // connection; Qt's platform does not matter): open a session on the named
   // output and grab several frames through the same buffer, timing them,
@@ -12724,7 +13384,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   QString snapshotError;
-  if (!runNativeExportCheck(snapshotError)) {
+  if (!runNativeExportCheck(snapshotError) || !runResampledMarkAlignmentCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 232;
   }
@@ -12790,6 +13450,29 @@ int main(int argc, char **argv) {
   if (!runSelectUndimHoleCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 96;
+  }
+  if (!runScaledSourcePaintingCheck(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 226;
+  }
+  if (!runFractionalRegionPaintingCheck(snapshotError, outputRoot)) {
+    qWarning().noquote() << snapshotError;
+    return 227;
+  }
+  QProcess fractionalDisplay;
+  QProcessEnvironment previewEnvironment = QProcessEnvironment::systemEnvironment();
+  previewEnvironment.insert(QStringLiteral("QT_SCALE_FACTOR"), QStringLiteral("1.5"));
+  fractionalDisplay.setProcessEnvironment(previewEnvironment);
+  fractionalDisplay.start(QCoreApplication::applicationFilePath(),
+                          {QStringLiteral("--preview-checks"),
+                           QStringLiteral("--output-dir"),
+                           outputDirectory + QStringLiteral("/scale-1.5")});
+  if (!fractionalDisplay.waitForFinished(30000) ||
+      fractionalDisplay.exitStatus() != QProcess::NormalExit ||
+      fractionalDisplay.exitCode() != 0) {
+    qWarning().noquote() << "Fractional-display preview checks failed:"
+                        << fractionalDisplay.readAllStandardError();
+    return 227;
   }
   if (!runCreationConstraintCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;

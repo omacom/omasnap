@@ -123,9 +123,12 @@ public:
   [[nodiscard]] QRectF sourceFrameWidgetRectForTest() const {
     return sourceFrameWidgetRect();
   }
+  [[nodiscard]] bool croppingForTest() const {
+    return dragging_ && interaction_ >= Interaction::CropTopLeft;
+  }
   [[nodiscard]] QPointF annotationPointToWidgetForTest(
       const QPointF &point) const {
-    return sourceFrameWidgetRect().topLeft() + point * editScale();
+    return annotationWidgetOrigin() + point * editScale();
   }
   [[nodiscard]] const QVector<Annotation> &currentAnnotationsForTest() const {
     return annotations_;
@@ -530,6 +533,7 @@ private:
   [[nodiscard]] bool canStartAnnotationAt(const QPointF &position) const;
   /// The unmodified screenshot's frame inside the possibly-grown canvas.
   [[nodiscard]] QRectF sourceFrameWidgetRect() const;
+  [[nodiscard]] QPointF annotationWidgetOrigin() const;
   [[nodiscard]] qreal editScale() const;
   /// Multiplier from the fit scale to the largest useful zoom (1 source px ->
   /// a few screen px); 1.0 when the image already fits comfortably.

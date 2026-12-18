@@ -301,6 +301,14 @@ void describeFileCapture(CaptureData &capture, QImage image,
  *  using the same pixel scale as renderCapture. */
 [[nodiscard]] QSize renderedCaptureLogicalSize(const CaptureData &capture,
                                                 const QSize &renderedSize);
+/** Native source pixels the document carries per logical preview pixel, per
+ *  axis: its own density, independent of any display scale. `1x1` for a
+ *  document with no separate logical size (or an empty source). */
+[[nodiscard]] QSizeF sourcePixelDensity(const CaptureData &capture);
+/** Position of the logical selection origin inside its outward-rounded
+ * source crop, in native source pixels. */
+[[nodiscard]] QPointF selectionSourcePixelOffset(const CaptureData &capture,
+                                                 const QRectF &selection);
 /** Lowercase serialization name ("aurora", "custom", ...) for a backdrop
  *  style, used in the operation log and the `[background] default` config
  *  key. */
@@ -390,12 +398,10 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                                          const QRectF &selection,
                                          const QSize &targetSize);
 /**
- * Paints redaction annotations over a display-resolution selection image. The
- * source image MUST be the exact selection region scaled to `targetSize`;
- * annotations are selection-relative, spanning 0..`selection` size.
+ * Paints the native source redaction bounds onto the display-sized crop.
  */
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &selection, const QSizeF &targetSize);
+                             const CaptureData &capture, const QRectF &selection);
 /** Creates or repairs a private directory owned by the current user. */
 [[nodiscard]] bool ensurePrivateDirectory(const QString &path);
 /** Returns Omasnap's private runtime directory, or empty on failure. */
