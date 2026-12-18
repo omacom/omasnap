@@ -263,6 +263,9 @@ private:
 
 [[nodiscard]] bool captureOutputSurface(const MonitorInfo &monitor,
                                         QImage &image, QString &error);
+/** Returns a diagnostic when the Wayland socket cannot be reached, or empty
+ *  when a test connection succeeds or an inherited socket is present. */
+[[nodiscard]] QString waylandDisplayError();
 [[nodiscard]] QString operationLogPath(const QString &imagePath);
 [[nodiscard]] bool saveOperationLog(const QString &path, const OperationLog &log,
                                     QString &error);
