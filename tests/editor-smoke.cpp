@@ -787,11 +787,13 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
       QPointF(0.55, 0.2), QPointF(-0.46, 0.2), QPointF(0.8, 0.65)};
   const std::array<QPoint, 3> pixelMoves{
       QPoint(0, 0), QPoint(-1, 0), QPoint(1, 1)};
-  send(editor, QEvent::MouseButtonPress, frame.topLeft() - QPointF(7, 7),
+  const QPointF cropOrigin = editor.annotationPointToWidgetForTest({});
+  const QPointF cropPress = frame.topLeft() - QPointF(7, 7);
+  send(editor, QEvent::MouseButtonPress, cropPress,
        Qt::LeftButton, Qt::LeftButton);
   QPointF cropPointer;
   for (size_t index = 0; index < cropMoves.size(); ++index) {
-    cropPointer = frame.topLeft() + cropMoves[index] / frameRatio;
+    cropPointer = cropOrigin + cropMoves[index] / frameRatio;
     send(editor, QEvent::MouseMove, cropPointer, Qt::NoButton, Qt::LeftButton);
     const QRectF moved = editor.sourceFrameWidgetRectForTest();
     const QPointF pixelMove = (moved.topLeft() - frame.topLeft()) * frameRatio;
@@ -825,6 +827,22 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
     error = QStringLiteral("Undo did not restore the fractional preview crop");
     return false;
   }
+  const QPointF bottomRightPress = frame.bottomRight() + QPointF(7, 7);
+  const QPointF bottomRightMove = frame.bottomRight() - QPointF(1, 1) / frameRatio;
+  const QPointF expectedCorner(std::ceil(initialCrop.right()) - 1,
+                               std::ceil(initialCrop.bottom()) - 1);
+  send(editor, QEvent::MouseButtonPress, bottomRightPress, Qt::LeftButton,
+       Qt::LeftButton);
+  send(editor, QEvent::MouseMove, bottomRightMove, Qt::NoButton, Qt::LeftButton);
+  if (QLineF(editor.currentSelection().bottomRight(), expectedCorner).length() >
+          0.000001 ||
+      editor.sourceFrameWidgetRectForTest().topLeft() != frame.topLeft()) {
+    error = QStringLiteral("Dragging the bottom-right handle moved the crop away from the pointer");
+    return false;
+  }
+  send(editor, QEvent::MouseButtonRelease, bottomRightMove, Qt::LeftButton,
+       Qt::NoButton);
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
 
   // Input must share the snapped painting origin, including at 1.5x scale.
   const QPointF lineStart(90, 80), lineEnd(150, 120);
@@ -13124,9 +13142,9 @@ bool runResampledMarkAlignmentCheck(QString &error) {
   capture.monitor.pixelSize = capture.source.size();
   const QRectF selection(33.9, 47.15, 250.4, 190.9);
   const QSize outputSize(376, 286);
-  // Align a mark near the far edge with the center of a source pixel.
+  // Align each mark with the center of a source pixel.
   // Downsampling the rounded crop changes both its origin and density.
-  const QPoint sourcePixel(366, 311);
+  const QPoint sourcePixel(70, 311);
   const QPointF mark = (QPointF(sourcePixel) + QPointF(0.5, 0.5)) / density -
                        selection.topLeft();
   for (const bool vertical : {true, false}) {
@@ -13175,6 +13193,38 @@ bool runResampledMarkAlignmentCheck(QString &error) {
                   .arg(markCenter).arg(sourceCenter);
       return false;
     }
+  }
+  // Cuts can leave the composed source density different from the monitor.
+  capture.previewSize = {100, 100};
+  capture.source = QImage(170, 150, QImage::Format_RGB32);
+  capture.source.fill(Qt::white);
+  capture.monitor.pixelSize = capture.source.size();
+  Annotation outside;
+  outside.kind = Annotation::Kind::Line;
+  outside.color = Qt::blue;
+  outside.size = 8;
+  outside.start = {-500, 22};
+  outside.end = {-500, 80};
+  Annotation inside = outside;
+  inside.start.setX(10);
+  inside.end.setX(10);
+  const QImage grown =
+      renderCapture(capture, QRectF(0, 0, 21.7, 90), {outside, inside},
+                    BackgroundStyle::Off, false, CanvasBoundaryMode::Overflow);
+  int outerInk = 0;
+  int innerInk = 0;
+  for (int x = 0; x < grown.width(); ++x) {
+    const QColor pixel = grown.pixelColor(x, grown.height() / 2);
+    if (pixel.alpha() > 200 && pixel.blue() > 230 && pixel.red() < 30) {
+      if (x < grown.width() / 2)
+        ++outerInk;
+      else
+        ++innerInk;
+    }
+  }
+  if (innerInk == 0 || outerInk < innerInk - 1) {
+    error = QStringLiteral("Resized export clipped a mark at the canvas edge");
+    return false;
   }
   return true;
 }

@@ -398,11 +398,11 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                                          const QRectF &selection,
                                          const QSize &targetSize);
 /**
- * Paints selection-relative redactions over a display-resolution copy of
- * the outward-rounded source crop from renderSelectionBase().
+ * Paints redactions over the source bitmap using its bounds in the editor's
+ * annotation coordinates.
  */
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const CaptureData &capture, const QRectF &selection);
+                             const QRectF &sourceInAnnotationSpace);
 /** Creates or repairs a private directory owned by the current user. */
 [[nodiscard]] bool ensurePrivateDirectory(const QString &path);
 /** Returns Omasnap's private runtime directory, or empty on failure. */

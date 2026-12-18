@@ -1052,17 +1052,15 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
 QSizeF captureOutputScale(const CaptureData &capture) {
   if (capture.monitor.scale > 1.0 && !capture.preserveSourceResolution)
     return {capture.monitor.scale, capture.monitor.scale};
-  return {capture.source.width() / static_cast<qreal>(capture.previewSize.width()),
-          capture.source.height() / static_cast<qreal>(capture.previewSize.height())};
+  return sourcePixelDensity(capture);
 }
 
 QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
   const QRectF bounded = selection.normalized().intersected(
       QRectF(QPointF(), capture.previewSize));
-  const qreal scaleX =
-      capture.source.width() / static_cast<qreal>(capture.previewSize.width());
-  const qreal scaleY =
-      capture.source.height() / static_cast<qreal>(capture.previewSize.height());
+  const QSizeF density = sourcePixelDensity(capture);
+  const qreal scaleX = density.width();
+  const qreal scaleY = density.height();
   const int left =
       std::clamp(static_cast<int>(std::floor(bounded.left() * scaleX)), 0,
                  capture.source.width());
@@ -1482,10 +1480,9 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
 
   QImage cropped = capture.source.copy(pixels).convertToFormat(
       QImage::Format_ARGB32_Premultiplied);
-  const qreal sourceScaleX =
-      capture.source.width() / static_cast<qreal>(capture.previewSize.width());
-  const qreal sourceScaleY =
-      capture.source.height() / static_cast<qreal>(capture.previewSize.height());
+  const QSizeF density = sourcePixelDensity(capture);
+  const qreal sourceScaleX = density.width();
+  const qreal sourceScaleY = density.height();
   // Loaded documents keep their own density; fresh buffers may differ by
   // one pixel because the monitor's logical dimensions are rounded.
   const bool highDpi =
@@ -1510,8 +1507,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
   const QPointF sourceOriginOffset =
-      sourceOffsetInCrop(selection, QSizeF(sourceScaleX, sourceScaleY), pixels);
-  bool resized = false;
+      sourceOffsetInCrop(selection, density, pixels);
   if (highDpi) {
     const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
                             std::max(1, qRound(selection.height() * scaleY)));
@@ -1523,12 +1519,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                       sourceOriginOffset);
       cropped = cropped.scaled(impliedSize, Qt::IgnoreAspectRatio,
                                Qt::SmoothTransformation);
-      resized = true;
     }
   }
-  applyRedactions(cropped, annotations, resized ? scaleX : sourceScaleX,
-                  resized ? scaleY : sourceScaleY,
-                  resized ? QPointF{} : sourceOriginOffset);
   // Marks use selection-relative coordinates. The rounded bitmap starts
   // earlier. Map both its fractional origin and density through the resize.
   const qreal sourceToOutputX = static_cast<qreal>(cropped.width()) / pixels.width();
@@ -1537,6 +1529,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                                  sourceOriginOffset.y() * sourceToOutputY);
   const qreal layerScaleX = sourceScaleX * sourceToOutputX;
   const qreal layerScaleY = sourceScaleY * sourceToOutputY;
+  applyRedactions(cropped, annotations, layerScaleX, layerScaleY,
+                  annotationOffset);
   const auto imageInAnnotationSpace = [layerScaleX, layerScaleY](
                                           const QPointF &origin,
                                           const QSize &size) {
@@ -1567,16 +1561,21 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
     // of copying an already-expanded raster, so repeated growth cannot leave
     // seams or drift existing pixels. Integer logical canvas edges make the
     // settle after a drag deterministic at every display scale.
-    const int growLeft = std::max(
-        0, static_cast<int>(std::ceil(-canvas.left() * scaleX)));
+    const QRectF paintedCanvas(
+        QPointF(canvas.left() * layerScaleX, canvas.top() * layerScaleY) +
+            annotationOffset,
+        QSizeF(canvas.width() * layerScaleX, canvas.height() * layerScaleY));
+    // A resized crop can move marks beyond the nominal canvas margins.
+    const int growLeft =
+        qCeil(std::max({0.0, -canvas.left() * scaleX, -paintedCanvas.left()}));
     const int growTop =
-        std::max(0, static_cast<int>(std::ceil(-canvas.top() * scaleY)));
-    const int growRight = std::max(
-        0, static_cast<int>(std::ceil(
-               (canvas.right() - sourceFrame.right()) * scaleX)));
-    const int growBottom = std::max(
-        0, static_cast<int>(std::ceil(
-               (canvas.bottom() - sourceFrame.bottom()) * scaleY)));
+        qCeil(std::max({0.0, -canvas.top() * scaleY, -paintedCanvas.top()}));
+    const int growRight =
+        qCeil(std::max({0.0, (canvas.right() - sourceFrame.right()) * scaleX,
+                        paintedCanvas.right() - cropped.width()}));
+    const int growBottom =
+        qCeil(std::max({0.0, (canvas.bottom() - sourceFrame.bottom()) * scaleY,
+                        paintedCanvas.bottom() - cropped.height()}));
     QImage output(cropped.width() + growLeft + growRight,
                   cropped.height() + growTop + growBottom,
                   QImage::Format_ARGB32_Premultiplied);
@@ -1700,20 +1699,14 @@ QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
 }
 
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const CaptureData &capture, const QRectF &selection) {
-  if (image.isNull() || redactions.isEmpty() || capture.previewSize.isEmpty())
+                             const QRectF &sourceInAnnotationSpace) {
+  if (image.isNull() || redactions.isEmpty() || sourceInAnnotationSpace.isEmpty())
     return image;
-  const QRect crop = pixelSelection(capture, selection);
-  if (crop.isEmpty())
-    return image;
-  const QSizeF density = sourcePixelDensity(capture);
-  const QPointF sourceOffset = sourceOffsetInCrop(selection, density, crop);
-  const qreal displayPerSourceX = image.width() / static_cast<qreal>(crop.width());
-  const qreal displayPerSourceY = image.height() / static_cast<qreal>(crop.height());
-  applyRedactions(image, redactions, density.width() * displayPerSourceX,
-                  density.height() * displayPerSourceY,
-                  QPointF(sourceOffset.x() * displayPerSourceX,
-                          sourceOffset.y() * displayPerSourceY));
+  const qreal scaleX = image.width() / sourceInAnnotationSpace.width();
+  const qreal scaleY = image.height() / sourceInAnnotationSpace.height();
+  const QPointF origin(-sourceInAnnotationSpace.left() * scaleX,
+                       -sourceInAnnotationSpace.top() * scaleY);
+  applyRedactions(image, redactions, scaleX, scaleY, origin);
   return image;
 }
 

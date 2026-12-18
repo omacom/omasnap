@@ -5508,36 +5508,31 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
       const QSizeF previewSize = capture_.previewSize;
       if (previewSize.width() <= 0.0 || previewSize.height() <= 0.0)
         return;
-      const qreal sourceX = originalSelection_.left() +
-                            (cursor_.x() - cropDragImageRect_.left()) *
-                                originalSelection_.width() /
-                                cropDragImageRect_.width();
-      const qreal sourceY =
-          originalSelection_.top() + (cursor_.y() - cropDragImageRect_.top()) *
-                                         originalSelection_.height() /
-                                         cropDragImageRect_.height();
+      const qreal scale = cropDragImageRect_.width() / originalSelection_.width();
+      const QPointF sourcePoint =
+          originalSelection_.topLeft() + (cursor_ - dragStart_) / scale;
       constexpr qreal minimumCrop = 16;
       QRectF updated = originalSelection_;
       if (handle == 0 || handle == 6 || handle == 7) {
         const qreal maxLeft = std::clamp(
             originalSelection_.right() - minimumCrop, 0.0, previewSize.width());
-        updated.setLeft(std::clamp(sourceX, 0.0, maxLeft));
+        updated.setLeft(std::clamp(sourcePoint.x(), 0.0, maxLeft));
       }
       if (handle == 2 || handle == 3 || handle == 4) {
         const qreal minRight = std::clamp(
             originalSelection_.left() + minimumCrop, 0.0, previewSize.width());
-        updated.setRight(std::clamp(sourceX, minRight, previewSize.width()));
+        updated.setRight(std::clamp(sourcePoint.x(), minRight, previewSize.width()));
       }
       if (handle == 0 || handle == 1 || handle == 2) {
         const qreal maxTop = std::clamp(
             originalSelection_.bottom() - minimumCrop, 0.0, previewSize.height());
-        updated.setTop(std::clamp(sourceY, 0.0, maxTop));
+        updated.setTop(std::clamp(sourcePoint.y(), 0.0, maxTop));
       }
       if (handle == 4 || handle == 5 || handle == 6) {
         const qreal minBottom = std::clamp(
             originalSelection_.top() + minimumCrop, 0.0, previewSize.height());
         updated.setBottom(
-            std::clamp(sourceY, minBottom, previewSize.height()));
+            std::clamp(sourcePoint.y(), minBottom, previewSize.height()));
       }
       const QPointF annotationDelta = selection_.topLeft() - updated.topLeft();
       if (!annotationDelta.isNull()) {
@@ -5943,6 +5938,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     const int cropHandle = cropHandleAt(cursor_);
     if (cropHandle >= 0) {
       originalSelection_ = selection_;
+      dragStart_ = annotationWidgetOrigin();
       // The visible frame rounds outward to native pixels. Keep the actual
       // document scale for pointer mapping and painting during the crop.
       cropDragImageRect_ = {sourceFrameWidgetRect().topLeft(),
@@ -7618,6 +7614,9 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   const qreal pixelScale = imageScale * deviceRatio;
   const QSize targetSize(qRound(sourceImage.width() * deviceRatio),
                          qRound(sourceImage.height() * deviceRatio));
+  const QRectF sourceInAnnotationSpace(
+      (sourceImage.topLeft() - annotationOrigin) / previewScale,
+      sourceImage.size() / previewScale);
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
@@ -7636,13 +7635,15 @@ void CaptureEditor::paintEdit(QPainter &painter) {
       committedRedactions.push_back(annotation);
   }
   if (redactionLayerCache_.isNull() ||
+      cachedRedactionBounds_ != sourceInAnnotationSpace ||
       cachedCommittedRedactions_ != committedRedactions) {
     cachedCommittedRedactions_ = committedRedactions;
+    cachedRedactionBounds_ = sourceInAnnotationSpace;
     redactionLayerCache_ =
         committedRedactions.isEmpty()
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    capture_, selection_);
+                                    sourceInAnnotationSpace);
   }
 
   QImage redactionLayer = redactionLayerCache_;
@@ -7654,8 +7655,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     preview.end = toUnclampedAnnotationPoint(cursor_);
     preview.redactionStyle = redactionStyle_;
     preview.redactionSeed = activeRedactionSeed_;
-    redactionLayer =
-        applyRedactionsScaled(redactionLayerCache_, {preview}, capture_, selection_);
+    redactionLayer = applyRedactionsScaled(redactionLayerCache_, {preview},
+                                           sourceInAnnotationSpace);
   }
 
   painter.save();
@@ -7668,9 +7669,6 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   painter.restore();
 
   QImage defaultLayerSource = redactionLayer;
-  const QRectF sourceInAnnotationSpace(
-      (sourceImage.topLeft() - annotationOrigin) / previewScale,
-      sourceImage.size() / previewScale);
   QRectF defaultLayerBounds = sourceInAnnotationSpace;
   QRectF defaultLayerSourceRect; // null: the source image is the whole canvas
   QPoint defaultLayerSourceOrigin;
