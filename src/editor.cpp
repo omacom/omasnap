@@ -891,17 +891,6 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   connect(&nudgePersistTimer_, &QTimer::timeout, this,
           [this] { endNudgeRun(); });
 
-  // Coalesce high-polling-rate pointer samples to one small damaged region per
-  // display frame. QWidget's backing store keeps everything outside that
-  // region; a 6K overlay must not repaint all 20 million pixels for a badge.
-  pointerRepaintTimer_.setSingleShot(true);
-  pointerRepaintTimer_.setInterval(16);
-  connect(&pointerRepaintTimer_, &QTimer::timeout, this, [this] {
-    const QRegion damage = std::exchange(pendingPointerDamage_, {});
-    if (!damage.isEmpty())
-      update(damage);
-  });
-
   ocrAnimTimer_.setInterval(16);
   connect(&ocrAnimTimer_, &QTimer::timeout, this, [this] { update(); });
   ocrResultTimer_.setSingleShot(true);
@@ -1152,6 +1141,13 @@ CaptureEditor::~CaptureEditor() {
 }
 
 bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
+  if (event->type() == QEvent::UpdateRequest && watched == frameWindow_ &&
+      !pendingPointerDamage_.isEmpty()) {
+    // The frame queuePointerRepaint() asked for. Paint only its damage, now;
+    // letting QWidgetWindow handle this event would repaint the whole overlay.
+    repaint(std::exchange(pendingPointerDamage_, {}));
+    return true;
+  }
   if (watched == textEditor_ && event->type() == QEvent::KeyPress) {
     auto *key = static_cast<QKeyEvent *>(event);
     if (key->matches(QKeySequence::SaveAs) ||
@@ -5375,10 +5371,24 @@ QRegion CaptureEditor::windowHoverDamage(int oldIndex, int newIndex) const {
   return damage & QRegion(rect());
 }
 
+// Wayland's frame callback paces queued pointer damage while a frame is in flight.
+// Keeping that damage bounded avoids a full 6K overlay paint for every badge move.
 void CaptureEditor::queuePointerRepaint(const QRegion &damage) {
   pendingPointerDamage_ |= damage & QRegion(rect());
-  if (!pendingPointerDamage_.isEmpty() && !pointerRepaintTimer_.isActive())
-    pointerRepaintTimer_.start();
+  if (pendingPointerDamage_.isEmpty())
+    return;
+  QWindow *window = windowHandle();
+  if (!window) {
+    update(std::exchange(pendingPointerDamage_, {}));
+    return;
+  }
+  if (frameWindow_ != window) {
+    if (frameWindow_)
+      frameWindow_->removeEventFilter(this);
+    frameWindow_ = window;
+    window->installEventFilter(this);
+  }
+  window->requestUpdate();
 }
 
 void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {

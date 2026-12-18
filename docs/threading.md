@@ -101,8 +101,9 @@ a single full ARGB frame is over 80 MB before compositor copies.
 `CaptureEditor` therefore treats pointer chrome as damaged regions. Crosshair
 lines, measurement badges, toolbar hover, annotation previews, and drag shapes
 invalidate only their old/new pixels; Qt's backing store preserves the rest.
-High-rate mouse samples are coalesced to at most one repaint per 16 ms. The
-text-aware highlighter is stricter still: scanning screenshot pixels happens
+For crosshair motion, selection drags and annotation previews, `queuePointerRepaint()` collects damage across mouse samples. It calls `QWindow::requestUpdate()`, which Qt's Wayland backend paces with a frame callback while a frame is in flight. The editor's event filter then paints the pending damage. A bare `update()` can paint once per input sample, and a fixed-interval timer caps high-refresh displays.
+
+For the text-aware highlighter, scanning screenshot pixels happens
 through `highlighterProbeWatcher_`, and mouse-down uses the latest completed
 probe rather than scanning in the input handler. Reintroducing a bare
 `update()` in `mouseMoveEvent`, or image analysis from `updatePointerCursor()`,
