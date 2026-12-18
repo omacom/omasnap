@@ -5371,14 +5371,8 @@ QRegion CaptureEditor::windowHoverDamage(int oldIndex, int newIndex) const {
   return damage & QRegion(rect());
 }
 
-// High-polling-rate pointer samples damage only small regions; QWidget's
-// backing store keeps everything outside them, so a 6K overlay never repaints
-// all 20 million pixels for a badge. Damage is held until the compositor is
-// ready for a frame: QWindow::requestUpdate() on Wayland is delivered on the
-// surface's frame callback, so a 1000 Hz mouse paints once per refresh at the
-// monitor's real rate (60, 165, 240 Hz...). A bare update() is not paced -- it
-// paints once per mouse event -- and a fixed timer caps high-refresh displays
-// and judders against their vsync.
+// Wayland's frame callback paces queued pointer damage while a frame is in flight.
+// Keeping that damage bounded avoids a full 6K overlay paint for every badge move.
 void CaptureEditor::queuePointerRepaint(const QRegion &damage) {
   pendingPointerDamage_ |= damage & QRegion(rect());
   if (pendingPointerDamage_.isEmpty())

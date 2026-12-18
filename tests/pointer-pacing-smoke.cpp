@@ -37,10 +37,12 @@ namespace {
 class PaintObserver : public QObject {
 public:
   int paints = 0;
+  int windowUpdates = 0;
   QRegion painted;
 
   void reset() {
     paints = 0;
+    windowUpdates = 0;
     painted = {};
   }
 
@@ -50,6 +52,8 @@ protected:
       ++paints;
       painted |= static_cast<QPaintEvent *>(event)->region();
     }
+    if (watched->isWindowType() && event->type() == QEvent::UpdateRequest)
+      ++windowUpdates;
     return QObject::eventFilter(watched, event);
   }
 };
@@ -99,6 +103,13 @@ bool checkBurst(CaptureEditor &editor, PaintObserver &observer,
                 .arg(observer.paints);
     return false;
   }
+  if (observer.windowUpdates != 1) {
+    error = QStringLiteral("%1: expected one window update for the pointer "
+                           "paint, saw %2")
+                .arg(name)
+                .arg(observer.windowUpdates);
+    return false;
+  }
   const qint64 widgetArea =
       static_cast<qint64>(editor.width()) * editor.height();
   const qint64 paintedArea = regionArea(observer.painted);
@@ -139,14 +150,15 @@ bool runPointerPacingSmoke(QApplication &application, QString &error) {
   // whole overlay when it lands. Let that happen before counting paints, or
   // it could arrive mid-burst and look like an unpaced or full pointer frame.
   editor.waitForRecents();
-  PaintObserver observer;
-  editor.installEventFilter(&observer);
-
   // Settle the opening full paint and the first pointer position.
   const QPointF start(900, 700);
   sendMove(editor, start, Qt::NoButton);
   QTest::qWait(80);
   application.processEvents();
+
+  PaintObserver observer;
+  editor.installEventFilter(&observer);
+  editor.windowHandle()->installEventFilter(&observer);
 
   // Hover: the crosshair and badge of every sample in the frame are repainted
   // together, including the position the pointer left.
