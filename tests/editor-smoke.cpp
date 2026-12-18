@@ -3721,6 +3721,8 @@ bool runEditorWindowConfigCheck(QString &error) {
                    true, QStringLiteral("Screenshot")) ||
       !expectTitle(QStringLiteral("/home/me/Pictures/Screenshots/capture.png"),
                    false, QStringLiteral("Screenshot capture.png")) ||
+      !expectTitle(QStringLiteral("/home/me/Notes  shot.png"), false,
+                   QStringLiteral("Screenshot Notes  shot.png")) ||
       !expectTitle(QStringLiteral("/home/me/Notes\nshot.png"), false,
                    QStringLiteral("Screenshot Notes shot.png")) ||
       !expectTitle(QStringLiteral("/home/me/   "), false, QStringLiteral("Screenshot")))

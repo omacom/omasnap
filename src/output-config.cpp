@@ -67,16 +67,12 @@ bool loadEditorWindowMode(const QString &filePath) {
 }
 
 QString editorWindowTitle(const QString &filePath, bool internalSource) {
-  // The compositor rule is registered against ^Screenshot( .+)?$ before the
-  // window maps. A private handoff file is not a document the writer named,
-  // and a line break in the name makes that pattern miss, so the window
-  // tiles for a frame.
-  if (!internalSource && !filePath.isEmpty()) {
+  // Keep the title on one line so the compositor's float rule matches at map time.
+  if (!internalSource) {
     QString name = QFileInfo(filePath).fileName();
     name.replace(QRegularExpression(QStringLiteral("[\\r\\n\\t]+")),
                  QStringLiteral(" "));
-    name = name.simplified();
-    if (!name.isEmpty() && name != QLatin1String(".") && name != QLatin1String(".."))
+    if (!name.trimmed().isEmpty())
       return QStringLiteral("Screenshot %1").arg(name);
   }
   return QStringLiteral("Screenshot");
