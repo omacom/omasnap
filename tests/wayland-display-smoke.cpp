@@ -15,6 +15,8 @@
 
 #include <cstddef>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -41,89 +43,55 @@ int listenOnSocket(const QString &path) {
   return fd;
 }
 
-/** Starts omasnap with `arguments`, no platform chosen and `display` as
- *  WAYLAND_DISPLAY (unset when empty). */
-void startOmasnapWithoutDisplay(QProcess &process, const QString &runtime,
-                                const QString &display,
-                                const QStringList &arguments) {
+struct StartupCase {
+  QStringList arguments;
+  QByteArray display;
+  QByteArray platform;
+  int exitCode;
+  QString message;
+};
+
+bool runOmasnap(const QString &runtime, const StartupCase &check, QString &error) {
   QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
   for (const char *name :
        {"WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "QT_QPA_PLATFORM"})
     environment.remove(QString::fromLatin1(name));
-  if (!display.isEmpty())
-    environment.insert(QStringLiteral("WAYLAND_DISPLAY"), display);
+  if (!check.display.isEmpty())
+    environment.insert(QStringLiteral("WAYLAND_DISPLAY"),
+                       QString::fromLatin1(check.display));
+  if (!check.platform.isEmpty())
+    environment.insert(QStringLiteral("QT_QPA_PLATFORM"),
+                       QString::fromLatin1(check.platform));
   environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtime);
-  // Qt logs to the journal when stderr is not a terminal; keep it readable.
   environment.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"),
                      QStringLiteral("1"));
+  QProcess process;
   process.setProcessEnvironment(environment);
+  process.setChildProcessModifier([] {
+    const rlimit limit{1, 1};
+    setrlimit(RLIMIT_CORE, &limit);
+  });
   process.start(QDir(QCoreApplication::applicationDirPath())
                     .filePath(QStringLiteral("omasnap")),
-                arguments);
-}
-
-/** Runs omasnap with no platform chosen and `display` as WAYLAND_DISPLAY
- *  (unset when empty); it must exit 1 with a message, not abort. */
-bool runOmasnapWithoutDisplay(const QString &runtime, const QString &display,
-                              QString &error) {
-  QProcess process;
-  startOmasnapWithoutDisplay(
-      process, runtime, display,
-      {QStringLiteral("--capture-fullscreen"), QStringLiteral("--save")});
-  const QString label =
-      display.isEmpty() ? QStringLiteral("unset WAYLAND_DISPLAY") : display;
-  if (!process.waitForStarted(5000)) {
-    error = QStringLiteral("Could not start omasnap for %1").arg(label);
-    return false;
-  }
+                check.arguments);
   if (!process.waitForFinished(10000)) {
-    process.kill();
-    process.waitForFinished(2000);
-    error = QStringLiteral("omasnap did not exit with %1").arg(label);
+    error = QStringLiteral("omasnap %1 did not finish: %2")
+                .arg(check.arguments.join(u' '), process.errorString());
     return false;
   }
-  const QString output = QString::fromLocal8Bit(process.readAllStandardError());
+  const auto output = QString::fromLocal8Bit(
+      check.exitCode == 0 ? process.readAllStandardOutput()
+                          : process.readAllStandardError());
   if (process.exitStatus() != QProcess::NormalExit ||
-      process.exitCode() != 1 ||
-      !output.contains(QStringLiteral("Wayland display"))) {
-    error = QStringLiteral("omasnap with %1 did not fail cleanly (status %2, "
-                           "code %3): %4")
-                .arg(label)
-                .arg(process.exitStatus() == QProcess::NormalExit
-                         ? QStringLiteral("normal")
-                         : QStringLiteral("crashed"))
+      process.exitCode() != check.exitCode || !output.contains(check.message)) {
+    error = QStringLiteral("omasnap %1 (display '%2', platform '%3') expected "
+                           "exit %4 and '%5', got exit %6: %7")
+                .arg(check.arguments.join(u' '), QString::fromLatin1(check.display),
+                     QString::fromLatin1(check.platform))
+                .arg(check.exitCode)
+                .arg(check.message)
                 .arg(process.exitCode())
                 .arg(output.trimmed());
-    return false;
-  }
-  return true;
-}
-/** `omasnap <option>` needs no display: with none it must still print
- *  `expected` and exit 0. */
-bool runInfoWithoutDisplay(const QString &runtime, const QString &option,
-                           const QString &expected, QString &error) {
-  QProcess process;
-  startOmasnapWithoutDisplay(process, runtime, QString(), {option});
-  if (!process.waitForStarted(5000)) {
-    error = QStringLiteral("Could not start omasnap %1").arg(option);
-    return false;
-  }
-  if (!process.waitForFinished(10000)) {
-    process.kill();
-    process.waitForFinished(2000);
-    error = QStringLiteral("omasnap %1 did not exit").arg(option);
-    return false;
-  }
-  const QString output =
-      QString::fromLocal8Bit(process.readAllStandardOutput());
-  if (process.exitStatus() != QProcess::NormalExit ||
-      process.exitCode() != 0 || !output.contains(expected)) {
-    error = QStringLiteral("omasnap %1 without a display failed (code %2): "
-                           "%3")
-                .arg(option)
-                .arg(process.exitCode())
-                .arg(QString::fromLocal8Bit(process.readAllStandardError())
-                         .trimmed());
     return false;
   }
   return true;
@@ -173,14 +141,36 @@ bool runWaylandDisplaySmoke(QString &error) {
     error = QStringLiteral("Stale Wayland socket passed the display check");
     return false;
   }
+  const QStringList capture{QStringLiteral("--capture-fullscreen"),
+                            QStringLiteral("--save")};
+  const QString image = runtime.filePath(QStringLiteral("missing.png"));
+  const QString displayError = QStringLiteral("Wayland display");
+  const QString imageError = QStringLiteral("Could not load image");
+  const StartupCase cases[]{
+      {capture, {}, {}, 1, displayError},
+      {capture, "wayland-gone", {}, 1, displayError},
+      {capture, "wayland-stale", {}, 1, displayError},
+      {capture, "wayland-stale", "wayland;xcb", 1, displayError},
+      {{QStringLiteral("--help")}, {}, {}, 0, QStringLiteral("Usage:")},
+      {{QStringLiteral("--help-all")}, {}, {}, 0, QStringLiteral("--qmljsdebugger")},
+      {{QStringLiteral("--version")}, {}, {}, 0, QStringLiteral("omasnap ")},
+      {{QStringLiteral("--file"), image}, {}, "offscreen", 1, imageError},
+      {{QStringLiteral("-platform"), QStringLiteral("offscreen"),
+        QStringLiteral("--file"), image}, {}, "wayland;xcb", 1, imageError},
+  };
+  for (const auto &check : cases) {
+    if (!runOmasnap(runtime.path(), check, error))
+      return false;
+  }
+
   const int liveFd =
-      listenOnSocket(runtime.filePath(QStringLiteral("wayland-live")));
+      listenOnSocket(runtime.filePath(QStringLiteral("wayland-0")));
   if (liveFd < 0) {
     error = QStringLiteral("Could not create the live Wayland socket");
     return false;
   }
   const auto closeLive = qScopeGuard([liveFd] { ::close(liveFd); });
-  qputenv("WAYLAND_DISPLAY", "wayland-live");
+  qunsetenv("WAYLAND_DISPLAY");
   const QString liveError = waylandDisplayError();
   if (!liveError.isEmpty()) {
     error = QStringLiteral("Live Wayland socket failed the display check: %1")
@@ -188,13 +178,23 @@ bool runWaylandDisplaySmoke(QString &error) {
     return false;
   }
 
-  return runOmasnapWithoutDisplay(runtime.path(), QString(), error) &&
-         runOmasnapWithoutDisplay(runtime.path(), QStringLiteral("wayland-gone"),
-                                  error) &&
-         runOmasnapWithoutDisplay(runtime.path(),
-                                  QStringLiteral("wayland-stale"), error) &&
-         runInfoWithoutDisplay(runtime.path(), QStringLiteral("--help"),
-                               QStringLiteral("Usage:"), error) &&
-         runInfoWithoutDisplay(runtime.path(), QStringLiteral("--version"),
-                               QStringLiteral("omasnap"), error);
+  int sockets[2]{};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+    error = QStringLiteral("Could not create the inherited Wayland socket");
+    return false;
+  }
+  const auto closeSockets = qScopeGuard([&] {
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+  });
+  const QByteArray inheritedSocket = QByteArray::number(sockets[0]);
+  qputenv("WAYLAND_SOCKET", inheritedSocket);
+  if (!waylandDisplayError().isEmpty() ||
+      qgetenv("WAYLAND_SOCKET") != inheritedSocket ||
+      ::fcntl(sockets[0], F_GETFD) == -1) {
+    error = QStringLiteral("Display check changed the inherited Wayland socket");
+    return false;
+  }
+
+  return true;
 }

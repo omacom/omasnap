@@ -611,9 +611,7 @@ QString waylandDisplayError() {
   // A socket handed over by the compositor: probing it would consume it.
   if (qEnvironmentVariableIsSet("WAYLAND_SOCKET"))
     return {};
-  const QString name = qEnvironmentVariable("WAYLAND_DISPLAY");
-  if (name.isEmpty())
-    return QStringLiteral("No Wayland display: WAYLAND_DISPLAY is not set");
+  const QString name = qEnvironmentVariable("WAYLAND_DISPLAY", QStringLiteral("wayland-0"));
   errno = 0;
   wl_display *display = wl_display_connect(nullptr);
   if (!display) {

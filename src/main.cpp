@@ -138,6 +138,13 @@ int main(int argc, char **argv) {
   QCommandLineParser startupParser;
   configureCaptureCommandLine(startupParser, true);
   const bool startupParsed = startupParser.parse(rawArguments);
+  // Help and version also work from SSH and services without a display.
+  if (startupParsed && (startupParser.isSet(QStringLiteral("help")) ||
+                        startupParser.isSet(QStringLiteral("help-all")) ||
+                        startupParser.isSet(QStringLiteral("version")))) {
+    const QCoreApplication infoApplication(argc, argv);
+    startupParser.process(infoApplication);
+  }
   const bool windowedEditorProcess = startupParsed &&
       windowedEditorRequested(startupParser, loadEditorWindowMode(defaultConfigPath()));
   // Window::get below gives only the capture surface a layer-shell role.
@@ -153,25 +160,23 @@ int main(int argc, char **argv) {
   // from the theme. `-platformtheme gtk3` on the command line still
   // overrides this for debugging.
   qputenv("QT_QPA_PLATFORMTHEME", "generic");
-  // --help and --version need no display. Answer them before Qt picks a
-  // platform, so they also work from a headless shell, SSH or a service.
-  // A QCoreApplication lets the usage line name the executable.
-  if (startupParsed && (startupParser.isSet(QStringLiteral("help")) ||
-                        startupParser.isSet(QStringLiteral("version")))) {
-    const QCoreApplication infoApplication(argc, argv);
-    if (startupParser.isSet(QStringLiteral("version")))
-      startupParser.showVersion();
-    startupParser.showHelp(0);
+  QString platforms = qEnvironmentVariable("QT_QPA_PLATFORM");
+  for (qsizetype index = 1; index + 1 < rawArguments.size(); ++index) {
+    if (rawArguments[index] == QStringLiteral("-platform") ||
+        rawArguments[index] == QStringLiteral("--platform"))
+      platforms = rawArguments[++index];
   }
-  // With no reachable compositor, Qt falls back from wayland to xcb and then
-  // aborts in qFatal, dumping core. Capture connects to WAYLAND_DISPLAY
-  // itself, so check that one before Qt tries. An explicitly chosen platform
-  // (offscreen, minimal, ...) is left to Qt.
-  const bool platformChosen =
-      !qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") ||
-      rawArguments.contains(QStringLiteral("-platform")) ||
-      rawArguments.contains(QStringLiteral("--platform"));
-  if (!platformChosen) {
+  // Omarchy sets wayland;xcb for the session. A platform such as offscreen
+  // can start without either display server.
+  const bool canBypassDisplayCheck = std::ranges::any_of(
+      QStringView(platforms).split(u';', Qt::SkipEmptyParts),
+      [](QStringView platform) {
+        const auto name = platform.left(platform.indexOf(u':'));
+        return name.compare(u"wayland", Qt::CaseInsensitive) != 0 &&
+               !name.startsWith(u"wayland-", Qt::CaseInsensitive) &&
+               name.compare(u"xcb", Qt::CaseInsensitive) != 0;
+      });
+  if (!canBypassDisplayCheck) {
     const QString displayError = waylandDisplayError();
     if (!displayError.isEmpty()) {
       qCritical().noquote() << displayError;
