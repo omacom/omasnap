@@ -35,6 +35,7 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QtTypes>
 
 #include <QUrl>
@@ -47,10 +48,8 @@
 #include <fcntl.h>
 #include <numbers>
 #include <stdio.h>  // renameat2, RENAME_NOREPLACE
-#include <stdlib.h> // mkostemp
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <unistd.h>
 
 /// Mat a Framed canvas keeps beyond a layer that outgrew the normal frame.
@@ -442,15 +441,11 @@ QString suggestedScreenshotPathImpl(const QString &appSlug) {
       config.filename, QDateTime::currentDateTime(), appSlug));
 }
 
-/// Gives the file at `sourcePath` the name `target` only if nothing has that
-/// name yet: 0 on success, EEXIST when the name is taken, else an errno.
-/// Picking a free name with exists() and then renaming or copying onto it let
-/// two saves in the same second take the same name, so one capture silently
-/// replaced the other (or the second save failed). The claim is atomic here:
-/// a rename that never replaces, or, across filesystems or when the source
-/// stays, a copy into a hidden temporary file beside the target that is then
-/// renamed the same way. No hard links are needed, so this also works on
-/// vfat/exFAT, and no partially written file ever carries the final name.
+bool noReplaceUnsupported(int error) {
+  return error == EINVAL || error == ENOSYS || error == EOPNOTSUPP;
+}
+
+// Return EEXIST so the caller can try the next suffix without replacing a save.
 int claimScreenshotName(const QString &sourcePath, const QString &target,
                         bool keepSource) {
   const QByteArray source = QFile::encodeName(sourcePath);
@@ -459,68 +454,30 @@ int claimScreenshotName(const QString &sourcePath, const QString &target,
     if (::renameat2(AT_FDCWD, source.constData(), AT_FDCWD, name.constData(),
                     RENAME_NOREPLACE) == 0)
       return 0;
-    if (errno != EXDEV && errno != EINVAL && errno != ENOSYS)
-      return errno; // EEXIST included
+    if (errno != EXDEV && !noReplaceUnsupported(errno))
+      return errno;
   }
-  const int in = ::open(source.constData(), O_RDONLY | O_CLOEXEC);
-  if (in < 0)
-    return errno;
-  struct stat status {};
-  QByteArray temporary = QFile::encodeName(QFileInfo(target).absolutePath()) +
-                         QByteArrayLiteral("/.omasnap-save-XXXXXX");
-  const int out = ::fstat(in, &status) == 0
-                      ? ::mkostemp(temporary.data(), O_CLOEXEC)
-                      : -1;
-  if (out < 0) {
-    const int failure = errno;
-    ::close(in);
-    return failure;
+
+  // Copy to a private path on the destination filesystem before publishing.
+  const QTemporaryDir staging(QFileInfo(target).absolutePath() +
+                              QStringLiteral("/.omasnap-save-XXXXXX"));
+  if (!staging.isValid())
+    return EIO;
+  const QString stagedPath = staging.filePath(QStringLiteral("snapshot.png"));
+  if (!QFile::copy(sourcePath, stagedPath))
+    return EIO;
+
+  const QByteArray temporary = QFile::encodeName(stagedPath);
+  if (::renameat2(AT_FDCWD, temporary.constData(), AT_FDCWD, name.constData(),
+                  RENAME_NOREPLACE) != 0) {
+    // A hard link also claims the name without replacing an existing file.
+    if (!noReplaceUnsupported(errno) ||
+        ::link(temporary.constData(), name.constData()) != 0)
+      return errno;
   }
-  int failure = 0;
-  std::array<char, 1 << 16> buffer{};
-  while (failure == 0) {
-    const ssize_t got = ::read(in, buffer.data(), buffer.size());
-    if (got == 0)
-      break;
-    if (got < 0) {
-      if (errno != EINTR)
-        failure = errno;
-      continue;
-    }
-    for (ssize_t written = 0; written < got && failure == 0;) {
-      const ssize_t wrote = ::write(out, buffer.data() + written,
-                                    static_cast<size_t>(got - written));
-      if (wrote > 0)
-        written += wrote;
-      else if (wrote < 0 && errno != EINTR)
-        failure = errno;
-    }
-  }
-  // Keep the source's permissions, as the copy this replaces did.
-  if (failure == 0 && ::fchmod(out, status.st_mode & 07777) != 0)
-    failure = errno;
-  if (::close(out) != 0 && failure == 0)
-    failure = errno;
-  ::close(in);
-  bool claimed = false;
-  if (failure == 0) {
-    if (::renameat2(AT_FDCWD, temporary.constData(), AT_FDCWD,
-                    name.constData(), RENAME_NOREPLACE) == 0) {
-      claimed = true;
-    } else if (errno == EINVAL || errno == ENOSYS) {
-      // A filesystem without RENAME_NOREPLACE (some network mounts): a hard
-      // link never replaces an existing name either.
-      if (::link(temporary.constData(), name.constData()) != 0)
-        failure = errno;
-    } else {
-      failure = errno;
-    }
-  }
-  if (!claimed)
-    ::unlink(temporary.constData());
-  if (failure == 0 && !keepSource)
+  if (!keepSource)
     ::unlink(source.constData());
-  return failure;
+  return 0;
 }
 
 /// Claims the next free screenshot name for `sourcePath`, moving on to the

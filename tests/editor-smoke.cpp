@@ -3439,6 +3439,7 @@ bool runSameSecondSaveChecks(QString &error) {
     constexpr int savers = 8;
     constexpr int bursts = 10;
     QSet<QByteArray> expected;
+    QSet<QString> published;
     for (int burst = 0; burst < bursts; ++burst) {
       QVector<QString> paths;
       for (int saver = 0; saver < savers; ++saver) {
@@ -3473,22 +3474,27 @@ bool runSameSecondSaveChecks(QString &error) {
         }));
       }
       pool.waitForDone();
-      for (const QFuture<QString> &save : saves) {
-        if (save.result().isEmpty()) {
-          error = QStringLiteral("A same-second save failed (%1)")
+      for (int saver = 0; saver < savers; ++saver) {
+        const QString path = saves[saver].result();
+        if (path.isEmpty() || published.contains(path) ||
+            QFileInfo::exists(paths[saver]) != keepSource) {
+          error = QStringLiteral("A same-second save failed, reused a path, or "
+                                 "handled the source incorrectly (%1)")
                       .arg(QString::fromUtf8(label));
           return false;
         }
+        published.insert(path);
       }
     }
     QSet<QByteArray> found;
-    const QStringList saved = QDir(screenshots.path()).entryList(QDir::Files);
+    const QStringList saved = QDir(screenshots.path()).entryList(
+        QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
     for (const QString &name : saved) {
       QFile file(screenshots.filePath(name));
       if (file.open(QIODevice::ReadOnly))
         found.insert(file.readAll());
     }
-    if (found != expected) {
+    if (found != expected || saved.size() != expected.size()) {
       error = QStringLiteral("Same-second saves replaced each other: %1 of %2 "
                              "captures kept (%3)")
                   .arg(found.size())
