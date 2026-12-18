@@ -27,8 +27,7 @@ struct MonitorInfo {
   QRect geometry;
   QSize pixelSize;
   qreal scale = 1.0;
-  int workspaceId = 0;
-  int specialWorkspaceId = 0;
+  QString workspaceAddress = {};
   QString specialWorkspaceAddress = {};
 };
 

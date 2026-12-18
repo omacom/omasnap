@@ -13287,7 +13287,7 @@ int main(int argc, char **argv) {
   capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = {0, 0, 800, 600};
   capture.monitor.pixelSize = {800, 600};
-  capture.monitor.workspaceId = 42;
+  capture.monitor.workspaceAddress = QStringLiteral("42");
   capture.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
   {
     QPainter painter(&capture.source);

@@ -41,7 +41,7 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
     return false;
   }
   const QString command = fixtures.filePath(QStringLiteral("hyprctl"));
-  if (!writeFixture(command, QByteArrayLiteral("#!/bin/sh\ncat \"$OMASNAP_WORKSPACE_SMOKE_DIR/$1.json\"\n")) ||
+  if (!writeFixture(command, QByteArrayLiteral("#!/bin/bash\ncat \"${0%/*}/$1.json\"\n")) ||
       !QFile::setPermissions(command, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner)) {
     error = QStringLiteral("Could not create special-workspace hyprctl");
     return false;
@@ -55,21 +55,15 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
   }
   const QByteArray oldPath = qgetenv("PATH");
   const QByteArray oldCapture = qgetenv("OMASNAP_TEST_CAPTURE");
-  const QByteArray oldFixtures = qgetenv("OMASNAP_WORKSPACE_SMOKE_DIR");
   const auto restore = qScopeGuard([&] {
     qputenv("PATH", oldPath);
     if (oldCapture.isNull())
       qunsetenv("OMASNAP_TEST_CAPTURE");
     else
       qputenv("OMASNAP_TEST_CAPTURE", oldCapture);
-    if (oldFixtures.isNull())
-      qunsetenv("OMASNAP_WORKSPACE_SMOKE_DIR");
-    else
-      qputenv("OMASNAP_WORKSPACE_SMOKE_DIR", oldFixtures);
   });
   qputenv("PATH", fixtures.path().toUtf8() + ':' + oldPath);
   qputenv("OMASNAP_TEST_CAPTURE", source.toUtf8());
-  qputenv("OMASNAP_WORKSPACE_SMOKE_DIR", fixtures.path().toUtf8());
 
   QJsonObject monitor{{QStringLiteral("focused"), true},
                        {QStringLiteral("name"), QStringLiteral("TEST")},
@@ -101,6 +95,8 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
       {QStringLiteral("address"), QStringLiteral("special:scratchpad")}});
   const QJsonValue emptyAddress(QJsonObject{
       {QStringLiteral("address"), QStringLiteral("")}});
+  const QJsonObject namedWorkspace{
+      {QStringLiteral("address"), QStringLiteral("work")}};
   for (const QJsonValue &workspace : {
            activeWorkspace, QJsonValue(QJsonValue::Undefined),
            activeWorkspace, QJsonValue(), activeWorkspace,
@@ -113,10 +109,14 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
     const bool active = workspace == activeWorkspace || workspace == activeAddress;
     QJsonObject candidate = special;
     QJsonObject inactiveCandidate = inactive;
+    QJsonObject regularCandidate = regular;
+    monitor.insert(QStringLiteral("activeWorkspace"), addressBased
+        ? namedWorkspace : QJsonObject{{QStringLiteral("id"), 7}});
     if (addressBased) {
       candidate.insert(QStringLiteral("workspace"), activeAddress);
       inactiveCandidate.insert(QStringLiteral("workspace"), QJsonObject{
           {QStringLiteral("address"), QStringLiteral("special:other")}});
+      regularCandidate.insert(QStringLiteral("workspace"), namedWorkspace);
     }
     if (!writeFixture(fixtures.filePath(QStringLiteral("monitors.json")),
                        QJsonDocument(QJsonArray{otherMonitor, monitor}).toJson())) {
@@ -125,8 +125,8 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
     }
     for (const bool reversed : {false, true}) {
       const QJsonArray clients = reversed
-          ? QJsonArray{candidate, regular, inactiveCandidate, hidden}
-          : QJsonArray{hidden, inactiveCandidate, regular, candidate};
+          ? QJsonArray{candidate, regularCandidate, inactiveCandidate, hidden}
+          : QJsonArray{hidden, inactiveCandidate, regularCandidate, candidate};
       if (!writeFixture(fixtures.filePath(QStringLiteral("clients.json")), QJsonDocument(clients).toJson())) {
         error = QStringLiteral("Could not write special-workspace client data");
         return false;
@@ -135,7 +135,8 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
       if (!probeFocusedMonitor(reusedMonitor, error) ||
           !captureMonitorPixels(reusedMonitor, capture, true, error))
         return false;
-      if (capture.monitor.workspaceId != 7 || capture.monitor.geometry != QRect(1000, 200, 800, 600) ||
+      if (capture.monitor.workspaceAddress != (addressBased ? QStringLiteral("work") : QStringLiteral("7")) ||
+          capture.monitor.geometry != QRect(1000, 200, 800, 600) ||
           capture.windows.size() != (active ? 2 : 1) ||
           capture.windows.constFirst().stableId != QStringLiteral("regular") ||
           (active && capture.windows.constLast().stableId != QStringLiteral("special"))) {

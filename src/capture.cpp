@@ -458,6 +458,14 @@ QString screenshotTargetPath(QString &error, const QString &appSlug) {
   return path;
 }
 
+QString workspaceAddress(const QJsonObject &workspace) {
+  const QString address = workspace.value(QStringLiteral("address")).toString();
+  if (!address.isEmpty())
+    return address;
+  const int id = workspace.value(QStringLiteral("id")).toInt();
+  return id == 0 ? QString{} : QString::number(id);
+}
+
 bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                   QString &error) {
   QJsonParseError parseError;
@@ -488,15 +496,10 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                         logicalHeight};
     monitor.pixelSize = {rawWidth, rawHeight};
     monitor.scale = scale;
-    monitor.workspaceId = object.value(QStringLiteral("activeWorkspace"))
-                              .toObject()
-                              .value(QStringLiteral("id"))
-                              .toInt();
-    const QJsonObject specialWorkspace =
-        object.value(QStringLiteral("specialWorkspace")).toObject();
-    monitor.specialWorkspaceId = specialWorkspace.value(QStringLiteral("id")).toInt();
+    monitor.workspaceAddress =
+        workspaceAddress(object.value(QStringLiteral("activeWorkspace")).toObject());
     monitor.specialWorkspaceAddress =
-        specialWorkspace.value(QStringLiteral("address")).toString();
+        workspaceAddress(object.value(QStringLiteral("specialWorkspace")).toObject());
     return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
   }
 
@@ -514,15 +517,12 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
-    const QJsonObject workspace =
-        object.value(QStringLiteral("workspace")).toObject();
-    const int workspaceId = workspace.value(QStringLiteral("id")).toInt();
-    const bool onSpecialWorkspace =
-        monitor.specialWorkspaceAddress.isEmpty()
-            ? monitor.specialWorkspaceId != 0 && workspaceId == monitor.specialWorkspaceId
-            : workspace.value(QStringLiteral("address")).toString() ==
-                  monitor.specialWorkspaceAddress;
-    if (workspaceId != monitor.workspaceId && !onSpecialWorkspace)
+    const QString address =
+        workspaceAddress(object.value(QStringLiteral("workspace")).toObject());
+    if (address.isEmpty())
+      continue;
+    const bool onSpecialWorkspace = address == monitor.specialWorkspaceAddress;
+    if (address != monitor.workspaceAddress && !onSpecialWorkspace)
       continue;
 
     const QJsonArray at = object.value(QStringLiteral("at")).toArray();
