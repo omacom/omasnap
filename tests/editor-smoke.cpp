@@ -14,6 +14,7 @@
 #include "cut-smoke.hpp"
 #include "editor.hpp"
 #include "shortcut-guide.hpp"
+#include "special-workspace-smoke.hpp"
 #include "selection-repaint-smoke.hpp"
 #include "overlay-chrome.hpp"
 #include "recent-snaps.hpp"
@@ -12746,6 +12747,10 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 224;
   }
+  if (!runSpecialWorkspaceSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 239;
+  }
   if (!runAreaLastRegionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 119;
@@ -13282,7 +13287,7 @@ int main(int argc, char **argv) {
   capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = {0, 0, 800, 600};
   capture.monitor.pixelSize = {800, 600};
-  capture.monitor.workspaceId = 42;
+  capture.monitor.workspaceAddress = QStringLiteral("42");
   capture.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
   {
     QPainter painter(&capture.source);

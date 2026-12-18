@@ -432,7 +432,7 @@ int main(int argc, char **argv) {
                              "Captured %1 workspace %2 with %3 selectable "
                              "windows")
                              .arg(capture.monitor.name)
-                             .arg(capture.monitor.workspaceId)
+                             .arg(capture.monitor.workspaceAddress)
                              .arg(capture.windows.size());
   }
 
