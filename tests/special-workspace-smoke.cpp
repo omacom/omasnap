@@ -97,23 +97,36 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
   const QJsonObject hidden = client(8, QStringLiteral("hidden"), regularRect);
   MonitorInfo reusedMonitor;
   const QJsonValue activeWorkspace(QJsonObject{{QStringLiteral("id"), -42}});
+  const QJsonValue activeAddress(QJsonObject{
+      {QStringLiteral("address"), QStringLiteral("special:scratchpad")}});
+  const QJsonValue emptyAddress(QJsonObject{
+      {QStringLiteral("address"), QStringLiteral("")}});
   for (const QJsonValue &workspace : {
            activeWorkspace, QJsonValue(QJsonValue::Undefined),
            activeWorkspace, QJsonValue(), activeWorkspace,
            QJsonValue(QStringLiteral("malformed")),
            activeWorkspace,
-           QJsonValue(QJsonObject{{QStringLiteral("id"), 0}})}) {
+           QJsonValue(QJsonObject{{QStringLiteral("id"), 0}}),
+           activeAddress, emptyAddress}) {
     monitor.insert(QStringLiteral("specialWorkspace"), workspace);
-    const bool active = workspace.isObject() &&
-                        workspace.toObject().value(QStringLiteral("id")).toInt() == -42;
+    const bool addressBased = workspace == activeAddress || workspace == emptyAddress;
+    const bool active = workspace == activeWorkspace || workspace == activeAddress;
+    QJsonObject candidate = special;
+    QJsonObject inactiveCandidate = inactive;
+    if (addressBased) {
+      candidate.insert(QStringLiteral("workspace"), activeAddress);
+      inactiveCandidate.insert(QStringLiteral("workspace"), QJsonObject{
+          {QStringLiteral("address"), QStringLiteral("special:other")}});
+    }
     if (!writeFixture(fixtures.filePath(QStringLiteral("monitors.json")),
                        QJsonDocument(QJsonArray{otherMonitor, monitor}).toJson())) {
       error = QStringLiteral("Could not write special-workspace monitor data");
       return false;
     }
     for (const bool reversed : {false, true}) {
-      const QJsonArray clients = reversed ? QJsonArray{special, regular, inactive, hidden}
-                                           : QJsonArray{hidden, inactive, regular, special};
+      const QJsonArray clients = reversed
+          ? QJsonArray{candidate, regular, inactiveCandidate, hidden}
+          : QJsonArray{hidden, inactiveCandidate, regular, candidate};
       if (!writeFixture(fixtures.filePath(QStringLiteral("clients.json")), QJsonDocument(clients).toJson())) {
         error = QStringLiteral("Could not write special-workspace client data");
         return false;

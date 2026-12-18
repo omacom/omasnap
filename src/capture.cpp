@@ -33,6 +33,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QtTypes>
 
@@ -344,35 +345,48 @@ ProcessResult runProcess(const QString &program, const QStringList &arguments,
   if (maxOutputBytes >= 0) {
     QByteArray output;
     const QDeadlineTimer deadline(timeoutMs);
-    bool running = true;
-    while (running) {
-      running = process.state() != QProcess::NotRunning &&
-                !deadline.hasExpired();
-      if (running)
-        process.waitForReadyRead(
-            static_cast<int>(std::max<qint64>(1, deadline.remainingTime())));
+    while (process.state() != QProcess::NotRunning && !deadline.hasExpired()) {
+      const int remaining =
+          static_cast<int>(std::max<qint64>(1, deadline.remainingTime()));
+      const bool ready = process.waitForReadyRead(remaining);
       output += process.readAllStandardOutput();
-      if (output.size() > maxOutputBytes) {
-        process.kill();
-        process.waitForFinished(1000);
-        ProcessResult refused;
-        refused.outputTooLarge = true;
-        return refused;
+      if (output.size() > maxOutputBytes)
+        break;
+      // Once the child closes stdout before exiting, waitForReadyRead()
+      // returns false immediately; wait for exit instead of busy-spinning.
+      if (!ready && process.state() != QProcess::NotRunning) {
+        const qint64 waitMs = deadline.remainingTime();
+        if (waitMs > 0)
+          process.waitForFinished(static_cast<int>(waitMs));
       }
+    }
+    output += process.readAllStandardOutput();
+    if (output.size() > maxOutputBytes) {
+      process.kill();
+      process.waitForFinished(1000);
+      ProcessResult refused;
+      refused.outputTooLarge = true;
+      return refused;
     }
     const bool finished = process.state() == QProcess::NotRunning;
     if (!finished) {
       process.kill();
       process.waitForFinished(1000);
     }
+    const bool normalExit =
+        finished && process.exitStatus() == QProcess::NormalExit;
     return {output, process.readAllStandardError(),
-            finished ? process.exitCode() : -1, finished};
+            normalExit ? process.exitCode() : -1, normalExit};
   }
   const bool finished = process.waitForFinished(timeoutMs);
-  if (!finished)
+  if (!finished) {
     process.kill();
+    process.waitForFinished(1000);
+  }
+  const bool normalExit =
+      finished && process.exitStatus() == QProcess::NormalExit;
   return {process.readAllStandardOutput(), process.readAllStandardError(),
-          finished ? process.exitCode() : -1, finished};
+          normalExit ? process.exitCode() : -1, normalExit};
 }
 
 bool copyToWaylandClipboard(const QString &mimeType, const QByteArray &payload,
@@ -478,10 +492,11 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                               .toObject()
                               .value(QStringLiteral("id"))
                               .toInt();
-    monitor.specialWorkspaceId = object.value(QStringLiteral("specialWorkspace"))
-                                     .toObject()
-                                     .value(QStringLiteral("id"))
-                                     .toInt();
+    const QJsonObject specialWorkspace =
+        object.value(QStringLiteral("specialWorkspace")).toObject();
+    monitor.specialWorkspaceId = specialWorkspace.value(QStringLiteral("id")).toInt();
+    monitor.specialWorkspaceAddress =
+        specialWorkspace.value(QStringLiteral("address")).toString();
     return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
   }
 
@@ -499,12 +514,14 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
-    const int workspaceId = object.value(QStringLiteral("workspace"))
-                                .toObject()
-                                .value(QStringLiteral("id"))
-                                .toInt();
-    const bool onSpecialWorkspace = monitor.specialWorkspaceId != 0 &&
-                                    workspaceId == monitor.specialWorkspaceId;
+    const QJsonObject workspace =
+        object.value(QStringLiteral("workspace")).toObject();
+    const int workspaceId = workspace.value(QStringLiteral("id")).toInt();
+    const bool onSpecialWorkspace =
+        monitor.specialWorkspaceAddress.isEmpty()
+            ? monitor.specialWorkspaceId != 0 && workspaceId == monitor.specialWorkspaceId
+            : workspace.value(QStringLiteral("address")).toString() ==
+                  monitor.specialWorkspaceAddress;
     if (workspaceId != monitor.workspaceId && !onSpecialWorkspace)
       continue;
 
@@ -525,7 +542,7 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
     if (title.isEmpty())
       title = appClass.isEmpty() ? QStringLiteral("window") : appClass;
     WindowTarget target{rect, object.value(QStringLiteral("stableId")).toString(),
-                         std::move(title), std::move(appClass)};
+                        std::move(title), std::move(appClass), onSpecialWorkspace};
     (onSpecialWorkspace ? specialWindows : result).push_back(std::move(target));
   }
   result += specialWindows;
@@ -1363,11 +1380,12 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
   painter.restore();
 }
 
-bool probeFocusedMonitor(MonitorInfo &monitor, QString &error) {
+bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
   StartupTimingScope timing("hyprctl monitors + parse");
   const ProcessResult monitors =
       runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("monitors"), QStringLiteral("-j")});
+                 {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
+                 timeoutMs);
   if (!monitors.finished || monitors.exitCode != 0 ||
       !parseMonitor(monitors.output, monitor, error)) {
     if (error.isEmpty())
@@ -1391,6 +1409,12 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   // Window discovery is independent of the screen grab, so let the hyprctl
   // round trip overlap the in-process output capture.
   QProcess clients;
+  const auto reapClients = qScopeGuard([&clients] {
+    if (clients.state() != QProcess::NotRunning) {
+      clients.kill();
+      clients.waitForFinished(1000);
+    }
+  });
   if (includeWindows) {
     clients.setProcessChannelMode(QProcess::SeparateChannels);
     clients.start(QStringLiteral("hyprctl"),
@@ -1417,11 +1441,14 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   capture.previewSize = geometry.size();
 
   if (includeWindows) {
-    if (!clients.waitForFinished(10000))
+    if (!clients.waitForFinished(10000)) {
       clients.kill();
-    else if (clients.exitCode() == 0)
+      clients.waitForFinished(1000);
+    } else if (clients.exitStatus() == QProcess::NormalExit &&
+               clients.exitCode() == 0) {
       capture.windows =
           parseWindows(clients.readAllStandardOutput(), capture.monitor);
+    }
     startupTimingMark("hyprctl clients collected");
   }
   return true;
@@ -1606,7 +1633,14 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   painter.save();
   painter.translate(marginX, marginY);
   painter.scale(scaleX, scaleY);
-  painter.setClipRect(QRectF(QPointF(), selection.size()));
+  if (framedBackground) {
+    QPainterPath cardClip;
+    cardClip.addRoundedRect(QRectF(QPointF(), selection.size()),
+                            kCaptureImageRadius, kCaptureImageRadius);
+    painter.setClipPath(cardClip);
+  } else {
+    painter.setClipRect(QRectF(QPointF(), selection.size()));
+  }
   paintDefaultLayer(painter, cropped, QRectF(QPointF(), selection.size()),
                     annotations);
   painter.restore();
@@ -1781,26 +1815,19 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   if (path.isEmpty() || !saveTemporarySnapshot(image, path, error))
     return false;
 
-  if (mode == QuickOutputMode::Copy || mode == QuickOutputMode::Both) {
+  if (mode == QuickOutputMode::Both) {
     if (!copyPngFileToClipboard(path, error)) {
       QFile::remove(path);
       return false;
     }
   }
-  if (mode == QuickOutputMode::Save || mode == QuickOutputMode::Both) {
-    const QString saved = moveSnapshotToScreenshots(path, error);
-    if (saved.isEmpty())
-      return false;
-    if (mode == QuickOutputMode::Save)
-      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved,
-                              log.recentId);
-    else
-      sendCaptureNotification(QStringLiteral("Screenshot saved and copied"),
-                              saved, log.recentId);
-  } else {
-    QFile::remove(path);
-    sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
-  }
+  const QString saved = moveSnapshotToScreenshots(path, error);
+  if (saved.isEmpty())
+    return false;
+  sendCaptureNotification(mode == QuickOutputMode::Save
+                              ? QStringLiteral("Screenshot saved")
+                              : QStringLiteral("Screenshot saved and copied"),
+                          saved, log.recentId);
   return true;
 }
 
@@ -1832,20 +1859,19 @@ QString appFilenameSlug(const QString &appClass) {
 
 QString dominantAppClass(const QVector<WindowTarget> &windows,
                          const QRectF &selection) {
-  QString best;
+  const WindowTarget *best = nullptr;
   qreal bestArea = 0.0;
-  for (auto it = windows.crbegin(); it != windows.crend(); ++it) {
-    const WindowTarget &window = *it;
+  for (const WindowTarget &window : windows) {
     if (window.appClass.isEmpty())
       continue;
     const QRectF overlap = QRectF(window.rect).intersected(selection);
     const qreal area = overlap.width() * overlap.height();
-    if (area > bestArea) {
+    if (area > bestArea || (best && area == bestArea && window.onSpecialWorkspace)) {
       bestArea = area;
-      best = window.appClass;
+      best = &window;
     }
   }
-  return best;
+  return best ? best->appClass : QString{};
 }
 
 QString suggestedScreenshotPath(const QString &appSlug) {
@@ -1933,14 +1959,20 @@ QString editorHandoffPath() {
 bool saveEditorHandoff(const QImage &source, const QString &path,
                        const OperationLog &log, const QString &token,
                        QString &error) {
-  if (!saveTemporarySnapshot(source, path, error) ||
-      !saveOperationLog(operationLogPath(path), log, error))
+  if (!saveTemporarySnapshot(source, path, error))
     return false;
+  const QString logPath = operationLogPath(path);
+  if (!saveOperationLog(logPath, log, error)) {
+    QFile::remove(path);
+    return false;
+  }
   QSaveFile marker(path + QStringLiteral(".handoff"));
   const QByteArray bytes = token.toUtf8();
   if (bytes.size() != 32 || !marker.open(QIODevice::WriteOnly) ||
       !marker.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
       marker.write(bytes) != bytes.size() || !marker.commit()) {
+    QFile::remove(path);
+    QFile::remove(logPath);
     error = QStringLiteral("Could not record editor handoff ownership");
     return false;
   }
@@ -2021,7 +2053,8 @@ bool savePinnedSnapshot(QImage image, const QString &path,
   sidecar.recentId = recentId;
   if (!savedPath.isEmpty())
     sidecar.savedPath = QFileInfo(savedPath).absoluteFilePath();
-  if (!logicalSize.isEmpty() &&
+  if ((!logicalSize.isEmpty() || !recentId.isEmpty() ||
+       !savedPath.isEmpty()) &&
       !saveOperationLog(operationLogPath(path), sidecar, error)) {
     QFile::remove(path);
     return false;
@@ -2613,8 +2646,13 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
                 .arg(file.errorString());
     return false;
   }
-  file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-  file.putChar('\n');
+  const QByteArray json = QJsonDocument(root).toJson(QJsonDocument::Compact);
+  if (file.write(json) != json.size() || !file.putChar('\n')) {
+    file.cancelWriting();
+    error = QStringLiteral("Could not write operation log: %1")
+                .arg(file.errorString());
+    return false;
+  }
   if (!file.commit()) {
     error = QStringLiteral("Could not write operation log: %1")
                 .arg(file.errorString());
@@ -2716,7 +2754,7 @@ bool copyTextToClipboard(const QString &text, QString &error) {
 QString recognizeText(const QImage &image, QString &error) {
   QByteArray payload;
   QBuffer buffer(&payload);
-  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
     error = QStringLiteral("Could not prepare image for OCR");
     return {};
   }

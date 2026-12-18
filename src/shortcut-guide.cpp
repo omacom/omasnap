@@ -31,7 +31,7 @@ constexpr int kMargin = 14;
 } // namespace
 
 ShortcutGuide::ShortcutGuide(QWidget *parent)
-    : QWidget(parent), expanded_(!stateMarkerSet(QStringLiteral("shortcuts-hidden"))) {
+    : QWidget(parent), expanded_(stateMarkerSet(QStringLiteral("shortcuts-shown"))) {
   setObjectName(QStringLiteral("shortcut-guide"));
   setAccessibleName(QStringLiteral("Keyboard shortcuts"));
   setFocusPolicy(Qt::NoFocus);
@@ -67,7 +67,7 @@ void ShortcutGuide::setExpanded(bool expanded) {
   // The editor shows the card on its next paint; closing hides it now.
   if (!expanded_)
     hide();
-  setStateMarker(QStringLiteral("shortcuts-hidden"), !expanded_);
+  setStateMarker(QStringLiteral("shortcuts-shown"), expanded_);
   // Expanding or collapsing uncovers a large part of the canvas at once.
   parentWidget()->update();
   update();
