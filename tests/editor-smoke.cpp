@@ -24,6 +24,7 @@
 #include "pin-layout-smoke.hpp"
 #include "stitch-smoke.hpp"
 #include "scroll-startup-smoke.hpp"
+#include "status-pill-smoke.hpp"
 #include "save-as-smoke.hpp"
 #include "stitch.hpp"
 #include "stroke-smoothing-smoke.hpp"
@@ -12953,6 +12954,10 @@ int main(int argc, char **argv) {
   if (!runAsyncCaptureRegionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 82;
+  }
+  if (!runStatusPillSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 225;
   }
   if (!runScrollStartupSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;

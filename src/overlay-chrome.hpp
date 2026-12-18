@@ -6,6 +6,7 @@
 #include <QPair>
 #include <QRect>
 #include <QRectF>
+#include <QSize>
 #include <QString>
 #include <QVector>
 
@@ -59,6 +60,9 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
                               const QVector<QPair<QString, QString>> &entries,
                               const QRectF &anchorAbove);
 
-/// The instruction line along the bottom.
+[[nodiscard]] QSize statusPillSize(const QString &text);
+/// The instruction line along the bottom of `bounds`, editor-style.
 void drawStatusPill(QPainter &painter, const QRect &bounds,
                     const QString &text);
+void drawStatusPillAt(QPainter &painter, const QRect &pillRect,
+                      const QString &text);
