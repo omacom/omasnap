@@ -110,6 +110,11 @@ public:
     return value;
   }
 
+  [[nodiscard]] bool hasPreedit() const {
+    const QTextLayout *layout = textCursor().block().layout();
+    return layout && !layout->preeditAreaText().isEmpty();
+  }
+
   void setLogicalWrap(Annotation annotation, qreal canvasWidth) {
     logicalText_ = std::move(annotation);
     canvasWidth_ = canvasWidth;
@@ -1161,6 +1166,10 @@ bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
       return true;
     }
     if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+      // Leave candidate confirmation to the input method. A key it leaves
+      // unhandled must neither insert a newline nor finalize the draft.
+      if (textEditor_->hasPreedit())
+        return true;
       if (key->modifiers().testFlag(Qt::ControlModifier)) {
         acceptText();
         return true;
@@ -1182,13 +1191,17 @@ bool CaptureEditor::eventFilter(QObject *watched, QEvent *event) {
       return true;
     }
     if (key->key() == Qt::Key_Escape) {
-      handleEscape();
+      if (!textEditor_->hasPreedit())
+        handleEscape();
       return true;
     }
   } else if (watched == textEditor_ && event->type() == QEvent::FocusOut &&
-             !saveAsActive_) {
+             !saveAsActive_ && !textEditor_->hasPreedit()) {
+    // A focus change during preedit can come from the input method itself.
+    // Check before queuing: the preedit may be gone by the time we run.
     QTimer::singleShot(0, this, [this] {
-      if (textEditing() && !textEditor_->hasFocus() && !saveAsActive_)
+      if (textEditing() && !textEditor_->hasFocus() && !saveAsActive_ &&
+          !textEditor_->hasPreedit())
         acceptText();
     });
   }
@@ -2997,6 +3010,9 @@ void CaptureEditor::commitPatch(const QVector<int> &indices) {
   }
   if (op.annotations.isEmpty())
     return;
+  // acceptText() also patches the label being edited.
+  if (textEditing() && !indices.contains(editingAnnotation_))
+    acceptText();
   commitOp(std::move(op));
 }
 
@@ -3010,6 +3026,8 @@ void CaptureEditor::commitDelete(const QVector<int> &indices) {
   }
   if (op.ids.isEmpty())
     return;
+  if (textEditing())
+    acceptText();
   commitOp(std::move(op));
 }
 
@@ -3330,6 +3348,11 @@ int CaptureEditor::raiseAnnotation(int index) {
 }
 
 void CaptureEditor::undoEdit() {
+  // History shortcuts can reach the editor while a draft kept open through
+  // input-method focus loss is still active. Accept it before replayLog()
+  // clears editingAnnotation_ under the open draft.
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   cancelActiveDragForHistory();
   if (opIndex_ <= 0) {
@@ -3343,6 +3366,8 @@ void CaptureEditor::undoEdit() {
 }
 
 void CaptureEditor::redoEdit() {
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   cancelActiveDragForHistory();
   if (opIndex_ >= ops_.size()) {
@@ -3501,6 +3526,8 @@ void CaptureEditor::pinSnapshot() {
   if (busy_ || pinPending_ || selection_.isEmpty())
     return;
 
+  if (textEditing())
+    acceptText();
   if (pinDocument_) {
     handleEscape();
     return;
@@ -4181,6 +4208,10 @@ void CaptureEditor::finish(OutputMode mode) {
   if (busy_ || dragging_ || configuredCustomDefaultPending_ ||
       selection_.isEmpty())
     return;
+  // Output shortcuts can reach the editor while a draft kept open through
+  // input-method focus loss still holds committed text.
+  if (textEditing())
+    acceptText();
   endNudgeRun();
   busy_ = true;
   const bool snapshotsSuppressed = suppressSnapshots_;
@@ -4511,8 +4542,6 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   }
   if (phase_ == Phase::Edit && event->key() == Qt::Key_P &&
       event->modifiers() == Qt::ControlModifier) {
-    if (textEditing())
-      acceptText();
     pinSnapshot();
     return;
   }
@@ -4829,8 +4858,12 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
                   : QStringLiteral("Cut: drag across a band to remove it"));
   } else if (event->key() == Qt::Key_T &&
              event->modifiers() == Qt::ShiftModifier) {
+    if (textEditing())
+      acceptText();
     cycleTextFont();
   } else if (event->key() == Qt::Key_T) {
+    if (textEditing())
+      acceptText();
     const bool textSelected =
         selectedAnnotation_ >= 0 && selectedAnnotation_ < annotations_.size() &&
         annotations_.at(selectedAnnotation_).kind == Annotation::Kind::Text;
@@ -4849,12 +4882,16 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     pinSnapshot();
     return;
   } else if (event->key() == Qt::Key_G) {
+    if (textEditing())
+      acceptText();
     cycleCanvasBoundary(
         event->modifiers().testFlag(Qt::ShiftModifier));
   } else if (event->key() == Qt::Key_W) {
     handOffEditor(!windowedPresentation_);
     return;
   } else if (event->key() == Qt::Key_B) {
+    if (textEditing())
+      acceptText();
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
       const bool next = !imageShadow_;
       setStatus(QStringLiteral("Drop shadow: %1 · Shift+B toggles")
@@ -4865,6 +4902,8 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   } else if (tool_ == Tool::Cut && event->key() == Qt::Key_Control) {
     setStatus(QStringLiteral("Insert a band · drag across"));
   } else if (event->key() >= Qt::Key_1 && event->key() <= Qt::Key_8) {
+    if (textEditing())
+      acceptText();
     colorIndex_ = event->key() - Qt::Key_1;
     usingCustomColor_ = false;
     if (selectedAnnotation_ >= 0 && selectedAnnotation_ < annotations_.size() &&

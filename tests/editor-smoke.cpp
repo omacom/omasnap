@@ -56,6 +56,7 @@
 #include <QFontInfo>
 #include <QFontMetricsF>
 #include <QInputMethod>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLockFile>
 #include <QPainter>
@@ -2952,7 +2953,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
 
   // Explicit editor Save and Copy + Save close into an unpinned preview that
   // points Reveal at the saved PNG. Only Copy + Save changes the clipboard.
-  for (const auto key : {Qt::Key_S, Qt::Key_Return}) {
+  QStringList omittedDrafts;
+  for (const auto &[key, composed] :
+       {std::pair{Qt::Key_S, false}, std::pair{Qt::Key_Return, false},
+        std::pair{Qt::Key_S, true}, std::pair{Qt::Key_Return, true}}) {
     const QTemporaryDir savedDirectory;
     const QByteArray oldOutputDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
     const auto restoreOutput = qScopeGuard([&] {
@@ -2977,9 +2981,37 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       return true;
     });
     editor.show();
-    const QImage expected = editor.renderCurrentOutput();
+    const QImage bare = editor.renderCurrentOutput();
+    const QString committed = QStringLiteral("Note: 日本");
+    if (composed) {
+      QApplication::processEvents();
+      QTest::keyClick(&editor, Qt::Key_T);
+      QTest::mouseClick(
+          &editor, Qt::LeftButton, Qt::NoModifier,
+          editor.toScreenPointForTest(QPointF(80, 80)).toPoint());
+      auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+      if (!draft) {
+        error = QStringLiteral("Text draft did not open for the keyboard save check");
+        return false;
+      }
+      QTest::keyClicks(draft, QStringLiteral("Note: "));
+      QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+      QApplication::sendEvent(draft, &preedit);
+      editor.setFocus();
+      QInputMethodEvent commit;
+      commit.setCommitString(QStringLiteral("日本"));
+      QApplication::sendEvent(draft, &commit);
+      QApplication::processEvents();
+      if (!editor.hasFocus() || !draft->isVisible() ||
+          editor.annotationCountForTest() != 0 ||
+          draft->toPlainText() != committed) {
+        error = QStringLiteral("Committed text did not remain in the unfocused draft");
+        return false;
+      }
+    }
     QTest::keyClick(&editor, key, key == Qt::Key_S ? Qt::ControlModifier : Qt::NoModifier);
     editor.waitForExport();
+    const QImage expected = editor.renderCurrentOutput();
     OperationLog metadata;
     const QImage expectedClipboard = key == Qt::Key_S ? previousClipboard : expected;
     if (editor.isVisible() || !launchedOnWorker || preview.isEmpty() ||
@@ -2991,6 +3023,26 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       error = QStringLiteral("Saving from the editor did not return the correct unpinned preview");
       return false;
     }
+    if (composed) {
+      // The preview is flattened; the Recent entry holds the editable layers.
+      const auto recent = findRecentSnap(metadata.recentId);
+      OperationLog document;
+      if (!recent || !loadOperationLog(recent->logPath, document, error)) {
+        error = QStringLiteral("Could not reopen the saved annotation from Recents");
+        return false;
+      }
+      if (expected == bare || document.ops.isEmpty() ||
+          document.ops.constLast().annotations.size() != 1 ||
+          document.ops.constLast().annotations.constFirst().text != committed) {
+        omittedDrafts.push_back(key == Qt::Key_S ? QStringLiteral("Ctrl+S")
+                                                : QStringLiteral("Return"));
+      }
+    }
+  }
+  if (!omittedDrafts.isEmpty()) {
+    error = QStringLiteral("Keyboard output omitted the composed draft: %1")
+                .arg(omittedDrafts.join(QStringLiteral(", ")));
+    return false;
   }
 
   // A flattened pin includes the backdrop and any canvas growth. Reopen it
@@ -3100,9 +3152,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       }
     }
   }
-  // Explicit pinning stays on screen, including a text draft committed by
-  // Ctrl+P before the renderer takes its snapshot.
-  for (const bool textDraft : {false, true}) {
+  // Explicit pinning includes text drafts whether the draft or editor has focus.
+  enum class PinDraft { None, Focused, Composed };
+  for (const PinDraft draftMode :
+       {PinDraft::None, PinDraft::Focused, PinDraft::Composed}) {
     CaptureEditor editor(capture, Mode::File);
     editor.setSuppressSnapshots(true);
     QString pin;
@@ -3114,7 +3167,7 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     });
     editor.resize(800, 600);
     editor.show();
-    if (textDraft) {
+    if (draftMode != PinDraft::None) {
       editor.activateWindow();
       QApplication::processEvents();
       QTest::keyClick(&editor, Qt::Key_T);
@@ -3126,7 +3179,23 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
         return false;
       }
       QTest::keyClicks(draft, QStringLiteral("Keep this annotation"));
-      QTest::keyClick(draft, Qt::Key_P, Qt::ControlModifier);
+      if (draftMode == PinDraft::Composed) {
+        QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+        QApplication::sendEvent(draft, &preedit);
+        editor.setFocus();
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("日本"));
+        QApplication::sendEvent(draft, &commit);
+        QApplication::processEvents();
+        if (!editor.hasFocus() || !draft->isVisible() ||
+            editor.annotationCountForTest() != 0) {
+          error = QStringLiteral("Composed draft did not stay open before pinning");
+          return false;
+        }
+        QTest::keyClick(&editor, Qt::Key_P);
+      } else {
+        QTest::keyClick(draft, Qt::Key_P, Qt::ControlModifier);
+      }
     } else {
       QTest::keyClick(&editor, Qt::Key_P, Qt::ControlModifier);
     }
@@ -3137,9 +3206,12 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       QFile::remove(operationLogPath(pin));
       QFile::remove(PinSnapshotFile::thumbnailPath(pin));
     });
+    const auto &annotations = editor.currentAnnotationsForTest();
     if (editor.isVisible() || pin.isEmpty() ||
-        (textDraft && editor.annotationCountForTest() != 1)) {
-      error = QStringLiteral("Ctrl+P did not keep the capture or lost its text draft");
+        (draftMode != PinDraft::None && annotations.size() != 1) ||
+        (draftMode == PinDraft::Composed &&
+         !annotations.constFirst().text.endsWith(QStringLiteral("日本")))) {
+      error = QStringLiteral("Pin shortcut did not keep the capture or lost its text draft");
       return false;
     }
     const auto document = copyPinDocument(pin, error);
@@ -3853,6 +3925,268 @@ bool runInputMethodCaretCheck(QApplication &application, QString &error) {
                 .arg(box.height());
     return false;
   }
+  editor.close();
+  return true;
+}
+
+/** Synthetic Qt input method events on a real text draft, without an IME. */
+bool runTextCompositionCheck(QApplication &application, QString &error) {
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.monitor.pixelSize = {800, 600};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(300, 200, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(Qt::white);
+  capture.previewSize = capture.source.size();
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_T);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(80, 80)).toPoint());
+  auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+  if (!draft) {
+    error = QStringLiteral("Text draft did not open for the composition check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Note: "));
+  QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+  QApplication::sendEvent(draft, &preedit);
+  for (Qt::Key key : {Qt::Key_Return, Qt::Key_Enter, Qt::Key_Escape}) {
+    QTest::keyClick(draft, key);
+    if (!draft->hasFocus() || editor.annotationCountForTest() != 0 ||
+        draft->toPlainText() != QStringLiteral("Note: ")) {
+      error = QStringLiteral("Key %1 interrupted active text composition").arg(key);
+      return false;
+    }
+  }
+
+  editor.setFocus();
+  if (draft->hasFocus()) {
+    error = QStringLiteral("The draft did not lose focus during composition");
+    return false;
+  }
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("日本"));
+  QApplication::sendEvent(draft, &commit);
+  application.processEvents();
+  if (!draft->isVisible() || editor.annotationCountForTest() != 0 ||
+      draft->toPlainText() != QStringLiteral("Note: 日本")) {
+    error = QStringLiteral("Focus loss during composition finalized the draft");
+    return false;
+  }
+  draft->setFocus();
+  QApplication::sendEvent(draft, &preedit);
+  QInputMethodEvent cancel;
+  QApplication::sendEvent(draft, &cancel);
+  QTest::keyClick(draft, Qt::Key_Return);
+  const auto &annotations = editor.currentAnnotationsForTest();
+  if (draft->isVisible() || annotations.size() != 1 ||
+      annotations.first().text != QStringLiteral("Note: 日本")) {
+    error = QStringLiteral("Enter did not save exactly the committed text after composition");
+    return false;
+  }
+  editor.close();
+  return true;
+}
+
+/** Parent Undo/Redo accepts an unfocused text draft instead of duplicating its label. */
+bool runTextCompositionUndoRedoCheck(QApplication &application, QString &error) {
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.monitor.pixelSize = {800, 600};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(300, 200, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(Qt::white);
+  capture.previewSize = capture.source.size();
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+
+  QTest::keyClick(&editor, Qt::Key_T);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(40, 60)).toPoint());
+  auto *draft = qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
+  if (!draft) {
+    error = QStringLiteral("Text draft did not open for the composition undo check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Original"));
+  QTest::keyClick(draft, Qt::Key_Return);
+  application.processEvents();
+
+  const auto textAnnotations = [&] {
+    QVector<Annotation> labels;
+    for (const Annotation &annotation : editor.currentAnnotationsForTest()) {
+      if (annotation.kind == Annotation::Kind::Text)
+        labels.push_back(annotation);
+    }
+    return labels;
+  };
+  const QVector<Annotation> initialLabels = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 1 ||
+      initialLabels.size() != 1 ||
+      initialLabels.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Initial text label did not commit");
+    return false;
+  }
+  const quint64 labelId = initialLabels.constFirst().id;
+
+  // Follow the label with another edit so parent Undo does not remove the
+  // original label itself.
+  QTest::keyClick(&editor, Qt::Key_C);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    editor.toScreenPointForTest(QPointF(240, 140)).toPoint());
+  application.processEvents();
+  if (editor.annotationCountForTest() != 2 || textAnnotations().size() != 1) {
+    error = QStringLiteral("Follow-up marker edit did not commit");
+    return false;
+  }
+
+  const auto reopenLabel = [&] {
+    const QVector<Annotation> labels = textAnnotations();
+    if (labels.size() != 1)
+      return false;
+    QTest::keyClick(&editor, Qt::Key_V);
+    const QPoint center =
+        editor
+            .annotationPointToWidgetForTest(
+                annotationTextBounds(labels.constFirst()).center())
+            .toPoint();
+    QTest::mouseDClick(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    application.processEvents();
+    return QApplication::focusWidget() == draft && draft->isVisible();
+  };
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Double-clicking the label did not reopen its draft");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Edited: "));
+  QInputMethodEvent preedit(QStringLiteral("nihon"), {});
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("日本"));
+  QApplication::sendEvent(draft, &commit);
+  application.processEvents();
+  if (!editor.hasFocus() || !draft->isVisible() ||
+      draft->toPlainText() != QStringLiteral("Edited: 日本") ||
+      editor.annotationCountForTest() != 2 || textAnnotations().size() != 1) {
+    error = QStringLiteral("Edited label draft did not stay open after IME focus loss");
+    return false;
+  }
+
+  // Parent Undo accepts and closes the draft first, then undoes that patch
+  // instead of stranding an open draft that would later duplicate the label.
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterUndo = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterUndo.size() != 1 || afterUndo.constFirst().id != labelId ||
+      afterUndo.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Parent Undo left an edited draft open or duplicated the label");
+    return false;
+  }
+
+  // Redo restores the accepted edit in place with no duplicate label.
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterRedo = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterRedo.size() != 1 || afterRedo.constFirst().id != labelId ||
+      afterRedo.constFirst().text != QStringLiteral("Edited: 日本")) {
+    error = QStringLiteral("Parent Redo did not restore the updated label cleanly");
+    return false;
+  }
+
+  // Parent Redo while re-editing with a live redo stack also accepts the draft
+  // in place before history replay can clear editingAnnotation_.
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the redo check");
+    return false;
+  }
+  QTest::keyClicks(draft, QStringLiteral("Redo: "));
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent secondCommit;
+  secondCommit.setCommitString(QStringLiteral("語"));
+  QApplication::sendEvent(draft, &secondCommit);
+  application.processEvents();
+  if (!editor.hasFocus() || !draft->isVisible() ||
+      draft->toPlainText() != QStringLiteral("Redo: 語") ||
+      editor.operationIndex() >= static_cast<int>(editor.operationLog().size())) {
+    error = QStringLiteral("Second edited draft did not keep a pending redo stack");
+    return false;
+  }
+
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+  application.processEvents();
+  const QVector<Annotation> afterRedoOnDraft = textAnnotations();
+  if (draft->isVisible() || editor.annotationCountForTest() != 2 ||
+      afterRedoOnDraft.size() != 1 ||
+      afterRedoOnDraft.constFirst().id != labelId ||
+      afterRedoOnDraft.constFirst().text != QStringLiteral("Redo: 語")) {
+    error = QStringLiteral("Parent Redo left an edited draft open or duplicated the label");
+    return false;
+  }
+
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  application.processEvents();
+  const QVector<Annotation> afterFinalUndo = textAnnotations();
+  if (editor.annotationCountForTest() != 2 || afterFinalUndo.size() != 1 ||
+      afterFinalUndo.constFirst().id != labelId ||
+      afterFinalUndo.constFirst().text != QStringLiteral("Original")) {
+    error = QStringLiteral("Undo after accepting the draft did not restore the previous label text");
+    return false;
+  }
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the background check");
+    return false;
+  }
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent backgroundCommit;
+  backgroundCommit.setCommitString(QStringLiteral("背景"));
+  QApplication::sendEvent(draft, &backgroundCommit);
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_B);
+  const QVector<Annotation> afterBackground = textAnnotations();
+  if (draft->isVisible() || afterBackground.size() != 1 ||
+      afterBackground.constFirst().id != labelId ||
+      afterBackground.constFirst().text != QStringLiteral("背景") ||
+      editor.operationLog().constLast().type != Operation::Type::Background) {
+    error = QStringLiteral("Background shortcut did not accept the composed label in place");
+    return false;
+  }
+
+  if (!reopenLabel()) {
+    error = QStringLiteral("Could not reopen the label for the delete check");
+    return false;
+  }
+  QApplication::sendEvent(draft, &preedit);
+  editor.setFocus();
+  QInputMethodEvent deleteCommit;
+  deleteCommit.setCommitString(QStringLiteral("削除"));
+  QApplication::sendEvent(draft, &deleteCommit);
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::keyClick(&editor, Qt::Key_Delete);
+  if (draft->isVisible() || editor.annotationCountForTest() != 0) {
+    error = QStringLiteral("Deleting the selected layers left a composed label draft open");
+    return false;
+  }
+
   editor.close();
   return true;
 }
@@ -13017,6 +13351,14 @@ int main(int argc, char **argv) {
   if (!runInputMethodCaretCheck(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 236;
+  }
+  if (!runTextCompositionCheck(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runTextCompositionUndoRedoCheck(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
   }
   if (!runDraftViewLockCheck(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
