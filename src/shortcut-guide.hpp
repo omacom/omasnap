@@ -6,7 +6,8 @@
 #include <QWidget>
 
 /// Readable overlay reference, kept above the image and outside the document.
-/// Closing it hides it entirely until `?`, and stays closed across captures.
+/// Closed until `?` opens it; once opened it stays open across captures
+/// until closed again.
 class ShortcutGuide final : public QWidget {
   Q_OBJECT
 public:
