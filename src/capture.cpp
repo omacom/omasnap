@@ -2497,8 +2497,9 @@ QJsonObject operationBaseToJson(const OperationBase &base) {
   QJsonObject object;
   if (!base.selection.isEmpty())
     object.insert(QStringLiteral("selection"), rectArray(base.selection));
-  object.insert(QStringLiteral("background"),
-                backgroundStyleName(base.background));
+  if (base.background)
+    object.insert(QStringLiteral("background"),
+                  backgroundStyleName(*base.background));
   object.insert(QStringLiteral("shadow"), base.imageShadow);
   object.insert(QStringLiteral("canvasBoundary"),
                 canvasBoundaryModeName(base.canvasBoundary));
@@ -2533,13 +2534,15 @@ bool operationBaseFromJson(const QJsonObject &object, OperationBase &base,
     base.selection = rectFromArray(selectionValue);
   }
   if (object.contains(QStringLiteral("background"))) {
+    BackgroundStyle background;
     if (!backgroundStyleFromName(
             object.value(QStringLiteral("background")).toString(),
-            base.background)) {
+            background)) {
       error =
           QStringLiteral("Operation log base has an unknown background style");
       return false;
     }
+    base.background = background;
   }
   base.imageShadow = object.value(QStringLiteral("shadow")).toBool(true);
   if (object.contains(QStringLiteral("canvasBoundary"))) {

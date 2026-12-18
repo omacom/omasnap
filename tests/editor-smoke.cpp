@@ -6775,6 +6775,68 @@ bool runOpLogCapKeepsLeadingCrop(QApplication &application, QString &error) {
   return true;
 }
 
+bool runOpLogCapKeepsDelayedBackdrop(QString &error) {
+  QTemporaryDir directory;
+  if (!directory.isValid() ||
+      !QDir(directory.path()).mkdir(QStringLiteral("omasnap"))) {
+    error = QStringLiteral("Could not create backdrop config directory");
+    return false;
+  }
+  const QString backdropPath = directory.filePath(QStringLiteral("backdrop.png"));
+  QImage backdrop(64, 64, QImage::Format_RGB32);
+  backdrop.fill(Qt::green);
+  QFile config(directory.filePath(QStringLiteral("omasnap/omasnap.conf")));
+  if (!backdrop.save(backdropPath) || !config.open(QIODevice::WriteOnly) ||
+      config.write("[background]\ndefault=custom\nimage=" +
+                   QFile::encodeName(backdropPath) + '\n') < 0) {
+    error = QStringLiteral("Could not write backdrop fixture");
+    return false;
+  }
+  config.close();
+
+  const QByteArray previousConfig = qgetenv("XDG_CONFIG_HOME");
+  qputenv("XDG_CONFIG_HOME", QFile::encodeName(directory.path()));
+  const auto restoreConfig = qScopeGuard([&] {
+    if (previousConfig.isNull())
+      qunsetenv("XDG_CONFIG_HOME");
+    else
+      qputenv("XDG_CONFIG_HOME", previousConfig);
+  });
+
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 320, 240};
+  capture.monitor.pixelSize = {320, 240};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(320, 240, QImage::Format_RGB32);
+  capture.source.fill(Qt::black);
+  capture.previewSize = capture.source.size();
+  CaptureEditor editor(std::move(capture), CaptureEditor::CaptureMode::File);
+  editor.setSuppressSnapshots(true);
+
+  // Deliver edits before processing the backdrop watcher's completion event.
+  for (int edit = 0; edit < 101; ++edit) {
+    QKeyEvent key(QEvent::KeyPress, Qt::Key_G, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &key);
+  }
+  if (!editor.operationBase() ||
+      editor.operationBase()->background == BackgroundStyle::Custom) {
+    error = QStringLiteral("Expected history to fold before the backdrop loaded");
+    return false;
+  }
+  const QString logPath = directory.filePath(QStringLiteral("folded.json"));
+  if (!saveOperationLog(logPath, editor.currentOperationLogForTest(), error) ||
+      !editor.restoreOperationLog(logPath, error))
+    return false;
+  if (!QTest::qWaitFor([&] {
+        return editor.operationBase()->background == BackgroundStyle::Custom;
+      })) {
+    error = QStringLiteral("Delayed default backdrop was lost after folding");
+    return false;
+  }
+  return true;
+}
+
 /**
  * Capping undo depth at 100 operations must fold older operations into a base
  * state rather than dropping them: early redactions, annotations, crops,
@@ -13800,6 +13862,10 @@ int main(int argc, char **argv) {
   if (!runOpLogCapPreservesLayers(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 237;
+  }
+  if (!runOpLogCapKeepsDelayedBackdrop(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 238;
   }
   if (!runCropDragKeepsContentStill(application, snapshotError) ||
       !runCropKeepsAnnotationsAnchored(application, snapshotError)) {

@@ -138,7 +138,7 @@ struct Operation {
 
 struct OperationBase {
   QRectF selection;
-  BackgroundStyle background = BackgroundStyle::None;
+  std::optional<BackgroundStyle> background;
   bool imageShadow = true;
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
   QVector<Annotation> annotations;

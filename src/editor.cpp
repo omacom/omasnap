@@ -3234,8 +3234,17 @@ void CaptureEditor::cycleBackground() {
 }
 
 void CaptureEditor::seedConfiguredBackground(BackgroundStyle style) {
-  if (style == BackgroundStyle::None || opBase_)
+  if (style == BackgroundStyle::None)
     return;
+  if (opBase_) {
+    // A delayed default precedes any backdrop choice already folded.
+    if (!opBase_->background) {
+      opBase_->background = style;
+      replayLog();
+      scheduleSnapshot();
+    }
+    return;
+  }
   Operation op;
   op.type = Operation::Type::Background;
   op.background = style;
@@ -3284,7 +3293,7 @@ void CaptureEditor::replayLog() {
     applyOperation(state, ops_.at(index));
 
   annotations_ = std::move(state.annotations);
-  backgroundStyle_ = state.background;
+  backgroundStyle_ = state.background.value_or(BackgroundStyle::None);
   imageShadow_ = state.imageShadow;
   canvasBoundaryMode_ = state.canvasBoundary;
   if (state.cuts != cuts_) {
