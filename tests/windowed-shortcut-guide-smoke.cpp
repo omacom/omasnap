@@ -44,8 +44,14 @@ bool runWindowedShortcutGuideSmoke(const QApplication &application, QString &err
       error = QStringLiteral("Windowed shortcut fixture was not exposed");
       return false;
     }
-    const auto *guide = editor.findChild<ShortcutGuide *>();
-    if (!guide || !guide->expanded() || guide->isVisible()) {
+    auto *guide = editor.findChild<ShortcutGuide *>();
+    if (!guide || guide->expanded() || guide->isVisible()) {
+      error = QStringLiteral("Windowed guide opened without being asked for");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
+    application.processEvents();
+    if (!guide->expanded() || guide->isVisible()) {
       error = QStringLiteral("Windowed guide did not use the anchored legend");
       return false;
     }
@@ -69,7 +75,7 @@ bool runWindowedShortcutGuideSmoke(const QApplication &application, QString &err
       error = QStringLiteral("Question mark did not hide the windowed guide and reclaim its space");
       return false;
     }
-    if (!QTest::qWaitFor([] { return stateMarkerSet(QStringLiteral("shortcuts-hidden")); })) {
+    if (!QTest::qWaitFor([] { return !stateMarkerSet(QStringLiteral("shortcuts-shown")); })) {
       error = QStringLiteral("Windowed guide visibility was not persisted");
       return false;
     }
@@ -99,7 +105,7 @@ bool runWindowedShortcutGuideSmoke(const QApplication &application, QString &err
         editor.editViewportRectForTest() != viewport ||
         editor.editImageRectForTest() != frame ||
         shown.copy(legendProbe) != restored.copy(legendProbe) ||
-        !QTest::qWaitFor([] { return !stateMarkerSet(QStringLiteral("shortcuts-hidden")); })) {
+        !QTest::qWaitFor([] { return stateMarkerSet(QStringLiteral("shortcuts-shown")); })) {
       error = QStringLiteral("Question mark did not restore the windowed guide and layout");
       return false;
     }
@@ -154,7 +160,7 @@ bool runWindowedShortcutGuideSmoke(const QApplication &application, QString &err
         return false;
       }
     }
-    if (!QTest::qWaitFor([] { return !stateMarkerSet(QStringLiteral("shortcuts-hidden")); })) {
+    if (!QTest::qWaitFor([] { return stateMarkerSet(QStringLiteral("shortcuts-shown")); })) {
       error = QStringLiteral("Zoomed guide fixture did not restore visible help");
       return false;
     }
@@ -171,6 +177,8 @@ bool runWindowedShortcutGuideSmoke(const QApplication &application, QString &err
       error = QStringLiteral("Windowed guide toggle stole a typed question mark");
       return false;
     }
+    guide->setExpanded(false);
+    finishSavingStateMarkers();
     editor.close();
   }
   return true;
