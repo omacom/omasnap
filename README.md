@@ -108,6 +108,9 @@ Runtime commands used by the application:
 - `hyprctl`
 - `wl-copy` and `wl-paste`
 - `tesseract`
+- `omalift`, optional and not part of a standard install: when `omalift --check`
+  says it can lift (its model installed), a held press in the editor lifts a
+  subject; otherwise Omasnap works exactly as it does without it
 - `omarchy-notification-send` when available; saved captures include a thumbnail and
   reopen in Omasnap when clicked. Notification failure does not invalidate output.
 
@@ -484,6 +487,23 @@ region after changing the display layout.
 | `Ctrl+P` / `P` | Keep the capture pinned on screen and close the editor |
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
+| Hold | With `omalift` able to lift and the Select tool, press and hold still for half a second on the picture to lift the subject under the pointer |
+
+With `omalift` able to lift (it is optional and not part of a standard
+install), press and hold still on a thing in the picture, such as a person or
+a product in a photo, with the Select tool (a layer under the pointer is moved
+instead). While omalift reads, a soft patch of light breathes under the
+pointer; then a band of light runs across the subject, and it rises from the
+dimmed picture with its edge lit. It stays up with two choices beside the
+pointer: **Copy** (or `Ctrl+C`) puts it on the clipboard by itself, and
+**Remove background** takes away everything round it and crops to it, ready
+for a backdrop with `B`, as one undo step. `Esc`, a right-click or a press
+elsewhere puts the subject back, and moving the pointer well away before
+letting go turns the press back into a marquee. When nothing stands out there
+the editor says so by the pointer. Redacted parts stay redacted in what is
+lifted. Without an `omalift` that can lift here (`omalift --check`), a held
+press is an ordinary press and the guide shows no Hold entry; the same goes
+for the rest of an editor once a lift has failed.
 
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
 or Copy + Save closes it and shows an unpinned preview in the lower-right stack,

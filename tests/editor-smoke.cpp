@@ -772,6 +772,591 @@ bool runSmartSelectionSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+/** Subject lifting runs omalift as OCR runs tesseract: a process fed the
+ *  edited picture on stdin, whose exit status says lifted, nothing there, or
+ *  failed, and which Esc or a right-click kills. In the editor a press held
+ *  still on the picture lifts; a press that moves is the marquee it always
+ *  was. Without an omalift that can lift every press is what it always was.
+ *  A stand-in omalift plays the engine. */
+bool runSubjectLiftSmoke(QApplication &application, QString &error) {
+  const QTemporaryDir bin;
+  const QTemporaryDir empty;
+  if (!bin.isValid() || !empty.isValid()) {
+    error = QStringLiteral("Could not create a directory for a stand-in omalift");
+    return false;
+  }
+  // The engine's answer (--mask --json -o file): the subject's mask, cropped
+  // to it, in the file, and on standard output where it is, a block at
+  // 300,200. A library may log on standard error either side of it.
+  QImage answer(100, 60, QImage::Format_Grayscale8);
+  answer.fill(255);
+  QImage wrongSize(40, 30, QImage::Format_Grayscale8);
+  wrongSize.fill(255);
+  const QString answerPath = bin.filePath(QStringLiteral("answer.png"));
+  const QString wrongSizePath = bin.filePath(QStringLiteral("small.png"));
+  const QString argsPath = bin.filePath(QStringLiteral("args"));
+  // Every run of the stand-in, one line of arguments each, and the process
+  // a slow reading ahead runs as.
+  const QString callsPath = bin.filePath(QStringLiteral("calls"));
+  const QString readPidPath = bin.filePath(QStringLiteral("read-pid"));
+  QFile script(bin.filePath(QStringLiteral("omalift")));
+  if (!answer.save(answerPath, "PNG") || !wrongSize.save(wrongSizePath, "PNG") ||
+      !script.open(QIODevice::WriteOnly) ||
+      script.write(QStringLiteral(
+                       "#!/bin/sh\n"
+                       "printf '%s\\n' \"$*\" >> '%4'\n"
+                       "if [ \"$2\" = --save-reading ]; then\n"
+                       "  [ \"$OMASNAP_TEST_READ\" = slow ] && { echo $$ > '%5'; exec sleep 30; }\n"
+                       "  cat > \"$3\"; exit 0\n"
+                       "fi\n"
+                       "if [ \"$1\" = --check ]; then\n"
+                       "  [ \"$OMASNAP_TEST_CHECK\" = nomodel ] && "
+                       "{ echo 'The MobileSAM model is not installed' >&2; exit 3; }\n"
+                       "  exit 0\n"
+                       "fi\n"
+                       "printf '%s\\n' \"$@\" > '%1'\n"
+                       "prev=; out=; reading=\n"
+                       "for a; do [ \"$prev\" = -o ] && out=$a; [ \"$prev\" = --reading ] && "
+                       "reading=$a; prev=$a; done\n"
+                       "if [ -n \"$reading\" ]; then\n"
+                       "  cat > '%6'\n"
+                       "  cmp -s '%6' \"$reading\" || { echo \"Can't lift from the reading $reading: it "
+                       "is of another picture.\" >&2; exit 3; }\n"
+                       "else\n"
+                       "  cat > /dev/null\n"
+                       "fi\n"
+                       "echo 'onnxruntime: a warning' >&2\n"
+                       "where='{\"lifted\": true, \"subject\": {\"x\": 300, \"y\": 200, "
+                       "\"width\": 100, \"height\": 60}}'\n"
+                       "case \"$OMASNAP_TEST_LIFT\" in\n"
+                       "  nothing) echo '{\"lifted\": false, \"reason\": \"it is background\"}'; "
+                       "echo 'Nothing to lift at 1,1: it is background.' >&2; exit 1 ;;\n"
+                       "  broken) echo 'The model is not installed' >&2; exit 3 ;;\n"
+                       "  noisy) echo 'Could not read a picture from standard input: bad' >&2; exit 3 ;;\n"
+                       "  empty) echo \"$where\"; exit 0 ;;\n"
+                       "  small) cp '%3' \"$out\"; echo \"$where\"; exit 0 ;;\n"
+                       "  slow) exec sleep 30 ;;\n"
+                       "  crash) kill -KILL $$ ;;\n"
+                       "esac\n"
+                       "cp '%2' \"$out\"\n"
+                       "echo \"$where\"\n"
+                       "echo 'onnxruntime: done' >&2\n")
+                       .arg(argsPath, answerPath, wrongSizePath, callsPath, readPidPath,
+                            bin.filePath(QStringLiteral("stdin")))
+                       .toUtf8()) < 0 ||
+      !script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                             QFileDevice::ExeOwner)) {
+    error = QStringLiteral("Could not write a stand-in omalift");
+    return false;
+  }
+  script.close();
+  const QByteArray savedPath = qgetenv("PATH");
+  const QByteArray withStandIn = QFile::encodeName(bin.path()) + ':' + savedPath;
+  // The mask comes back in a file under Omasnap's runtime directory: a
+  // private one here.
+  const QTemporaryDir runtimeRoot;
+  const QByteArray savedRuntime = qgetenv("XDG_RUNTIME_DIR");
+  const auto restore = qScopeGuard([&] {
+    qputenv("PATH", savedPath);
+    qputenv("XDG_RUNTIME_DIR", savedRuntime);
+    qunsetenv("OMASNAP_TEST_LIFT");
+    qunsetenv("OMASNAP_TEST_CHECK");
+    qunsetenv("OMASNAP_TEST_READ");
+  });
+  qputenv("PATH", withStandIn);
+  qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeRoot.path()));
+  const QString runtime = QDir(runtimeRoot.path()).filePath(QStringLiteral("omasnap"));
+  // What the stand-in was asked since the last look, and the readings kept.
+  const auto calls = [&callsPath] {
+    QFile file(callsPath);
+    const QStringList lines =
+        file.open(QIODevice::ReadOnly)
+            ? QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)
+            : QStringList();
+    file.close();
+    QFile::remove(callsPath);
+    return lines;
+  };
+  const auto count = [](const QStringList &lines, const QString &part) {
+    return static_cast<int>(std::count_if(lines.cbegin(), lines.cend(), [&](const QString &line) {
+      return line.contains(part);
+    }));
+  };
+  const auto scratch = [&runtime] {
+    return QDir(runtime).entryList({QStringLiteral("lift-*")},
+                                   QDir::AllEntries | QDir::System | QDir::Hidden);
+  };
+  const auto readingPid = [&readPidPath] {
+    QFile file(readPidPath);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed().toLongLong() : 0;
+  };
+  const auto gone = [](qint64 pid) {
+    return pid > 0 && !QFile::exists(QStringLiteral("/proc/%1").arg(pid));
+  };
+  // Whether it can lift is omalift's own answer to --check, not its being
+  // on PATH: without its model it can't.
+  qputenv("OMASNAP_TEST_CHECK", "nomodel");
+  const QString noModel = subjectLiftUnavailable();
+  qunsetenv("OMASNAP_TEST_CHECK");
+  if (!subjectLiftUnavailable().isEmpty() ||
+      noModel != QStringLiteral("The MobileSAM model is not installed")) {
+    error = QStringLiteral("omalift --check was not read as whether it can lift");
+    return false;
+  }
+
+  QImage frame(800, 600, QImage::Format_ARGB32_Premultiplied);
+  frame.fill(QColor(QStringLiteral("#406080")));
+  frame.setPixel(350, 230, qRgb(200, 40, 10));
+  const EncodedFrame encoded = encodeLiftFrame(frame);
+  const std::atomic_bool keepGoing(false);
+  SubjectLift lift = liftSubject(encoded, QPoint(350, 230), keepGoing);
+  QFile args(argsPath);
+  const QStringList passed =
+      args.open(QIODevice::ReadOnly)
+          ? QString::fromUtf8(args.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)
+          : QStringList();
+  const QString maskPath = passed.value(7);
+  if (lift.outcome != SubjectLift::Outcome::Lifted ||
+      lift.bounds != QRect(300, 200, 100, 60) ||
+      lift.cutout.size() != QSize(100, 60) ||
+      lift.cutout.pixel(50, 30) != frame.pixel(350, 230) ||
+      passed.mid(0, 7) != QStringList{QStringLiteral("-"), QStringLiteral("--at"),
+                                      QStringLiteral("350,230"), QStringLiteral("--mask"),
+                                      QStringLiteral("--json"), QStringLiteral("--screen"),
+                                      QStringLiteral("-o")} ||
+      !maskPath.startsWith(runtime + QLatin1Char('/')) || QFile::exists(maskPath)) {
+    error = QStringLiteral("omalift's mask was not read back into a cutout of the "
+                           "subject, or its file was left (args: %1)")
+                .arg(passed.join(QLatin1Char(' ')));
+    return false;
+  }
+  const auto outcome = [&](const char *mode) {
+    qputenv("OMASNAP_TEST_LIFT", mode);
+    return liftSubject(encoded, QPoint(10, 10), keepGoing);
+  };
+  // Its reason, when nothing is there, is in its JSON.
+  if (const SubjectLift nothing = outcome("nothing");
+      nothing.outcome != SubjectLift::Outcome::Nothing ||
+      nothing.message != QStringLiteral("it is background")) {
+    error = QStringLiteral("omalift's exit 1 was not read as nothing to lift");
+    return false;
+  }
+  lift = outcome("broken");
+  if (lift.outcome != SubjectLift::Outcome::Failed ||
+      lift.message != QStringLiteral("The model is not installed")) {
+    error = QStringLiteral("omalift's exit 3 was not a failure with its reason");
+    return false;
+  }
+  // omalift says why last; a library's warning before it is not the reason.
+  lift = outcome("noisy");
+  if (lift.message !=
+      QStringLiteral("Could not read a picture from standard input: bad")) {
+    error = QStringLiteral("A warning before omalift's reason replaced it: %1")
+                .arg(lift.message);
+    return false;
+  }
+  // Exit 0 promises a mask of the subject it names: none, or one of another
+  // size, is omalift failing, not "no subject".
+  if (outcome("empty").outcome != SubjectLift::Outcome::Failed ||
+      outcome("small").outcome != SubjectLift::Outcome::Failed) {
+    error = QStringLiteral("omalift's exit 0 without a mask of the subject "
+                           "was not a failure");
+    return false;
+  }
+  if (outcome("crash").message != QStringLiteral("omalift crashed")) {
+    error = QStringLiteral("omalift killed by a signal was not said to crash");
+    return false;
+  }
+  qputenv("PATH", QFile::encodeName(empty.path()));
+  lift = liftSubject(encoded, QPoint(10, 10), keepGoing);
+  qputenv("PATH", withStandIn);
+  if (lift.outcome != SubjectLift::Outcome::Failed ||
+      !lift.message.startsWith(QStringLiteral("omalift could not start"))) {
+    error = QStringLiteral("A missing omalift did not fail just the lift");
+    return false;
+  }
+  qputenv("OMASNAP_TEST_LIFT", "slow");
+  {
+    QFile::remove(argsPath);
+    std::atomic_bool stop(false);
+    QFuture<SubjectLift> slow = QtConcurrent::run(
+        [&encoded, &stop] { return liftSubject(encoded, QPoint(1, 1), stop); });
+    // Cancel once omalift is running, then it must be gone promptly.
+    const bool running = QTest::qWaitFor([&] { return QFile::exists(argsPath); }, 5000);
+    QElapsedTimer clock;
+    clock.start();
+    stop = true;
+    slow.waitForFinished();
+    if (!running || slow.result().outcome != SubjectLift::Outcome::Cancelled ||
+        clock.elapsed() > 1500 ||
+        !QDir(runtime).entryList({QStringLiteral("lift-mask-*")}).isEmpty()) {
+      error = QStringLiteral("Cancelling did not stop omalift promptly, or left "
+                             "its mask's file");
+      return false;
+    }
+  }
+
+  const auto prepare = [&application](CaptureEditor &editor) {
+    editor.setSuppressSnapshots(true);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+    return QTest::qWaitFor([&] { return editor.liftLookedUpForTest(); }, 5000);
+  };
+  // Held still past the hold time: waits for the lift to start, not a clock.
+  const auto hold = [](CaptureEditor &editor, QPoint point) {
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, point);
+    QTest::mouseMove(&editor, point + QPoint(2, 2), 20);
+    return QTest::qWaitFor([&] { return editor.liftingForTest(); }, 5000);
+  };
+  qunsetenv("OMASNAP_TEST_LIFT");
+  // In the editor a still press on the picture lifts too, and the subject
+  // stays up until Copy, Remove background, Esc or a press elsewhere.
+  {
+    const QString clipPath = bin.filePath(QStringLiteral("clip"));
+    for (const auto &[name, body] :
+         {std::pair{QStringLiteral("wl-copy"), QStringLiteral("cat > '%1'")},
+          std::pair{QStringLiteral("wl-paste"), QStringLiteral("cat '%1'")}}) {
+      QFile tool(bin.filePath(name));
+      if (!tool.open(QIODevice::WriteOnly) ||
+          tool.write((QStringLiteral("#!/bin/sh\n") + body.arg(clipPath)).toUtf8()) < 0 ||
+          !tool.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                               QFileDevice::ExeOwner)) {
+        error = QStringLiteral("Could not write a stand-in clipboard");
+        return false;
+      }
+    }
+    // A redaction over the subject's left part.
+    Operation redact;
+    redact.type = Operation::Type::Annotate;
+    Annotation hidden;
+    hidden.kind = Annotation::Kind::Redaction;
+    hidden.redactionStyle = RedactionStyle::Solid;
+    hidden.color = Qt::black;
+    hidden.start = QPointF(290, 190);
+    hidden.end = QPointF(330, 270);
+    hidden.id = 1;
+    redact.annotations = {hidden};
+    OperationLog log;
+    log.ops = {redact};
+    log.index = 1;
+    log.previewSize = frame.size();
+    CaptureData file;
+    describeFileCapture(file, frame, log);
+    const auto landOn = [&](CaptureEditor &target, QPointF point) {
+      const QPoint shown = target.annotationPointToWidgetForTest(point).toPoint();
+      const bool started = hold(target, shown);
+      QTest::mouseRelease(&target, Qt::LeftButton, Qt::NoModifier, shown);
+      return started &&
+             QTest::qWaitFor([&] { return target.editLiftUpForTest(); }, 8000);
+    };
+
+    // An omalift that can't lift here (no model) is no omalift: a press held
+    // on the picture is the marquee it always was.
+    qputenv("OMASNAP_TEST_CHECK", "nomodel");
+    {
+      CaptureEditor plain(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+      const bool plainReady = prepare(plain);
+      const QPoint point = plain.annotationPointToWidgetForTest(QPointF(370, 230)).toPoint();
+      QTest::mousePress(&plain, Qt::LeftButton, Qt::NoModifier, point);
+      QTest::qWait(650);
+      const bool marquee = plain.marqueeForTest() && !plain.liftingForTest();
+      QTest::mouseRelease(&plain, Qt::LeftButton, Qt::NoModifier, point);
+      if (!plainReady || plain.liftAvailableForTest() || !marquee) {
+        error = QStringLiteral("With an omalift that can't lift, a held press in the "
+                               "editor was not a marquee");
+        return false;
+      }
+    }
+    qunsetenv("OMASNAP_TEST_CHECK");
+
+    // A lift reads the picture first and lifts from that reading, of the very
+    // bytes it was given; a second lift of the same picture reads nothing
+    // again, and the reading goes with the editor.
+    {
+      calls();
+      QStringList asked;
+      bool twice = false;
+      {
+        CaptureEditor reader(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+        twice = prepare(reader) && landOn(reader, {370, 230});
+        QTest::keyClick(&reader, Qt::Key_Escape);
+        twice = twice && landOn(reader, {370, 230});
+        asked = calls();
+      }
+      if (!twice || count(asked, QStringLiteral("--save-reading")) != 1 ||
+          count(asked, QStringLiteral("--reading ") + runtime) != 2 || !scratch().isEmpty()) {
+        error = QStringLiteral("The editor did not lift twice from one reading, or "
+                               "left it (%1; left %2)")
+                    .arg(asked.join(QLatin1String(" | ")), scratch().join(QLatin1Char(' ')));
+        return false;
+      }
+    }
+    // A lift before the reading is done waits for it; Esc stops the lift but
+    // not the reading, which the next lift uses; another picture taken over
+    // stops both, and the reading's file goes.
+    qputenv("OMASNAP_TEST_READ", "slow");
+    {
+      QFile::remove(readPidPath);
+      calls();
+      CaptureEditor waiting(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+      const bool waitingReady = prepare(waiting);
+      const QPoint point = waiting.annotationPointToWidgetForTest(QPointF(370, 230)).toPoint();
+      bool waited = hold(waiting, point) &&
+                    QTest::qWaitFor([&] { return readingPid() > 0; }, 3000);
+      QTest::mouseRelease(&waiting, Qt::LeftButton, Qt::NoModifier, point);
+      QTest::qWait(200);
+      const qint64 pid = readingPid();
+      waited = waited && waiting.liftingForTest() && count(calls(), QStringLiteral("--at")) == 0;
+      QTest::keyClick(&waiting, Qt::Key_Escape);
+      waited = waited && !waiting.liftingForTest() && waiting.liftReadingRunningForTest();
+      waited = waited && hold(waiting, point);
+      QTest::mouseRelease(&waiting, Qt::LeftButton, Qt::NoModifier, point);
+      QImage other(300, 200, QImage::Format_ARGB32_Premultiplied);
+      other.fill(Qt::white);
+      waiting.adoptStitchedForTest(other);
+      application.processEvents();
+      if (!waitingReady || !waited || waiting.liftingForTest() || waiting.liftReadingForTest() ||
+          waiting.captureData().source.size() != other.size() ||
+          !QTest::qWaitFor([&] { return gone(pid); }, 3000) ||
+          !QTest::qWaitFor([&] { return scratch().isEmpty(); }, 3000)) {
+        error = QStringLiteral("A lift did not wait for the editor's reading, or another "
+                               "picture left the lift, omalift reading or its file (%1)")
+                    .arg(scratch().join(QLatin1Char(' ')));
+        return false;
+      }
+    }
+    qunsetenv("OMASNAP_TEST_READ");
+    // An editor that died left its reading: the next reading takes it away,
+    // and follows no link doing it.
+    {
+      const QTemporaryDir outside;
+      QFile kept(QDir(outside.path()).filePath(QStringLiteral("kept")));
+      if (!kept.open(QIODevice::WriteOnly)) {
+        error = QStringLiteral("Could not write a file for the sweep to leave");
+        return false;
+      }
+      kept.close();
+      QDir().mkpath(runtime);
+      const QString stale = QDir(runtime).filePath(QStringLiteral("lift-2147483646-dead"));
+      QDir().mkpath(stale);
+      QFile reading(QDir(stale).filePath(QStringLiteral("reading")));
+      if (!reading.open(QIODevice::WriteOnly)) {
+        error = QStringLiteral("Could not write a stale reading");
+        return false;
+      }
+      reading.close();
+      QFile::link(kept.fileName(), QDir(stale).filePath(QStringLiteral("link")));
+      const QString linked = QDir(runtime).filePath(QStringLiteral("lift-2147483645-link"));
+      QFile::link(outside.path(), linked);
+      bool landed = false;
+      {
+        CaptureEditor sweeper(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+        landed = prepare(sweeper) && landOn(sweeper, {370, 230});
+      }
+      const bool swept = !QFileInfo::exists(stale) && QFile::exists(kept.fileName()) &&
+                         QFileInfo(linked).isSymLink();
+      QFile::remove(linked);
+      if (!landed || !swept || !scratch().isEmpty()) {
+        error = QStringLiteral("A dead editor's reading was not swept, the sweep "
+                               "followed a link, or a reading was left (%1)")
+                    .arg(scratch().join(QLatin1Char(' ')));
+        return false;
+      }
+    }
+    CaptureEditor editor(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+    const bool ready = prepare(editor) && editor.editingForTest();
+    // Opening it may add a crop of its own.
+    const qsizetype opened = editor.operationLog().size();
+    const auto at = [&](QPointF point) {
+      return editor.annotationPointToWidgetForTest(point).toPoint();
+    };
+    const auto land = [&](QPoint point) {
+      const bool started = hold(editor, point);
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, point);
+      return started &&
+             QTest::qWaitFor([&] { return editor.editLiftUpForTest(); }, 8000);
+    };
+    const QPoint subject = at({370, 230});
+
+    // Moved before the hold time, or clearly after it, a press is the
+    // marquee it always was.
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, subject);
+    QTest::mouseMove(&editor, subject + QPoint(30, 30), 20);
+    QTest::qWait(700);
+    const bool dragged = !editor.liftingForTest() && editor.marqueeForTest();
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, subject + QPoint(30, 30));
+    const bool held = hold(editor, subject);
+    QTest::mouseMove(&editor, subject + QPoint(60, 60), 20);
+    const bool resumed = !editor.liftingForTest() && editor.marqueeForTest();
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, subject + QPoint(60, 60));
+    if (!ready || !dragged || !held || !resumed || editor.operationLog().size() != opened) {
+      error = QStringLiteral("In the editor a press that moved was not a marquee "
+                             "(%1%2%3%4)")
+                  .arg(ready).arg(dragged).arg(held).arg(resumed);
+      return false;
+    }
+
+    // What is redacted does not leave with the subject.
+    const bool landed = land(subject);
+    const QImage cutout = editor.liftedCutoutForTest();
+    if (!landed || cutout.size() != QSize(100, 60) ||
+        cutout.pixelColor(10, 30) != QColor(QStringLiteral("#121216")) ||
+        cutout.pixelColor(70, 30) != QColor(QStringLiteral("#406080"))) {
+      error = QStringLiteral("A hold in the editor did not lift the subject as redacted "
+                             "(landed %1, %2x%3, %4 and %5, %6)")
+                  .arg(landed).arg(cutout.width()).arg(cutout.height())
+                  .arg(cutout.pixelColor(10, 30).name(), cutout.pixelColor(70, 30).name(),
+                       editor.statusForTest());
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    if (editor.editLiftUpForTest() || !editor.isVisible() ||
+        editor.operationLog().size() != opened) {
+      error = QStringLiteral("Esc did not just put the lifted subject back");
+      return false;
+    }
+
+    // Copy takes the subject alone and changes nothing.
+    const bool again = land(subject);
+    QTest::keyClick(&editor, Qt::Key_C, Qt::ControlModifier);
+    const bool copied = QTest::qWaitFor(
+        [&] { return editor.statusForTest() == QStringLiteral("Subject copied"); }, 5000);
+    if (!again || !copied || editor.editLiftUpForTest() || !editor.isVisible() ||
+        QImage(clipPath, "PNG").size() != QSize(100, 60) ||
+        editor.operationLog().size() != opened) {
+      error = QStringLiteral("Ctrl+C did not copy the lifted subject alone: %1")
+                  .arg(editor.statusForTest());
+      return false;
+    }
+
+    // Remove background, after a band above was cut away: what is round the subject goes,
+    // in one step, and undo, redo and a reopened log agree.
+    CutOp cut;
+    cut.sourceStart = cut.logicalStart = 20;
+    cut.sourceEnd = cut.logicalEnd = 40;
+    editor.applyCutForTest(cut);
+    const QImage before = editor.composedSourceForTest();
+    const QRectF whole = editor.currentSelection();
+    const bool third = land(at({370, 230}));
+    // The pill takes a press only once it has come in.
+    QTest::qWait(900);
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                      editor.liftRemoveBackgroundCenterForTest());
+    const QImage kept = editor.composedSourceForTest();
+    if (!third || editor.editLiftUpForTest() ||
+        editor.currentSelection() != QRectF(300, 200, 100, 60) ||
+        editor.operationLog().size() != opened + 2 || kept.size() != before.size() ||
+        kept.pixelColor(370, 230).alpha() != 255 || kept.pixelColor(299, 230).alpha() != 0 ||
+        kept.pixelColor(10, 10).alpha() != 0) {
+      error = QStringLiteral("Remove background did not leave the subject alone, cropped to it");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    const bool undone = editor.composedSourceForTest() == before &&
+                        editor.currentSelection() == whole;
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+    const bool redone = editor.composedSourceForTest() == kept;
+    const QString logPath = bin.filePath(QStringLiteral("kept.json"));
+    OperationLog loaded;
+    QString logError;
+    const bool stored = saveOperationLog(logPath, editor.operationLogForTest(), logError) &&
+                        loadOperationLog(logPath, loaded, logError);
+    CaptureData reopenedFile;
+    describeFileCapture(reopenedFile, frame, loaded);
+    CaptureEditor reopened(reopenedFile, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, loaded);
+    if (!undone || !redone || !stored || !prepare(reopened) ||
+        reopened.composedSourceForTest() != kept ||
+        reopened.currentSelection() != editor.currentSelection() ||
+        reopened.currentAnnotationsForTest() != editor.currentAnnotationsForTest()) {
+      error = QStringLiteral("A kept subject did not survive undo, redo or its log %1")
+                  .arg(logError);
+      return false;
+    }
+    // A compositor close with a subject up, or being lifted, closes the
+    // editor, as Super+W does; only Esc just puts the subject back.
+    for (const bool landedFirst : {true, false}) {
+      CaptureEditor closing(file, CaptureEditor::CaptureMode::File, QuickOutputMode::None, log);
+      const bool closingReady = prepare(closing);
+      const QPoint point = closing.annotationPointToWidgetForTest(QPointF(370, 230)).toPoint();
+      if (!landedFirst)
+        qputenv("OMASNAP_TEST_LIFT", "slow");
+      bool up = hold(closing, point);
+      QTest::mouseRelease(&closing, Qt::LeftButton, Qt::NoModifier, point);
+      if (landedFirst)
+        up = up && QTest::qWaitFor([&] { return closing.editLiftUpForTest(); }, 8000);
+      qunsetenv("OMASNAP_TEST_LIFT");
+      QCloseEvent close;
+      QCoreApplication::sendEvent(closing.windowHandle(), &close);
+      if (!closingReady || !up ||
+          !QTest::qWaitFor([&] { return !closing.isVisible(); }, 5000)) {
+        error = QStringLiteral("A compositor close with a subject %1 kept the editor open")
+                    .arg(landedFirst ? QStringLiteral("up") : QStringLiteral("being lifted"));
+        return false;
+      }
+    }
+    // A long log drops its oldest steps, but not a cut before a kept
+    // subject: the subject's mask is placed in the picture that cut left.
+    {
+      Operation cutStep;
+      cutStep.type = Operation::Type::Cut;
+      cutStep.cut.sourceStart = cutStep.cut.logicalStart = 20;
+      cutStep.cut.sourceEnd = cutStep.cut.logicalEnd = 40;
+      Operation keepStep;
+      keepStep.type = Operation::Type::Subject;
+      keepStep.subject.mask = QImage(100, 60, QImage::Format_Grayscale8);
+      keepStep.subject.mask.fill(255);
+      keepStep.subject.at = QPoint(300, 180);
+      keepStep.crop = QRectF(300, 180, 100, 60);
+      // Each row its own colour, so a picture shifted by the band shows.
+      QImage rows = frame;
+      for (int y = 0; y < rows.height(); ++y)
+        rows.setPixelColor(QPoint(0, y), QColor(y % 256, 0, 0));
+      for (int y = 0; y < rows.height(); ++y) {
+        const QRgb colour = rows.pixel(0, y);
+        for (int x = 1; x < rows.width(); ++x)
+          rows.setPixel(x, y, colour);
+      }
+      OperationLog longLog;
+      longLog.ops = {cutStep, keepStep};
+      while (longLog.ops.size() < 100) {
+        Operation mark;
+        mark.type = Operation::Type::Annotate;
+        Annotation box;
+        box.kind = Annotation::Kind::Rectangle;
+        box.start = QPointF(5, 5);
+        box.end = QPointF(20, 20);
+        box.id = static_cast<quint64>(longLog.ops.size());
+        mark.annotations = {box};
+        longLog.ops.push_back(mark);
+      }
+      longLog.index = static_cast<int>(longLog.ops.size());
+      longLog.nextId = 200;
+      longLog.previewSize = rows.size();
+      CaptureData longFile;
+      describeFileCapture(longFile, rows, longLog);
+      CaptureEditor longEditor(longFile, CaptureEditor::CaptureMode::File,
+                               QuickOutputMode::None, longLog);
+      const bool longReady = prepare(longEditor) && longEditor.operationLog().size() == 100;
+      const QImage kept = longEditor.composedSourceForTest();
+      // Two more steps push the oldest out.
+      QTest::keyClick(&longEditor, Qt::Key_B);
+      QTest::keyClick(&longEditor, Qt::Key_B);
+      if (!longReady || longEditor.operationLog().size() != 100 ||
+          longEditor.composedSourceForTest() != kept ||
+          longEditor.currentSelection() != QRectF(300, 180, 100, 60)) {
+        error = QStringLiteral("A long log dropped the cut a kept subject was placed after "
+                               "(row %1 where it was %2)")
+                    .arg(qRed(longEditor.composedSourceForTest().pixel(350, 200)))
+                    .arg(qRed(kept.pixel(350, 200)));
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** Checks that positional local image targets are recognized. */
 bool runPositionalImageTargetCheck(QString &error) {
   QTemporaryDir directory;
@@ -12726,6 +13311,15 @@ int main(int argc, char **argv) {
                                QFileDevice::ExeOwner))
     return 226;
   notifier.close();
+  // An omalift on the developer's PATH would make every editor here ask it
+  // --check: this one can't lift, so only the lift smoke, with its own
+  // stand-in, ever lifts.
+  QFile noLift(QDir(quietCommands.path()).filePath(QStringLiteral("omalift")));
+  if (!noLift.open(QIODevice::WriteOnly) ||
+      noLift.write("#!/bin/sh\necho 'omalift is not used in these tests' >&2\nexit 3\n") < 0 ||
+      !noLift.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner))
+    return 226;
+  noLift.close();
   qputenv("PATH", quietCommands.path().toUtf8() + ':' + qgetenv("PATH"));
 
   // Live output capture against a real compositor (the smoke's own Wayland
@@ -12851,6 +13445,10 @@ int main(int argc, char **argv) {
   if (!runTransparentBackingSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 238;
+  }
+  if (!runSubjectLiftSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 237;
   }
   if (!runPointerDamageRegionCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
