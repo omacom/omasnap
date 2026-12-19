@@ -8,6 +8,7 @@
 #include "chrome-theme.hpp"
 #include "card-stack.hpp"
 #include "capture.hpp"
+#include "output-config.hpp"
 #include "pin-file.hpp"
 #include "pin-expiry.hpp"
 #include "pin-layout.hpp"
@@ -1752,7 +1753,8 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
     return 1;
   }
 
-  PinWindow window(std::move(image), path, pinFrameSize({}), lifetime);
+  const int previewWidth = loadPreviewWidth(defaultConfigPath());
+  PinWindow window(std::move(image), path, pinFrameSize({}, previewWidth), lifetime);
   if (!window.hasPinLock()) {
     qWarning("omasnap: could not lock pinned image %s", qUtf8Printable(path));
     return 1;
@@ -1810,7 +1812,8 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
   });
   auto *monitor = new QFutureWatcher<CompositorMonitor>(&window);
   QObject::connect(monitor, &QFutureWatcher<CompositorMonitor>::finished, &window,
-                   [&window, monitor, watcher, settle, screen, attempts = 0]() mutable {
+                   [&window, monitor, watcher, settle, screen, previewWidth,
+                    attempts = 0]() mutable {
     const auto result = monitor->result();
     *screen = result.workArea;
     if (screen->isEmpty() && ++attempts < 10) {
@@ -1826,7 +1829,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
       watcher->deleteLater();
       return;
     }
-    window.setFixedSize(pinFrameSize(result.geometry.size()));
+    window.setFixedSize(pinFrameSize(result.geometry.size(), previewWidth));
     settle->start();
   });
   // Register before mapping: a post-capture preview must not take keyboard

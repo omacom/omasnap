@@ -12,10 +12,16 @@
 #include <QVector>
 #include <QTransform>
 
-/// The frame a pin fills: the display's aspect at a fixed width, clamped
-/// so a tall pivot or an ultrawide still yields a pin rather than a line;
+inline constexpr int kDefaultPinWidth = 200;
+inline constexpr int kMinPinWidth = 150;
+inline constexpr int kMaxPinWidth = 800;
+
+/// The frame a pin fills: the display's aspect at `width` (default 200,
+/// positive values clamped to [150, 800]), clamped in height so a tall pivot
+/// or an ultrawide still yields a pin with usable controls rather than a line;
 /// 16:9 when the display cannot be asked.
-[[nodiscard]] QSize pinFrameSize(const QSize &screenSize);
+[[nodiscard]] QSize pinFrameSize(const QSize &screenSize,
+                                 int width = kDefaultPinWidth);
 
 /// Bounded pixels for displaying any pin frame, including tall scroll captures.
 /// Call on a worker; never use this image for output or editing.

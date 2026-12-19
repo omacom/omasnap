@@ -13,22 +13,25 @@
 #include <algorithm>
 #include <cmath>
 
-QSize pinFrameSize(const QSize &screenSize) {
-  constexpr int width = 200;
+QSize pinFrameSize(const QSize &screenSize, int width) {
+  const int clampedWidth =
+      width > 0 ? std::clamp(width, kMinPinWidth, kMaxPinWidth)
+                : kDefaultPinWidth;
   const double aspect =
       screenSize.width() > 0 && screenSize.height() > 0
           ? static_cast<double>(screenSize.height()) / screenSize.width()
           : 9.0 / 16.0;
-  const int height = std::clamp(static_cast<int>(std::lround(width * aspect)),
-                                width / 4, width * 2);
-  return {width, height};
+  const int height = std::clamp(
+      static_cast<int>(std::lround(clampedWidth * aspect)),
+      std::max(50, clampedWidth / 4), clampedWidth * 2);
+  return {clampedWidth, height};
 }
 
 QImage pinDisplayImage(const QImage &image) {
   if (image.isNull())
     return {};
   // Cards cover their frame, centered horizontally and aligned at the top.
-  // Nothing beyond these extremes can appear in the 200x50..400 frame.
+  // Nothing beyond these 4:1..1:2 extremes can appear in any preview frame.
   // Crop that invisible area first so a long scroll keeps sharp top pixels.
   const int width = static_cast<int>(std::min(qint64(image.width()),
                                              qint64(image.height()) * 4));

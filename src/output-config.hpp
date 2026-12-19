@@ -44,5 +44,10 @@ struct OutputConfig {
  *  solid backdrop instead of the overlay's see-through dim. */
 [[nodiscard]] bool loadEditorWindowBackdropOpaque(const QString &filePath);
 
+/** Preview/pin width in logical pixels from [preview] width. Missing,
+ *  non-integer, or non-positive values return the default (200); positive
+ *  values are clamped to the supported layout bounds (150..800). */
+[[nodiscard]] int loadPreviewWidth(const QString &filePath);
+
 /** ~/.config/omasnap/omasnap.conf (XDG config location). */
 [[nodiscard]] QString defaultConfigPath();

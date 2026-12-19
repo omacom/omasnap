@@ -2,13 +2,16 @@
 #include "pin-layout-smoke.hpp"
 
 #include "card-stack.hpp"
+#include "output-config.hpp"
 #include "pin-layout.hpp"
 #include "cli-path.hpp"
 #include <QCommandLineParser>
+#include <QFile>
 #include <QJsonArray>
 #include <QImage>
 #include <QRectF>
 #include <QPainter>
+#include <QTemporaryDir>
 #include <QTransform>
 #include <QtTypes>
 #include <Qt>
@@ -55,6 +58,78 @@ bool runPinLayoutSmoke(QString &error) {
       pinFrameSize(QSize()) != QSize(200, 113)) {
     error = QStringLiteral("Pin frames did not follow the display's shape");
     return false;
+  }
+
+  // Configured preview widths keep the same display-aspect and height policy
+  // while clamping out-of-range values and falling back to 200 for <= 0.
+  if (pinFrameSize(QSize(2560, 1600), 250) != QSize(250, 156) ||
+      pinFrameSize(QSize(3440, 1440), 250) != QSize(250, 105) ||
+      pinFrameSize(QSize(1080, 1920), 250) != QSize(250, 444) ||
+      pinFrameSize(QSize(1000, 5000), 250) != QSize(250, 500) ||
+      pinFrameSize(QSize(5000, 500), 250) != QSize(250, 62) ||
+      pinFrameSize(QSize(), 250) != QSize(250, 141) ||
+      pinFrameSize(QSize(5000, 500), kMinPinWidth) != QSize(kMinPinWidth, 50) ||
+      pinFrameSize(QSize(1000, 5000), kMinPinWidth) != QSize(kMinPinWidth, 300) ||
+      pinFrameSize(QSize(5000, 500), kMaxPinWidth) != QSize(kMaxPinWidth, 200) ||
+      pinFrameSize(QSize(1000, 5000), kMaxPinWidth) != QSize(kMaxPinWidth, 1600) ||
+      pinFrameSize(QSize(), 0) != QSize(kDefaultPinWidth, 113) ||
+      pinFrameSize(QSize(), -50) != QSize(kDefaultPinWidth, 113) ||
+      pinFrameSize(QSize(), 50) != QSize(kMinPinWidth, 84) ||
+      pinFrameSize(QSize(), 5000) != QSize(kMaxPinWidth, 450)) {
+    error = QStringLiteral("Configured pin frames did not keep aspect or bounds");
+    return false;
+  }
+
+  // [preview] width reads valid positive integers, clamps out-of-range
+  // positive values, and falls back to 200 for missing or invalid entries.
+  {
+    QTemporaryDir configDir;
+    if (!configDir.isValid()) {
+      error = QStringLiteral("Could not create temporary preview-config directory");
+      return false;
+    }
+    if (loadPreviewWidth(configDir.filePath(QStringLiteral("missing.conf"))) !=
+        kDefaultPinWidth) {
+      error = QStringLiteral("Missing config did not use default preview width");
+      return false;
+    }
+    const QList<QPair<QByteArray, int>> cases{
+        {"[output]\nautosave = true\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 250\n", 250},
+        {"[preview]\nwidth =   320  \n", 320},
+        {"[preview]\nwidth = 150\n", kMinPinWidth},
+        {"[preview]\nwidth = 800\n", kMaxPinWidth},
+        {"[preview]\nwidth = 50\n", kMinPinWidth},
+        {"[preview]\nwidth = 149\n", kMinPinWidth},
+        {"[preview]\nwidth = 801\n", kMaxPinWidth},
+        {"[preview]\nwidth = 2000\n", kMaxPinWidth},
+        {"[preview]\nwidth =\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 0\n", kDefaultPinWidth},
+        {"[preview]\nwidth = -250\n", kDefaultPinWidth},
+        {"[preview]\nwidth = wide\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 250px\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 250.5\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 250, 300\n", kDefaultPinWidth},
+        {"[preview]\nwidth = 99999999999999\n", kDefaultPinWidth}};
+    for (qsizetype index = 0; index < cases.size(); ++index) {
+      const auto &[contents, expected] = cases.at(index);
+      const QString path =
+          configDir.filePath(QStringLiteral("preview-%1.conf").arg(index));
+      QFile file(path);
+      if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          file.write(contents) != contents.size()) {
+        error = QStringLiteral("Could not write preview-width config fixture");
+        return false;
+      }
+      file.close();
+      const int actual = loadPreviewWidth(path);
+      if (actual != expected) {
+        error = QStringLiteral("loadPreviewWidth returned %1 instead of %2")
+                    .arg(actual)
+                    .arg(expected);
+        return false;
+      }
+    }
   }
 
   // Free drops must keep the whole pin reachable on every screen edge,
@@ -127,36 +202,39 @@ bool runPinLayoutSmoke(QString &error) {
     }
   }
 
-  // Controls remain distinct click targets even on a 50-pixel-tall preview.
-  for (const int height : {50, 75, 76, 113, 356, 400}) {
-    const QSize frame(200, height);
-    const QRectF bounds{QPointF(), QSizeF(frame)};
-    for (int control = 0; control < 7; ++control) {
-      const QRectF rect = pinControlRect(frame, control);
-      if (rect.isEmpty() || !bounds.contains(rect)) {
-        error = QStringLiteral("A pin control fell outside the preview");
-        return false;
-      }
-      for (int other = control + 1; other < 7; ++other) {
-        if (rect.intersects(pinControlRect(frame, other))) {
-          error = QStringLiteral("Pin controls overlap on a short preview");
+  // Controls remain distinct click targets across supported widths, even on a
+  // 50-pixel-tall preview.
+  for (const int width : {kMinPinWidth, kDefaultPinWidth, 250, kMaxPinWidth}) {
+    for (const int height : {50, 75, 76, 113, 356, 400}) {
+      const QSize frame(width, height);
+      const QRectF bounds{QPointF(), QSizeF(frame)};
+      for (int control = 0; control < 7; ++control) {
+        const QRectF rect = pinControlRect(frame, control);
+        if (rect.isEmpty() || !bounds.contains(rect)) {
+          error = QStringLiteral("A pin control fell outside the preview");
           return false;
         }
+        for (int other = control + 1; other < 7; ++other) {
+          if (rect.intersects(pinControlRect(frame, other))) {
+            error = QStringLiteral("Pin controls overlap on a short preview");
+            return false;
+          }
+        }
       }
-    }
-    const QRectF edit = pinControlRect(frame, 3);
-    const QRectF copy = pinControlRect(frame, 1);
-    const QRectF pin = pinControlRect(frame, 5);
-    const QRectF close = pinControlRect(frame, 0);
-    const QRectF path = pinControlRect(frame, 2);
-    const QRectF folder = pinControlRect(frame, 6);
-    if (edit.right() >= copy.left() ||
-        edit.united(copy).center().x() != frame.width() / 2.0 ||
-        (height >= 113 && edit.center().y() != height / 2.0) ||
-        pin.right() >= close.left() || pin.top() != close.top() ||
-        path.right() >= folder.left() || path.top() != folder.top()) {
-      error = QStringLiteral("Pin controls lost their centered actions or paired icons");
-      return false;
+      const QRectF edit = pinControlRect(frame, 3);
+      const QRectF copy = pinControlRect(frame, 1);
+      const QRectF pin = pinControlRect(frame, 5);
+      const QRectF close = pinControlRect(frame, 0);
+      const QRectF path = pinControlRect(frame, 2);
+      const QRectF folder = pinControlRect(frame, 6);
+      if (edit.right() >= copy.left() ||
+          edit.united(copy).center().x() != frame.width() / 2.0 ||
+          (height >= 113 && edit.center().y() != height / 2.0) ||
+          pin.right() >= close.left() || pin.top() != close.top() ||
+          path.right() >= folder.left() || path.top() != folder.top()) {
+        error = QStringLiteral("Pin controls lost their centered actions or paired icons");
+        return false;
+      }
     }
   }
   if (!pinControlRect(preview, -1).isEmpty() ||
