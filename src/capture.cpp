@@ -3035,6 +3035,7 @@ bool maskPicture(QImage &image, const QImage &mask) {
 QImage keepSubject(const QImage &source, const SubjectOp &subject) {
   QImage kept(source.size(), QImage::Format_ARGB32_Premultiplied);
   kept.setDevicePixelRatio(source.devicePixelRatio());
+  kept.setColorSpace(source.colorSpace());
   kept.fill(Qt::transparent);
   const QRect bounds =
       QRect(subject.at, subject.mask.size()).intersected(source.rect());

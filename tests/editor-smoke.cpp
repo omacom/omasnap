@@ -44,6 +44,7 @@
 #include <QTextLayout>
 #include <QBuffer>
 #include <QCloseEvent>
+#include <QColorSpace>
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
@@ -1350,6 +1351,14 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
                                "(row %1 where it was %2)")
                     .arg(qRed(longEditor.composedSourceForTest().pixel(350, 200)))
                     .arg(qRed(kept.pixel(350, 200)));
+        return false;
+      }
+      // What is kept keeps the picture's colour profile.
+      QImage profiled = rows;
+      profiled.setColorSpace(QColorSpace(QColorSpace::DisplayP3));
+      if (composeSource(profiled, {}, {keepStep.subject}).colorSpace() !=
+          profiled.colorSpace()) {
+        error = QStringLiteral("Removing the background lost the picture's colour profile");
         return false;
       }
       // With only kept steps older, the new step stays: the log runs long.
