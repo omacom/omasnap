@@ -28,6 +28,9 @@ reading its corresponding worker:
 |---|---|
 | `captureWatcher_` | Reads window/monitor pixels via `captureMonitorPixels` |
 | `ocrWatcher_` | Renders the OCR crop and runs `tesseract` |
+| `liftLookup_` | Runs `omalift --check` once, so the editor's hold is armed only when omalift can lift |
+| `readAheadWatcher_` | With the first lift of a picture, crop and redactions (a later lift of the same reuses it): sweeps readings left by dead editors, encodes the edited crop with its redactions applied once, and runs `omalift --save-reading` on it into a private directory under the runtime directory (killed by `LiftReadAhead::cancel` when the editor closes, takes another picture, or reads a changed one); a lift before it is done waits for its `finished` signal, not on a pool thread |
+| `liftWatcher_` | Runs `omalift` on the reading's bytes (killed when `liftCancel_` is set by Esc, right-click, a clear move or closing), makes the cutout from its mask, works out the light's grid and the shadow, and scales the resting layers to the screen's pixels, so a landing frame only looks the band up and blends |
 | `finishWatcher_` | Renders/encodes the export, copies/saves/launches the preview, then records the recent document |
 | `snapshotWatcher_` | Writes the crash-recovery working snapshot + operation log |
 | `pinWatcher_` | Renders and launches a pinned compositor window, then records the capture |
@@ -186,7 +189,7 @@ earlier in the same call.
 
 See also [editing-model.md](editing-model.md) for what state a background
 render is allowed to read, and [dependencies.md](dependencies.md) for the
-processes (`tesseract`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
+processes (`tesseract`, `omalift`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
 
 ## Floating pins
 

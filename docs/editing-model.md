@@ -85,18 +85,25 @@ their pixel dimensions: print DPI does not establish screenshot display scale.
 A tag or log whose logical size would mean a scale outside 1 to 4 on either
 axis is ignored, so a hand-made value cannot blow up the frame or the view.
 
-## The two exceptions, and why they're still safe
+## The three exceptions, and why they're still safe
 
-Two operations *do* need to touch real pixels before export, and both are
+Three operations *do* need to touch real pixels before export, and all are
 still fully undoable because of how they're kept in the log:
 
 - **Cut** (`Operation::Type::Cut`) removes a band of the image and shifts
   everything after it, or **inserts** a transparent band (`cut.insert`) and
   shifts everything after the seam out. The working image (`capture_.source`)
-  after a cut is `composeCuts(pristineSource_, cuts_)` — recomputed from the
+  after a cut is `composeSource(pristineSource_, cuts_, subjects_)` — recomputed from the
   untouched original plus the list of cut ops every time the list changes
   (`CaptureEditor::refreshComposedCapture()`). Undo a cut and the composed
   image is rebuilt without it; `pristineSource_` was never modified.
+- **Subject** (`Operation::Type::Subject`) keeps one lifted subject: outside
+  its mask the composed image is transparent, and the same step crops to it.
+  The log stores the mask, not the cutout, so it is composed with the cuts, in
+  the order they were made (`SubjectOp::afterCuts`), from the untouched
+  original. The oldest steps dropped from a long log are never subjects:
+  without one, what it took away would be back. Nor are they the cuts before
+  one, whose picture its mask is placed in.
 - **Redaction** exists to permanently destroy sensitive content, so it is
   the one place where "non-destructive until export" would be a bug, not a
   feature: `renderCapture` applies redactions to the cropped pixels

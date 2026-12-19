@@ -12,6 +12,7 @@
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "palette-config.hpp"
+#include "png.hpp"
 #include "recent-snaps.hpp"
 #include "scroll-capture.hpp"
 #include "startup-timing.hpp"
@@ -37,6 +38,7 @@
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QLinearGradient>
+#include <QRadialGradient>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -175,6 +177,404 @@ constexpr qreal kToolbarTop = 39.0;
 constexpr qreal kToolbarGroupGap = 10;
 constexpr qreal kMinimumRedactionExtent = 5.0;
 constexpr int kBackdropDim = 143;
+/// A press held this long without moving lifts the subject under it. Half a
+/// second is past any click and short of a deliberate pause before a drag;
+/// moving more than kLiftStillPx first leaves the press a click or drag.
+/// Once it has lifted (or tried), a hand drifting less than kLiftDriftPx is
+/// still the same press; farther, it was a pause before a drag.
+constexpr int kLiftHoldMs = 500;
+constexpr qreal kLiftStillPx = 4.0;
+constexpr qreal kLiftDriftPx = 16.0;
+// The lift is drawn as Omaview's is (omaview src/LiftLayer.qml), and these
+// are its numbers. While omalift reads, a soft patch of light breathes at the
+// press (LiftLayer's `working`). When the answer lands, a band of light runs
+// out from the press across the subject alone in 450 ms, lighting its edge as
+// it passes (`light`, `run`), while the subject rises over a soft shadow
+// (`raising`, `liftShadow`), and the picture dims behind it (`dimLevel`).
+// Then it rests with a soft light on its edge (`outline`), and a pill comes
+// in beside the hand (LiftPill's places).
+/// The patch: 72 px out from the press, its breath stepped every 100 ms over
+/// a 1.6 s cycle, coming in over 250 ms and going under the band in 200.
+constexpr qreal kLiftPatchReach = 72.0;
+constexpr int kLiftBreathStepMs = 100;
+constexpr int kLiftBreathSteps = 16;
+constexpr int kLiftPatchInMs = 250;
+constexpr int kLiftPatchOutMs = 200;
+/// The run, at an even pace, its front ending 1.17 of the way past the
+/// farthest point; the rise, easing out (OutSine); the edge's light coming in
+/// once the run is over (Omaview's liftEaseMs).
+constexpr int kLiftRunMs = 450;
+constexpr int kLiftRiseMs = 250;
+constexpr int kLiftEaseMs = 230;
+constexpr qreal kLiftRunPast = 1.17;
+/// The raised subject's shadow: its silhouette at 0.31, blurred with a sigma
+/// of 4.3% of the window's width (or the picture's, if smaller), straight
+/// under it.
+constexpr qreal kLiftShadowOpacity = 0.31;
+constexpr qreal kLiftShadowSigma = 0.043;
+constexpr qreal kLiftDim = 0.33;
+constexpr qreal kLiftPillHeight = 34.0;
+constexpr qreal kLiftPillMargin = 10.0;
+/// More of the screen's pixels than this (a subject zoomed far in) are not
+/// scaled ahead: the layer is drawn stretched.
+constexpr qint64 kLiftRestPixels = 24LL * 1024 * 1024;
+/// The light's grid reaches this far past the cutout (logical pixels), for
+/// the edge's outer bands, and is no more than this many pixels across.
+constexpr qreal kLiftLightPad = 16.0;
+constexpr int kLiftLightGrid = 1024;
+/// The run's distances from the press are kept in this many steps, so a
+/// frame works out the band once per step rather than once per pixel.
+constexpr int kLiftRunSteps = 4096;
+constexpr int kLiftNoticeMs = 1600;
+
+qreal smoothstep(qreal edge0, qreal edge1, qreal x) {
+  const qreal t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+/// The run's front isn't a circle: a lumpy loop of one shape that only
+/// grows, its radius at an angle as a share of the front's.
+qreal liftLump(qreal a) {
+  return 1.0 + 0.05 * std::cos(a + 0.6) + 0.16 * std::cos(2 * a + 2.1) +
+         0.1 * std::cos(3 * a + 4) + 0.08 * std::cos(4 * a + 1.3) +
+         0.06 * std::cos(5 * a + 5.2) + 0.04 * std::cos(6 * a + 3.3);
+}
+
+/// How bright the band is `behind` its front: a thin line at the front;
+/// then a broad band a twelfth of the way across the subject at 0.2 of white;
+/// then a wash at 0.075 out to two fifths of the way across, or 0.7 of the
+/// front's radius while it's small, fading over its last two fifths.
+qreal liftBandAt(qreal behind, qreal reach, qreal front) {
+  const qreal w = std::max<qreal>(1.0, reach);
+  const qreal u = behind / w;
+  qreal line = 0.0;
+  if (behind < 0.004 * w)
+    line = 0.55 * std::max<qreal>(0.0, behind) / (0.004 * w);
+  else if (behind < 0.012 * w)
+    line = 0.55;
+  else if (behind < 0.02 * w)
+    line = 0.55 * (0.02 * w - behind) / (0.008 * w);
+  qreal band = 0.075;
+  if (u < 0)
+    band = 0.0;
+  else if (u < 0.04)
+    band = 0.2 * u / 0.04;
+  else if (u < 0.12)
+    band = 0.2;
+  else if (u < 0.2)
+    band = 0.2 - 0.125 * (u - 0.12) / 0.08;
+  const qreal wash = std::clamp(0.7 * front / w, 0.01, 0.42);
+  return std::max(line,
+                  band * std::clamp((wash - u) / (0.4 * wash), 0.0, 1.0));
+}
+
+/// The band's strength through the run: full a quarter of the way out, down
+/// to half as it nears the far side, and gone just past it.
+qreal liftRunStrength(qreal p) {
+  if (p < 0.25)
+    return p / 0.25;
+  if (p < 0.5)
+    return 1.0;
+  if (p < 0.8)
+    return 1.0 - 0.5 * (p - 0.5) / 0.3;
+  if (p < 0.95)
+    return 0.5;
+  return 0.5 * std::max<qreal>(0.0, 1.0 - p) / 0.05;
+}
+
+/// A blur of an alpha image by three box passes, `radius` each way.
+void boxBlurAlpha(std::vector<float> &alpha, int width, int height,
+                  int radius) {
+  std::vector<float> line;
+  const auto pass = [&](int count, int length, auto at) {
+    line.resize(static_cast<size_t>(length));
+    for (int k = 0; k < count; ++k) {
+      for (int i = 0; i < length; ++i)
+        line[static_cast<size_t>(i)] = at(k, i);
+      float sum = 0.0F;
+      for (int i = -radius; i <= radius; ++i)
+        sum += line[static_cast<size_t>(std::clamp(i, 0, length - 1))];
+      for (int i = 0; i < length; ++i) {
+        at(k, i) = sum / static_cast<float>(2 * radius + 1);
+        sum += line[static_cast<size_t>(std::min(i + radius + 1, length - 1))] -
+               line[static_cast<size_t>(std::max(i - radius, 0))];
+      }
+    }
+  };
+  for (int round = 0; round < 3; ++round) {
+    pass(height, width, [&](int y, int x) -> float & {
+      return alpha[static_cast<size_t>(y) * width + x];
+    });
+    pass(width, height, [&](int x, int y) -> float & {
+      return alpha[static_cast<size_t>(y) * width + x];
+    });
+  }
+}
+
+/// How far each pixel is from the other side of the mask, in pixels: a
+/// two-pass chamfer from the pixels where `from` is false.
+std::vector<float> chamferDistance(const std::vector<bool> &from, int width,
+                                   int height) {
+  constexpr float kFar = 1e9F;
+  constexpr float kDiagonal = 1.41421356F;
+  std::vector<float> d(from.size());
+  for (size_t i = 0; i < from.size(); ++i)
+    d[i] = from[i] ? kFar : 0.0F;
+  const auto at = [&](int x, int y) -> float & {
+    return d[static_cast<size_t>(y) * width + x];
+  };
+  for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x) {
+      float &v = at(x, y);
+      if (x > 0) v = std::min(v, at(x - 1, y) + 1.0F);
+      if (y > 0) {
+        v = std::min(v, at(x, y - 1) + 1.0F);
+        if (x > 0) v = std::min(v, at(x - 1, y - 1) + kDiagonal);
+        if (x + 1 < width) v = std::min(v, at(x + 1, y - 1) + kDiagonal);
+      }
+    }
+  for (int y = height - 1; y >= 0; --y)
+    for (int x = width - 1; x >= 0; --x) {
+      float &v = at(x, y);
+      if (x + 1 < width) v = std::min(v, at(x + 1, y) + 1.0F);
+      if (y + 1 < height) {
+        v = std::min(v, at(x, y + 1) + 1.0F);
+        if (x + 1 < width) v = std::min(v, at(x + 1, y + 1) + kDiagonal);
+        if (x > 0) v = std::min(v, at(x - 1, y + 1) + kDiagonal);
+      }
+    }
+  return d;
+}
+
+/// The lift's light and shadow from the cutout's alpha alone, on the worker.
+/// `density` is cutout pixels per logical pixel, `press` the press in cutout
+/// pixels, `turn` the lumpy front's angle, `shadowSigma` in logical pixels.
+LiftLight liftLight(const QImage &cutout, qreal density, QPointF press,
+                    qreal turn, qreal shadowSigma) {
+  LiftLight light;
+  if (cutout.isNull())
+    return light;
+  const qreal padCutout = kLiftLightPad * density;
+  const QSizeF full = QSizeF(cutout.size()) + QSizeF(2 * padCutout, 2 * padCutout);
+  light.scale = std::min<qreal>(
+      1.0, kLiftLightGrid / std::max(full.width(), full.height()));
+  light.pad = padCutout * light.scale;
+  light.size = QSize(std::max(1, qRound(full.width() * light.scale)),
+                     std::max(1, qRound(full.height() * light.scale)));
+  const int width = light.size.width();
+  const int height = light.size.height();
+  const size_t count = static_cast<size_t>(width) * height;
+  // Grid pixels per logical pixel: the edge's widths are Omaview's, in
+  // logical pixels at any size.
+  const qreal g = light.scale * density;
+
+  QImage alphaImage(light.size, QImage::Format_ARGB32_Premultiplied);
+  alphaImage.fill(Qt::transparent);
+  {
+    QPainter painter(&alphaImage);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRectF(light.pad, light.pad,
+                             cutout.width() * light.scale,
+                             cutout.height() * light.scale),
+                      cutout);
+  }
+  std::vector<float> alpha(count);
+  std::vector<bool> inside(count);
+  std::vector<bool> outside(count);
+  for (int y = 0; y < height; ++y) {
+    const QRgb *row = reinterpret_cast<const QRgb *>(alphaImage.constScanLine(y));
+    for (int x = 0; x < width; ++x) {
+      const size_t i = static_cast<size_t>(y) * width + x;
+      alpha[i] = qAlpha(row[x]) / 255.0F;
+      inside[i] = alpha[i] >= 0.5F;
+      outside[i] = !inside[i];
+    }
+  }
+  // Signed distance to the edge in logical pixels, positive inside.
+  const std::vector<float> in = chamferDistance(inside, width, height);
+  const std::vector<float> out = chamferDistance(outside, width, height);
+  std::vector<float> edgeDistance(count);
+  for (size_t i = 0; i < count; ++i)
+    edgeDistance[i] = static_cast<float>(
+        (inside[i] ? in[i] - 0.5F : -(out[i] - 0.5F)) / g);
+
+  // Coverage of a band `width` logical pixels wide lying wholly on one side
+  // of the edge (`side` +1 inside, -1 outside), or centred on it (0).
+  const auto band = [&](size_t i, qreal widthPx, int side) {
+    const qreal d = edgeDistance[i];
+    if (side == 0)
+      return std::clamp((widthPx / 2.0 - std::abs(d)) * g + 0.5, 0.0, 1.0);
+    const qreal s = side * d;
+    return std::clamp(std::min(s * g + 0.5, (widthPx - s) * g + 0.5), 0.0, 1.0);
+  };
+
+  std::vector<quint16> lit(count);
+  std::vector<float> fromPress(count, -1.0F);
+  light.edge = QImage(light.size, QImage::Format_ARGB32_Premultiplied);
+  const QPointF pressGrid = (press + QPointF(padCutout, padCutout)) * light.scale;
+  // The edge at rest: a faint core on the edge melting some 12 px into the
+  // subject, a hint of it just outside, and a faint shade beyond that so it
+  // reads on a light subject too (LiftLayer's outline Bands, in order).
+  struct Band { qreal width; int side; qreal alpha; bool white; };
+  static constexpr std::array<Band, 7> kRest{{{12, -1, 0.04, false},
+                                              {5, -1, 0.06, false},
+                                              {1.5, -1, 0.12, true},
+                                              {12, 1, 0.05, true},
+                                              {6, 1, 0.09, true},
+                                              {3, 1, 0.12, true},
+                                              {1, 1, 0.22, true}}};
+  // The edge the run lights: a soft line about 2.3 px across at half its
+  // height and nearly white at its middle (LiftLayer's rim).
+  static constexpr std::array<std::pair<qreal, qreal>, 3> kRim{
+      {{8.0, 0.05}, {3.5, 0.16}, {1.5, 0.55}}};
+  float reach = 0.0F;
+  float farthest = 0.0F;
+  for (int y = 0; y < height; ++y) {
+    QRgb *row = reinterpret_cast<QRgb *>(light.edge.scanLine(y));
+    for (int x = 0; x < width; ++x) {
+      const size_t i = static_cast<size_t>(y) * width + x;
+      // Omaview cuts the mask's soft edge at its middle.
+      const int veil = qRound(255 * smoothstep(0.3, 0.7, alpha[i]));
+      qreal rim = 0.0;
+      for (const auto &[w, a] : kRim)
+        rim = a * band(i, w, 0) + rim * (1.0 - a * band(i, w, 0));
+      lit[i] = static_cast<quint16>(veil << 8 | qRound(255 * rim));
+      qreal r = 0.0;
+      qreal c = 0.0;
+      for (const Band &b : kRest) {
+        const qreal a = b.alpha * band(i, b.width, b.side);
+        c = (b.white ? a : 0.0) + c * (1.0 - a);
+        r = a + r * (1.0 - a);
+      }
+      const int ra = qRound(255 * r);
+      const int rc = std::min(ra, static_cast<int>(qRound(255 * c)));
+      row[x] = qRgba(rc, rc, rc, ra);
+      if (lit[i] == 0)
+        continue;
+      const qreal dx = x + 0.5 - pressGrid.x();
+      const qreal dy = y + 0.5 - pressGrid.y();
+      const float from = static_cast<float>(
+          std::hypot(dx, dy) / liftLump(std::atan2(dy, dx) - turn));
+      fromPress[i] = from;
+      farthest = std::max(farthest, from);
+      if (inside[i])
+        reach = std::max(reach, from);
+    }
+  }
+  light.reach = std::max(1.0F, reach);
+  // Each lit pixel's distance in steps, with what it lights, in one word.
+  light.step = std::max(farthest, 1.0F) / (kLiftRunSteps - 1);
+  light.run.assign(count, 0);
+  light.rows.assign(static_cast<size_t>(height), {kLiftRunSteps, 0});
+  for (int y = 0; y < height; ++y) {
+    auto &[first, last] = light.rows[static_cast<size_t>(y)];
+    for (int x = 0; x < width; ++x) {
+      const size_t i = static_cast<size_t>(y) * width + x;
+      if (lit[i] == 0)
+        continue;
+      const auto at = static_cast<quint16>(std::lround(fromPress[i] / light.step));
+      light.run[i] = static_cast<quint32>(at) << 16 | lit[i];
+      first = std::min(first, at);
+      last = std::max(last, at);
+    }
+  }
+
+  // The shadow: worked out small, where three box passes of radius 3 give a
+  // sigma of about 3.5 pixels, and stretched back up when drawn.
+  const qreal sigmaCutout = std::max<qreal>(1.0, shadowSigma * density);
+  const qreal small = std::min<qreal>(1.0, 3.46 / sigmaCutout);
+  light.shadowPad = 2.5 * sigmaCutout;
+  const QSize shadowSize(
+      std::max(1, qRound((cutout.width() + 2 * light.shadowPad) * small)),
+      std::max(1, qRound((cutout.height() + 2 * light.shadowPad) * small)));
+  QImage silhouette(shadowSize, QImage::Format_ARGB32_Premultiplied);
+  silhouette.fill(Qt::transparent);
+  {
+    QPainter painter(&silhouette);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRectF(light.shadowPad * small, light.shadowPad * small,
+                             cutout.width() * small, cutout.height() * small),
+                      cutout);
+  }
+  const int sw = shadowSize.width();
+  const int sh = shadowSize.height();
+  std::vector<float> shade(static_cast<size_t>(sw) * sh);
+  for (int y = 0; y < sh; ++y) {
+    const QRgb *row = reinterpret_cast<const QRgb *>(silhouette.constScanLine(y));
+    for (int x = 0; x < sw; ++x)
+      shade[static_cast<size_t>(y) * sw + x] = qAlpha(row[x]) / 255.0F;
+  }
+  boxBlurAlpha(shade, sw, sh, 3);
+  light.shadow = QImage(shadowSize, QImage::Format_ARGB32_Premultiplied);
+  for (int y = 0; y < sh; ++y) {
+    QRgb *row = reinterpret_cast<QRgb *>(light.shadow.scanLine(y));
+    for (int x = 0; x < sw; ++x)
+      row[x] = qRgba(0, 0, 0,
+                     qRound(255 * std::clamp(shade[static_cast<size_t>(y) * sw + x],
+                                             0.0F, 1.0F)));
+  }
+  return light;
+}
+
+/// How much a landed subject grows as it rises: about 2.2% of the picture
+/// along the side it fills most of, so a large and a small subject come up
+/// by about the same distance, and by no more than 12% of a small one.
+qreal liftRaiseFor(const QRect &bounds, const QSize &source) {
+  if (source.isEmpty() || bounds.isEmpty())
+    return 1.0;
+  const qreal share = std::max(bounds.width() / qreal(source.width()),
+                               bounds.height() / qreal(source.height()));
+  return std::min(1.12, 1.0 + 0.022 / std::max(0.05, share));
+}
+
+/// Where the cutout at `bounds` (in `source`'s pixels), its light's grid and
+/// its shadow sit with the picture shown at `view`, in logical pixels,
+/// raised about the cutout's middle by `rise`.
+LiftFrame liftFrameFor(const QRect &bounds, const LiftLight &light,
+                       const QSize &source, const QRectF &view, qreal rise) {
+  if (source.isEmpty() || bounds.isEmpty())
+    return {};
+  const qreal scaleX = view.width() / source.width();
+  const qreal scaleY = view.height() / source.height();
+  const QRectF placed(view.x() + bounds.x() * scaleX, view.y() + bounds.y() * scaleY,
+                      bounds.width() * scaleX, bounds.height() * scaleY);
+  const QPointF centre = placed.center();
+  const auto raised = [&](const QRectF &r) {
+    return QRectF(centre + (r.topLeft() - centre) * rise, r.size() * rise);
+  };
+  const qreal gridPad = light.scale > 0 ? light.pad / light.scale : 0.0;
+  const QRectF grid = placed.adjusted(-gridPad * scaleX, -gridPad * scaleY,
+                                      gridPad * scaleX, gridPad * scaleY);
+  const QRectF shadow = placed.adjusted(
+      -light.shadowPad * scaleX, -light.shadowPad * scaleY,
+      light.shadowPad * scaleX, light.shadowPad * scaleY);
+  return {raised(placed), raised(grid), raised(shadow)};
+}
+
+/// The landed subject at rest, each layer scaled once to the screen's pixels
+/// (`dpr` of them to a logical one), on the worker.
+LiftRest liftRestFor(const SubjectLift &lift, const LiftLight &light,
+                     const QSize &source, const QRectF &view, qreal dpr) {
+  LiftRest rest;
+  rest.frame = liftFrameFor(lift.bounds, light, source, view,
+                            liftRaiseFor(lift.bounds, source));
+  const auto scaled = [dpr](const QImage &image, const QRectF &rect) {
+    const QSize size = (rect.size() * dpr).toSize();
+    if (image.isNull() || size.isEmpty())
+      return QImage();
+    if (qint64(size.width()) * size.height() > kLiftRestPixels)
+      return image;
+    QImage shown = image.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                       .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    shown.setDevicePixelRatio(dpr);
+    return shown;
+  };
+  rest.cutout = scaled(lift.cutout, rest.frame.cutout);
+  // The shadow is a blur: it stays small, and is drawn stretched.
+  rest.shadow = light.shadow;
+  rest.edge = scaled(light.edge, rest.frame.grid);
+  return rest;
+}
 
 qreal highlighterPreviewHeight(qreal annotationSize) {
   return std::max<qreal>(6.0, annotationSize * 3.0);
@@ -703,12 +1103,10 @@ QString formatPixelPoint(const QPointF &point) {
  * opposite side instead of clipping at an overlay edge. Digits use the fixed
  * font so a live drag does not jitter the pill width per frame.
  */
-void drawMeasureBadge(QPainter &painter, const QRect &bounds,
-                      const QPointF &cursor, const QString &text) {
-  if (text.isEmpty())
-    return;
-  painter.setFont(chromeMonoFont(12, true));
-  const qreal width = painter.fontMetrics().horizontalAdvance(text) + 16;
+/// Where drawMeasureBadge puts `text` by `cursor`, measured as it draws it.
+QRectF measureBadgeRect(const QRect &bounds, const QPointF &cursor,
+                        const QString &text, const QFontMetrics &metrics) {
+  const qreal width = metrics.horizontalAdvance(text) + 16;
   constexpr qreal height = 22;
   constexpr qreal gap = 15;
   constexpr qreal margin = 6;
@@ -718,11 +1116,20 @@ void drawMeasureBadge(QPainter &painter, const QRect &bounds,
   qreal y = cursor.y() + gap;
   if (y + height > bounds.height() - margin)
     y = cursor.y() - gap - height;
-  const QRectF pill(
+  return {
       std::clamp(x, margin, std::max(margin, bounds.width() - width - margin)),
       std::clamp(y, margin,
                  std::max(margin, bounds.height() - height - margin)),
-      width, height);
+      width, height};
+}
+
+void drawMeasureBadge(QPainter &painter, const QRect &bounds,
+                      const QPointF &cursor, const QString &text) {
+  if (text.isEmpty())
+    return;
+  painter.setFont(chromeMonoFont(12, true));
+  const QRectF pill =
+      measureBadgeRect(bounds, cursor, text, painter.fontMetrics());
   painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
   painter.setBrush(chromeTheme().surface);
   painter.drawRoundedRect(pill, 6, 6);
@@ -951,6 +1358,12 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   connect(&clipboardCopyWatcher_, &QFutureWatcher<void>::finished, this,
           [this] {
             clipboardCopyBusy_ = false;
+            if (const auto failed = std::exchange(subjectCopyError_, nullptr);
+                failed && !busy_)
+              setStatus(failed->isEmpty()
+                            ? QStringLiteral("Subject copied")
+                            : QStringLiteral("Could not copy the subject: %1")
+                                  .arg(*failed));
             startPendingClipboardCopy();
           });
 
@@ -1078,6 +1491,108 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     setStatus(QStringLiteral(
         "Drag to select a scrolling region · the page inside stays live"));
   }
+  connect(&readAheadWatcher_, &QFutureWatcher<LiftReadAheadResult>::finished, this, [this] {
+    if (liftWaitsForReading_ && liftState_ == LiftState::Working) {
+      liftWaitsForReading_ = false;
+      runLift();
+    }
+  });
+  // omalift is optional, and being installed is not enough: `omalift
+  // --check` says whether it can lift here (its model there too). Asked
+  // once, off the UI thread; until it says yes a press is exactly what it
+  // always was: no hold timer, no message.
+  connect(&liftLookup_, &QFutureWatcher<QString>::finished, this, [this] {
+    liftAvailable_ = liftLookup_.result().isEmpty();
+    liftLookedUp_ = true;
+    if (liftAvailable_)
+      update();
+  });
+  liftLookup_.setFuture(QtConcurrent::run([] { return subjectLiftUnavailable(); }));
+  liftHoldTimer_.setSingleShot(true);
+  liftHoldTimer_.setInterval(kLiftHoldMs);
+  connect(&liftHoldTimer_, &QTimer::timeout, this, [this] {
+    if (liftState_ == LiftState::Holding && dragging_)
+      startLift(liftPoint_);
+  });
+  // While omalift reads, the patch at the press: at frame rate while it
+  // comes in, then a step of its breath every 100 ms, as Omaview steps it,
+  // so drawing takes as little as it can from omalift's threads.
+  connect(&liftBreathTimer_, &QTimer::timeout, this, [this] {
+    if (liftState_ != LiftState::Working) {
+      liftBreathTimer_.stop();
+      return;
+    }
+    if (liftClock_.elapsed() >= kLiftPatchInMs)
+      liftBreathTimer_.setInterval(kLiftBreathStepMs);
+    update(liftPatchRect());
+  });
+  // Landed: the run and the rise at frame rate, then the edge's light comes
+  // in; the frame stays still once it has.
+  connect(&liftAnimTimer_, &QTimer::timeout, this, [this] {
+    if (liftState_ != LiftState::Landed) {
+      liftAnimTimer_.stop();
+      return;
+    }
+    const qint64 elapsed = liftClock_.elapsed();
+    if (elapsed < kLiftRunMs)
+      renderLiftRun(elapsed / static_cast<qreal>(kLiftRunMs));
+    else
+      liftRun_ = {};
+    // The whole picture dims as the subject rises.
+    if (elapsed < kLiftRiseMs + 100)
+      update();
+    else
+      update(liftPaintedRect().toAlignedRect());
+    if (elapsed >= kLiftRunMs + kLiftEaseMs)
+      liftAnimTimer_.stop();
+  });
+  liftNoticeTimer_.setSingleShot(true);
+  liftNoticeTimer_.setInterval(kLiftNoticeMs);
+  connect(&liftNoticeTimer_, &QTimer::timeout, this, [this] {
+    if (liftState_ != LiftState::Nothing)
+      return;
+    liftState_ = LiftState::Idle;
+    // The sign's rect is empty once the notice is: take it first.
+    const QRect sign = liftSignRect();
+    liftNotice_.clear();
+    update(sign);
+  });
+  connect(&liftWatcher_, &QFutureWatcher<LiftJob>::finished, this, [this] {
+    // A cancelled lift has already gone back to Idle; its result is moot.
+    if (liftState_ != LiftState::Working || liftWatcher_.future().resultCount() == 0)
+      return;
+    LiftJob job = liftWatcher_.result();
+    // A lift ends the press that started it; any other answer leaves it free
+    // to become a marquee, and nothing else: letting go where it was selects
+    // nothing.
+    switch (job.lift.outcome) {
+    case SubjectLift::Outcome::Lifted:
+      dragging_ = false;
+      liftJob_ = std::move(job);
+      landLift();
+      return;
+    case SubjectLift::Outcome::Nothing:
+      // Said by the pointer, where the eye is, for another try.
+      liftState_ = LiftState::Nothing;
+      liftNotice_ = QStringLiteral("No subject here");
+      liftNoticeTimer_.start();
+      setStatus(toolStatus());
+      break;
+    case SubjectLift::Outcome::Failed:
+      // omalift is broken, not the picture: said in the status line.
+      liftState_ = LiftState::Idle;
+      setStatus(QStringLiteral("Subject lift failed: %1").arg(job.lift.message));
+      // It would fail the same way again: a hold is an ordinary press for
+      // the rest of this editor, and the guide stops offering it.
+      liftAvailable_ = false;
+      break;
+    case SubjectLift::Outcome::Cancelled:
+      liftState_ = LiftState::Idle;
+      break;
+    }
+    updatePointerCursor();
+    update();
+  });
   adjustSettleTimer_.setSingleShot(true);
   adjustSettleTimer_.setInterval(kAdjustSettleMs);
   connect(&adjustSettleTimer_, &QTimer::timeout, this, [this] {
@@ -1118,6 +1633,20 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
 
 CaptureEditor::~CaptureEditor() {
   cancelSaveAs();
+  // Closing mid-lift kills omalift. The worker notices within about 100 ms
+  // while omalift runs; a process slow to start or to die can hold it for up
+  // to about two seconds more. The cutout's halo, once begun, runs to its
+  // end: a fraction of a second for a whole screen's worth.
+  disconnect(&liftWatcher_, nullptr, this, nullptr);
+  disconnect(&liftLookup_, nullptr, this, nullptr);
+  disconnect(&readAheadWatcher_, nullptr, this, nullptr);
+  if (liftCancel_)
+    liftCancel_->store(true);
+  dropReadAhead();
+  liftWatcher_.waitForFinished();
+  liftLookup_.waitForFinished();
+  // The reading's worker takes its file away as it ends.
+  readAheadWatcher_.waitForFinished();
   // Output completion closes the window before history compression finishes.
   // Drain those value-only workers after the surface has gone; main releases
   // the instance lock first so another capture cannot terminate this save.
@@ -1132,6 +1661,11 @@ CaptureEditor::~CaptureEditor() {
     QString clipboardError;
     static_cast<void>(copyTextToClipboard(
         std::exchange(pendingClipboardHex_, {}), clipboardError));
+  }
+  if (!pendingClipboardSubject_.isNull()) {
+    QString clipboardError;
+    static_cast<void>(copyImageToClipboard(
+        std::exchange(pendingClipboardSubject_, {}), clipboardError));
   }
   // An accepted Save As owns its pixels. Finish it before application/static
   // teardown, after the editor surface and instance lock have been released.
@@ -2316,6 +2850,8 @@ void CaptureEditor::resizeEvent(QResizeEvent *event) {
   QWidget::resizeEvent(event);
   if (phase_ != Phase::Edit)
     return;
+  if (liftState_ != LiftState::Idle)
+    cancelLift();
   viewZoom_ = std::min(viewZoom_, maxViewZoom());
   clampViewOffset();
   if (textEditing())
@@ -2702,7 +3238,10 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
 
   // Tools: everything that acts on the image via the cursor.
   add(36, QStringLiteral("tool-select"), {},
-      QStringLiteral("Select/move · V · Ctrl+wheel zoom · outer handles crop"));
+      liftAvailable_
+          ? QStringLiteral("Select/move · V · Hold lifts a subject · Ctrl+wheel "
+                           "zoom · outer handles crop")
+          : QStringLiteral("Select/move · V · Ctrl+wheel zoom · outer handles crop"));
   add(36, arrowToolAction(arrowStyle_), {},
       QStringLiteral("Arrow · %1 · A cycles · Shift snaps 45° / centers "
                      "bend · Size %2 · Wheel")
@@ -2813,7 +3352,8 @@ void CaptureEditor::setStatus(QString status) {
 CaptureEditor::EditState CaptureEditor::editState() const {
   return {annotations_,       backgroundStyle_,     imageShadow_,
           canvasBoundaryMode_, selection_,           selectedAnnotation_,
-          selectedAnnotations_, nextMarker_,         cuts_};
+          selectedAnnotations_, nextMarker_,         cuts_,
+          subjects_};
 }
 
 void CaptureEditor::refreshCanvasRect() {
@@ -2878,8 +3418,9 @@ void CaptureEditor::applyEditState(const EditState &state) {
       !selectedAnnotations_.contains(selectedAnnotation_))
     selectedAnnotations_.push_back(selectedAnnotation_);
   nextMarker_ = state.nextMarker;
-  if (state.cuts != cuts_) {
+  if (state.cuts != cuts_ || state.subjects != subjects_) {
     cuts_ = state.cuts;
+    subjects_ = state.subjects;
     refreshComposedCapture();
   }
   refreshCanvasRect();
@@ -2963,10 +3504,20 @@ void CaptureEditor::commitOp(Operation op) {
   while (ops_.size() > maximumOps) {
     // Replay starts at the full monitor; the first Crop is the selected
     // region/window. Dropping it leaves annotations in cropped space.
-    if (ops_.constFirst().type == Operation::Type::Crop)
-      ops_.removeAt(1);
-    else
-      ops_.removeFirst();
+    // A kept subject stays too: without it what it took away would be back.
+    // So do the cuts before one, whose picture its mask is placed in.
+    const auto kept = [this](qsizetype index) {
+      const Operation::Type type = ops_.at(index).type;
+      return type == Operation::Type::Subject ||
+             (type == Operation::Type::Cut &&
+              std::any_of(ops_.cbegin() + index + 1, ops_.cend(), [](const Operation &op) {
+                return op.type == Operation::Type::Subject;
+              }));
+    };
+    qsizetype oldest = ops_.constFirst().type == Operation::Type::Crop ? 1 : 0;
+    while (oldest < ops_.size() - 1 && kept(oldest))
+      ++oldest;
+    ops_.removeAt(oldest);
     if (opIndex_ > 0)
       --opIndex_;
   }
@@ -3178,10 +3729,16 @@ void CaptureEditor::replayLog() {
   CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
   QVector<Annotation> annotations;
   QVector<CutOp> cuts;
+  QVector<SubjectOp> subjects;
   int nextMarker = 1;
   for (int index = 0; index < opIndex_ && index < ops_.size(); ++index) {
     const Operation &op = ops_.at(index);
     switch (op.type) {
+    case Operation::Type::Subject:
+      subjects.push_back(op.subject);
+      subjects.last().afterCuts = static_cast<int>(cuts.size());
+      // It crops to the subject too, as a crop of its own would.
+      [[fallthrough]];
     case Operation::Type::Crop: {
       // Annotation coordinates are relative to the source frame. Preserve
       // their absolute capture position when a later crop moves that frame,
@@ -3277,8 +3834,9 @@ void CaptureEditor::replayLog() {
   backgroundStyle_ = background;
   imageShadow_ = imageShadow;
   canvasBoundaryMode_ = canvasBoundary;
-  if (cuts != cuts_) {
+  if (cuts != cuts_ || subjects != subjects_) {
     cuts_ = std::move(cuts);
+    subjects_ = std::move(subjects);
     refreshComposedCapture();
   }
   if (!selection.isEmpty())
@@ -3563,7 +4121,10 @@ void CaptureEditor::enterEdit(QString status) {
   const bool hasCrop = std::any_of(
       ops_.cbegin(),
       ops_.cbegin() + std::min(opIndex_, static_cast<int>(ops_.size())),
-      [](const Operation &op) { return op.type == Operation::Type::Crop; });
+      [](const Operation &op) {
+        return op.type == Operation::Type::Crop ||
+               op.type == Operation::Type::Subject;
+      });
   if (!hasCrop && !selection_.isEmpty() && selection_ != full)
     commitCrop(selection_);
   else
@@ -3581,6 +4142,8 @@ void CaptureEditor::enterEdit(QString status) {
 }
 
 void CaptureEditor::enterSelectedCapture(QString editStatus) {
+  // A capture is chosen: the reading of the last picture edited is of no use.
+  dropReadAhead();
   if (quickOutputMode_ != QuickOutputMode::None) {
     if (configuredCustomDefaultPending_) {
       pendingSelectedCapture_ = std::move(editStatus);
@@ -3640,6 +4203,8 @@ void CaptureEditor::handleEscape() {
     update();
     return;
   }
+  if (liftState_ != LiftState::Idle)
+    cancelLift();
   endNudgeRun();
   acceptText(true);
   cancelEditInteraction();
@@ -4025,6 +4590,7 @@ void CaptureEditor::runOcr(const QRectF &localSelection) {
   // Clear any queued eyedropper copy and wait for an in-flight one so an older
   // sampled hex cannot overwrite the OCR text.
   pendingClipboardHex_.clear();
+  pendingClipboardSubject_ = {};
   QFuture<void> pendingClipboardCopy = clipboardCopyWatcher_.future();
   const CaptureData captureCopy = capture_;
   ocrWatcher_.setFuture(QtConcurrent::run(
@@ -4048,7 +4614,22 @@ void CaptureEditor::runOcr(const QRectF &localSelection) {
 }
 
 void CaptureEditor::startPendingClipboardCopy() {
-  if (clipboardCopyBusy_ || pendingClipboardHex_.isEmpty())
+  if (clipboardCopyBusy_)
+    return;
+  if (!pendingClipboardSubject_.isNull()) {
+    clipboardCopyBusy_ = true;
+    subjectCopyError_ = std::make_shared<QString>();
+    clipboardCopyWatcher_.setFuture(QtConcurrent::run(
+        [subject = std::exchange(pendingClipboardSubject_, {}),
+         failed = subjectCopyError_] {
+          QString clipboardError;
+          if (!copyImageToClipboard(subject, clipboardError))
+            *failed = clipboardError.isEmpty() ? QStringLiteral("unknown error")
+                                               : clipboardError;
+        }));
+    return;
+  }
+  if (pendingClipboardHex_.isEmpty())
     return;
   clipboardCopyBusy_ = true;
   const QString hex = std::exchange(pendingClipboardHex_, {});
@@ -4213,6 +4794,7 @@ void CaptureEditor::finish(OutputMode mode) {
   QFuture<void> pendingClipboardCopy;
   if (mode != OutputMode::Save) {
     pendingClipboardHex_.clear();
+    pendingClipboardSubject_ = {};
     pendingClipboardCopy = clipboardCopyWatcher_.future();
   }
   finishWatcher_.setFuture(QtConcurrent::run([captureCopy, source, log, previous, selection,
@@ -4462,6 +5044,7 @@ void CaptureEditor::handleToolbar(const QString &action) {
 void CaptureEditor::closeEvent(QCloseEvent *event) {
   cancelSaveAs();
   if (!event->spontaneous()) {
+    dropReadAhead();
     QWidget::closeEvent(event);
     return;
   }
@@ -4470,6 +5053,9 @@ void CaptureEditor::closeEvent(QCloseEvent *event) {
   // call close() again; programmatic completion and handoff still close normally.
   event->ignore();
   QTimer::singleShot(0, this, [this] {
+    // A lift goes back first: Esc alone would only do that.
+    if (liftState_ != LiftState::Idle)
+      cancelLift();
     QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     keyPressEvent(&escape);
   });
@@ -4492,6 +5078,40 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   const QString statusBefore = status_;
   const bool dismiss = event->key() == Qt::Key_Escape ||
       (event->key() == Qt::Key_W && event->modifiers() == Qt::MetaModifier);
+  if (editLiftUp()) {
+    const int key = event->key();
+    if (dismiss) {
+      cancelLift();
+      if (key != Qt::Key_Escape)
+        handleEscape();
+      event->accept();
+      return;
+    }
+    if (key == Qt::Key_Shift || key == Qt::Key_Control || key == Qt::Key_Alt ||
+        key == Qt::Key_Meta) {
+      event->accept();
+      return;
+    }
+    if (event->matches(QKeySequence::Copy)) {
+      copyLift();
+      event->accept();
+      return;
+    }
+    // Any other key means the picture: the subject goes back, and it does
+    // what it always does.
+    cancelLift();
+  }
+  if (liftState_ == LiftState::Working) {
+    // Esc stops omalift and leaves the editor up; Super+W closes it, as it
+    // does while a capture is pending.
+    if (dismiss) {
+      cancelLift();
+      if (event->key() != Qt::Key_Escape)
+        handleEscape();
+    }
+    event->accept();
+    return;
+  }
   if (capturePending_) {
     if (dismiss)
       handleEscape();
@@ -4636,6 +5256,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     return;
   }
 
+  disarmLift();
   if (cutDragActive_) {
     // Any key here (Esc's own cancel already returned above) leaves the
     // A tool-switch key would otherwise leave the preview active because the
@@ -5411,6 +6032,26 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
     if (!dragging_)
       updatePointerCursor();
   } else {
+    const QPointF pressMoved = cursor_ - liftPoint_;
+    const qreal pressMove = std::max(std::abs(pressMoved.x()), std::abs(pressMoved.y()));
+    if (pressMove > kLiftStillPx)
+      disarmLift();
+    if (liftPressSpent_ && dragging_) {
+      // A drifting hand is still the press that lifted, and one that moves
+      // clearly turns back into the marquee it began.
+      if (pressMove <= kLiftDriftPx)
+        return;
+      cancelLift();
+      liftPressSpent_ = false;
+      dragging_ = true;
+      marqueeSelecting_ = true;
+    } else if (liftState_ == LiftState::Working || editLiftUp()) {
+      updatePointerCursor();
+      if (editLiftUp())
+        update(liftPillRect().adjusted(-2, -2, 2, 2).toAlignedRect());
+      queuePointerRepaint(oldPointerVisual | pointerMotionRegion(cursor_));
+      return;
+    }
     if (tool_ == Tool::Select && marqueeSelecting_) {
       marqueeRect_ = QRectF(dragStart_, toAnnotationPoint(cursor_)).normalized();
       updatePointerCursor();
@@ -5754,6 +6395,12 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         update();
       }
     } else if (phase_ == Phase::Edit) {
+      if (liftState_ == LiftState::Working || editLiftUp()) {
+        // Right-click puts a lift back as Esc does, as it stops a drag.
+        cancelLift();
+        return;
+      }
+      disarmLift();
       if (textEditing())
         acceptText();
       if (dragging_) {
@@ -5770,6 +6417,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   }
   if (event->button() == Qt::MiddleButton) {
     if (phase_ == Phase::Edit && viewZoom_ > 1.0 &&
+        liftState_ != LiftState::Working && !editLiftUp() &&
         editViewportRect().contains(event->position()) && !textEditing()) {
       panning_ = true;
       panAnchor_ = event->position();
@@ -5780,6 +6428,35 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (event->button() != Qt::LeftButton)
     return;
   cursor_ = event->position();
+  if (phase_ == Phase::Edit) {
+    if (liftState_ == LiftState::Working)
+      return;
+    if (editLiftUp()) {
+      switch (liftActionAt(cursor_)) {
+      case LiftAction::Copy:
+        copyLift();
+        return;
+      case LiftAction::RemoveBackground:
+        removeLiftBackground();
+        return;
+      case LiftAction::None:
+        break;
+      }
+      if (liftPillRect().contains(cursor_))
+        return;
+      // A press elsewhere puts the subject back and is a press: held still
+      // in its turn, it lifts another.
+      cancelLift();
+    }
+    liftPressSpent_ = false;
+    if (liftState_ == LiftState::Nothing) {
+      liftNoticeTimer_.stop();
+      const QRect sign = liftSignRect();
+      liftNotice_.clear();
+      liftState_ = LiftState::Idle;
+      update(sign);
+    }
+  }
   endNudgeRun();
   if (phase_ == Phase::Edit && scrollPillRect().contains(cursor_)) {
     if (textEditing())
@@ -5914,6 +6591,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     }
     const QString hex = customColor_.name(QColor::HexRgb).toUpper();
     pendingClipboardHex_ = hex;
+    pendingClipboardSubject_ = {};
     startPendingClipboardCopy();
     // Sampling a color is something you do in order to keep working: it
     // hands back the tool that was in hand, and leaves the layer it just
@@ -5966,6 +6644,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       dragging_ = true;
       interaction_ = Interaction::None;
       setStatus(QStringLiteral("Drag to select layers"));
+      armEditLift();
       update();
       return;
     } else {
@@ -6171,6 +6850,14 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
                    QStringLiteral("Area selected · Select moves layers · wheel "
                                   "zooms · outer handles crop"));
     }
+    updatePointerCursor();
+    update();
+    return;
+  }
+  disarmLift();
+  if (liftPressSpent_) {
+    // The press became a lift; letting go selects nothing.
+    dragging_ = false;
     updatePointerCursor();
     update();
     return;
@@ -6437,6 +7124,11 @@ void CaptureEditor::wheelEvent(QWheelEvent *event) {
     QWidget::wheelEvent(event);
     return;
   }
+  if (liftState_ == LiftState::Working || editLiftUp()) {
+    // The lift is laid out for the view it was pressed in.
+    event->accept();
+    return;
+  }
   if (textEditing()) {
     // The draft widget is laid out for the view it opened in; a zoom or pan
     // under it would leave the text adrift mid-edit. The view holds still
@@ -6637,6 +7329,13 @@ void CaptureEditor::updatePointerCursor() {
                          : recentsOpen_ ? Qt::ArrowCursor : Qt::CrossCursor);
     return;
   }
+  if (liftState_ == LiftState::Working || editLiftUp()) {
+    clearHighlighterPreview();
+    applyCursor(editLiftUp() && liftActionAt(cursor_) != LiftAction::None
+                    ? Qt::PointingHandCursor
+                    : Qt::ArrowCursor);
+    return;
+  }
   // The arrow tip, tail, or bend (and a line's endpoint) is the placement
   // cue during its drag. Keep the pointer out of the way until release.
   if (draggingPointHandle()) {
@@ -6738,7 +7437,7 @@ void CaptureEditor::updatePointerCursor() {
 }
 
 void CaptureEditor::refreshComposedCapture() {
-  capture_.source = composeCuts(pristineSource_, cuts_);
+  capture_.source = composeSource(pristineSource_, cuts_, subjects_);
   capture_.previewSize = composedLogicalSize(pristineLogicalSize_, cuts_);
   backdropKey_ = 0;           // force backdrop pixmap rebuild
   redactionBaseStale_ = true; // force redaction layer rebuild
@@ -6884,8 +7583,515 @@ void CaptureEditor::adoptStitched(const QImage &image) {
                                   "crop"));
 }
 
+void CaptureEditor::startLift(const QPointF &point) {
+  if (capture_.source.isNull() || capture_.previewSize.isEmpty())
+    return;
+  liftHoldTimer_.stop();
+  liftNoticeTimer_.stop();
+  liftNotice_.clear();
+  liftPoint_ = point;
+  liftPressSpent_ = true;
+  liftState_ = LiftState::Working;
+  // The press was the start of a marquee; it is a lift now.
+  marqueeSelecting_ = false;
+  marqueeRect_ = {};
+  selectedAnnotation_ = -1;
+  selectedAnnotations_.clear();
+  liftPixels_ = capturePixels(capture_, selection_);
+  liftPictureSize_ = liftPixels_.size();
+  // Those are whole pixels, up to one past the crop on each side.
+  const QRectF crop = sourceRect(selection_);
+  const QRectF shown = sourceFrameWidgetRect();
+  const qreal scaleX = shown.width() / std::max(crop.width(), 0.001);
+  const qreal scaleY = shown.height() / std::max(crop.height(), 0.001);
+  liftView_ = QRectF(shown.left() + (liftPixels_.left() - crop.left()) * scaleX,
+                     shown.top() + (liftPixels_.top() - crop.top()) * scaleY,
+                     liftPixels_.width() * scaleX, liftPixels_.height() * scaleY);
+  readEditAhead();
+  if (liftCancel_)
+    liftCancel_->store(true);
+  liftCancel_ = std::make_shared<std::atomic_bool>(false);
+  // The reading still going: the lift runs from it once done.
+  liftWaitsForReading_ = readAhead_ && !readAheadWatcher_.isFinished();
+  if (!liftWaitsForReading_)
+    runLift();
+  // Nothing is said while it reads: the patch of light at the press is
+  // the sign, and Esc still stops it.
+  setStatus({});
+  liftClock_.start();
+  liftBreathTimer_.start(16);
+  updatePointerCursor();
+  update();
+}
+
+void CaptureEditor::runLift() {
+  const QPointF point = liftPoint_;
+  const QSize picture = liftPictureSize_;
+  if (picture.isEmpty() || liftView_.isEmpty()) {
+    cancelLift();
+    return;
+  }
+  const QPointF at((point.x() - liftView_.left()) * picture.width() / liftView_.width(),
+                   (point.y() - liftView_.top()) * picture.height() / liftView_.height());
+  const QPoint pixel(std::clamp(qFloor(at.x()), 0, picture.width() - 1),
+                     std::clamp(qFloor(at.y()), 0, picture.height() - 1));
+  const qreal density = picture.width() / liftView_.width();
+  // The front's turn comes from the press, as Omaview's does, so a press
+  // lifts the same way twice and two presses don't look alike.
+  const qreal turn =
+      2.0 * std::numbers::pi *
+      std::fmod(std::abs(std::sin(point.x() / std::max(1, width()) * 12.9898 +
+                                  point.y() / std::max(1, height()) * 78.233) *
+                         43758.5453),
+                1.0);
+  const qreal shadowSigma = kLiftShadowSigma * std::min<qreal>(width(), liftView_.width());
+  const QRectF view = liftView_;
+  const qreal dpr = devicePixelRatioF();
+  // The picture encoded once, and its reading: the very bytes the reading is
+  // of go to the lift.
+  LiftReadAheadResult ahead;
+  if (readAhead_ && readAheadWatcher_.isFinished() &&
+      readAheadWatcher_.future().resultCount() > 0)
+    ahead = readAheadWatcher_.result();
+  const QString reading =
+      ahead.reading.outcome == LiftReading::Outcome::Ready ? ahead.path : QString();
+  liftWatcher_.setFuture(QtConcurrent::run(
+      [capture = capture_, selection = selection_, annotations = annotations_,
+       picture, pixel, density, turn, shadowSigma, view, dpr,
+       frame = ahead.frame, reading, cancel = liftCancel_] {
+        LiftJob job;
+        if (cancel->load()) {
+          job.lift.outcome = SubjectLift::Outcome::Cancelled;
+          return job;
+        }
+        job.lift = liftSubject(
+            !frame.png.isEmpty() ? frame
+                                 : encodeLiftFrame(redactedCrop(capture, selection, annotations)),
+            pixel, *cancel, reading);
+        if (job.lift.outcome != SubjectLift::Outcome::Lifted || cancel->load())
+          return job;
+        job.light = liftLight(job.lift.cutout, density,
+                              QPointF(pixel - job.lift.bounds.topLeft()) + QPointF(0.5, 0.5),
+                              turn, shadowSigma);
+        job.rest = liftRestFor(job.lift, job.light, picture, view, dpr);
+        return job;
+      }));
+}
+
+void CaptureEditor::cancelLift() {
+  liftHoldTimer_.stop();
+  liftWaitsForReading_ = false;
+  liftBreathTimer_.stop();
+  liftAnimTimer_.stop();
+  liftNoticeTimer_.stop();
+  liftNotice_.clear();
+  if (liftCancel_)
+    liftCancel_->store(true);
+  liftState_ = LiftState::Idle;
+  liftJob_ = {};
+  liftRun_ = {};
+  liftPressSpent_ = true;
+  dragging_ = false;
+  setStatus(toolStatus());
+  updatePointerCursor();
+  update();
+}
+
+void CaptureEditor::dropReadAhead() {
+  if (!readAhead_)
+    return;
+  // Kills omalift if it is still reading; whichever of this and its worker
+  // ends last takes the file away.
+  readAhead_->cancel.store(true);
+  if (readAhead_->released.exchange(true))
+    removeLiftScratch(readAhead_->directory);
+  readAhead_.reset();
+  editReading_.reset();
+}
+
+void CaptureEditor::readEditAhead() {
+  EditReading wanted{capture_.source.cacheKey(), selection_, {}};
+  for (const Annotation &annotation : annotations_) {
+    if (annotationLayer(annotation.kind) == AnnotationLayer::Redaction)
+      wanted.redactions.push_back(annotation);
+  }
+  if (readAhead_ && editReading_ == wanted)
+    return;
+  dropReadAhead();
+  editReading_ = wanted;
+  auto ahead = std::make_shared<LiftReadAhead>();
+  readAhead_ = ahead;
+  readAheadWatcher_.setFuture(QtConcurrent::run(
+      [ahead, capture = capture_, selection = selection_, redactions = wanted.redactions] {
+        // Readings an editor that crashed or was killed left behind go first.
+        sweepLiftScratch();
+        LiftReadAheadResult result;
+        result.reading.outcome = LiftReading::Outcome::Cancelled;
+        if (!ahead->cancel.load()) {
+          ahead->directory = createLiftScratch();
+          // Encoded once, and the same bytes go to the lift.
+          result.frame = encodeLiftFrame(redactedCrop(capture, selection, redactions));
+        }
+        if (!ahead->cancel.load() && !ahead->directory.isEmpty()) {
+          result.path = QDir(ahead->directory).filePath(QStringLiteral("reading"));
+          result.reading = saveLiftReading(result.frame, result.path, ahead->cancel);
+        }
+        if (ahead->released.exchange(true))
+          removeLiftScratch(ahead->directory);
+        return result;
+      }));
+}
+
+bool CaptureEditor::editLiftUp() const {
+  return phase_ == Phase::Edit && liftState_ == LiftState::Landed;
+}
+
+void CaptureEditor::armEditLift() {
+  // Only a press on the picture itself: a layer under it is moved instead.
+  if (!liftAvailable_ || !sourceFrameWidgetRect().contains(cursor_))
+    return;
+  liftState_ = LiftState::Holding;
+  liftPoint_ = cursor_;
+  liftHoldTimer_.start();
+}
+
+void CaptureEditor::disarmLift() {
+  if (liftState_ != LiftState::Holding)
+    return;
+  liftHoldTimer_.stop();
+  liftState_ = LiftState::Idle;
+}
+
+void CaptureEditor::copyLift() {
+  if (!editLiftUp())
+    return;
+  QImage cutout = liftJob_.lift.cutout;
+  const QSizeF logical(
+      cutout.width() * capture_.previewSize.width() / qreal(capture_.source.width()),
+      cutout.height() * capture_.previewSize.height() / qreal(capture_.source.height()));
+  setPngLogicalSize(cutout, logical.toSize().expandedTo(QSize(1, 1)));
+  cancelLift();
+  // The last thing asked for is what is copied.
+  pendingClipboardHex_.clear();
+  pendingClipboardSubject_ = std::move(cutout);
+  setStatus(QStringLiteral("Copying subject…"));
+  startPendingClipboardCopy();
+}
+
+void CaptureEditor::removeLiftBackground() {
+  if (!editLiftUp())
+    return;
+  const SubjectLift &lift = liftJob_.lift;
+  Operation op;
+  op.type = Operation::Type::Subject;
+  op.subject.mask = lift.mask;
+  op.subject.at = liftPixels_.topLeft() + lift.bounds.topLeft();
+  const qreal scaleX =
+      capture_.previewSize.width() / static_cast<qreal>(capture_.source.width());
+  const qreal scaleY =
+      capture_.previewSize.height() / static_cast<qreal>(capture_.source.height());
+  op.crop = QRectF(op.subject.at.x() * scaleX, op.subject.at.y() * scaleY,
+                   lift.bounds.width() * scaleX, lift.bounds.height() * scaleY);
+  cancelLift();
+  commitOp(std::move(op));
+  viewZoom_ = 1.0;
+  viewOffset_ = {};
+  setStatus(QStringLiteral("Background removed · B adds a backdrop · Ctrl+Z undoes"));
+  updatePointerCursor();
+  update();
+}
+
+QRectF CaptureEditor::liftPillRect(LiftAction action) const {
+  // Copy and Remove background in one pill, placed as Omaview's: just below and after the
+  // pointer's tip, turned to the other side or above where it would leave
+  // the picture's part of the window.
+  const QFontMetricsF metrics(chromeFont(13));
+  const qreal copy = metrics.horizontalAdvance(QStringLiteral("Copy")) + 49.0;
+  const qreal remove = metrics.horizontalAdvance(QStringLiteral("Remove background")) + 49.0;
+  const QSizeF size(copy + 1.0 + remove, kLiftPillHeight);
+  const QRectF room = editViewportRect().adjusted(kLiftPillMargin, kLiftPillMargin,
+                                                  -kLiftPillMargin, -kLiftPillMargin);
+  qreal x = liftPoint_.x() + 14.0;
+  if (x + size.width() > room.right())
+    x = liftPoint_.x() - 14.0 - size.width();
+  qreal y = liftPoint_.y() + 22.0;
+  if (y + size.height() > room.bottom())
+    y = liftPoint_.y() - 10.0 - size.height();
+  x = std::max(room.left(), std::min(room.right() - size.width(), x));
+  y = std::max(room.top(), std::min(room.bottom() - size.height(), y));
+  const QRectF pill(QPointF(std::round(x), std::round(y)), size);
+  switch (action) {
+  case LiftAction::Copy:
+    return {pill.topLeft(), QSizeF(copy, pill.height())};
+  case LiftAction::RemoveBackground:
+    return {pill.left() + copy + 1.0, pill.top(), remove, pill.height()};
+  case LiftAction::None:
+    break;
+  }
+  return pill;
+}
+
+CaptureEditor::LiftAction CaptureEditor::liftActionAt(const QPointF &point) const {
+  // Not before it has come in: a hand letting go can't press what it has
+  // not seen.
+  if (!editLiftUp() || liftClock_.elapsed() < kLiftRunMs)
+    return LiftAction::None;
+  for (const LiftAction action : {LiftAction::Copy, LiftAction::RemoveBackground}) {
+    if (liftPillRect(action).contains(point))
+      return action;
+  }
+  return LiftAction::None;
+}
+
+void CaptureEditor::paintLiftPill(QPainter &painter) const {
+  const qreal in = std::clamp(
+      (liftClock_.elapsed() - kLiftRunMs) / static_cast<qreal>(kLiftEaseMs), 0.0, 1.0);
+  if (in <= 0.0)
+    return;
+  const ChromeTheme &theme = chromeTheme();
+  const QRectF pill = liftPillRect();
+  const LiftAction hot = liftActionAt(cursor_);
+  painter.save();
+  painter.setOpacity(in);
+  // Opaque, with a ring in the text's colour, so it reads over any picture.
+  painter.setPen(QPen(chromeAlpha(theme.foreground, 90), 1));
+  painter.setBrush(theme.surface);
+  painter.drawRoundedRect(pill, 8, 8);
+  painter.setFont(chromeFont(13));
+  const auto part = [&](LiftAction action, const QString &icon, const QString &label) {
+    const QRectF area = liftPillRect(action);
+    if (hot == action) {
+      QColor lit = theme.buttonHover;
+      lit.setAlpha(255);
+      painter.setPen(Qt::NoPen);
+      painter.setBrush(lit);
+      painter.drawRoundedRect(area.adjusted(3, 3, -3, -3), 5, 5);
+    }
+    // drawToolbarIcon draws on a 24 px grid; 14 px here, as Omaview's.
+    painter.save();
+    painter.translate(area.left() + 12.0, area.center().y() - 9.0);
+    painter.scale(18.0 / 24.0, 18.0 / 24.0);
+    drawToolbarIcon(painter, QRectF(0, 0, 24, 24), icon, {}, theme.foreground);
+    painter.restore();
+    painter.setPen(theme.foreground);
+    painter.drawText(area.adjusted(36, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
+  };
+  part(LiftAction::Copy, QStringLiteral("copy"), QStringLiteral("Copy"));
+  part(LiftAction::RemoveBackground, QStringLiteral("remove-background"), QStringLiteral("Remove background"));
+  const qreal divider = liftPillRect(LiftAction::RemoveBackground).left() - 0.5;
+  painter.setPen(QPen(chromeAlpha(theme.foreground, 90), 1));
+  painter.drawLine(QPointF(divider, pill.center().y() - 8),
+                   QPointF(divider, pill.center().y() + 8));
+  painter.restore();
+}
+
+void CaptureEditor::paintEditLift(QPainter &painter) {
+  if (liftState_ == LiftState::Idle || liftState_ == LiftState::Holding)
+    return;
+  painter.save();
+  painter.setClipRect(editViewportRect(), Qt::IntersectClip);
+  if (liftState_ == LiftState::Landed) {
+    const qreal t = std::min<qreal>(1.0, liftClock_.elapsed() / static_cast<qreal>(kLiftRiseMs));
+    painter.setOpacity(kLiftDim * std::sin(t * std::numbers::pi / 2.0));
+    painter.fillRect(sourceFrameWidgetRect(), Qt::black);
+    painter.setOpacity(1.0);
+  }
+  paintLift(painter);
+  painter.restore();
+  if (liftState_ == LiftState::Landed)
+    paintLiftPill(painter);
+}
+
+void CaptureEditor::landLift() {
+  liftState_ = LiftState::Landed;
+  liftBreathTimer_.stop();
+  liftClock_.start();
+  renderLiftRun(0.0);
+  liftAnimTimer_.start(16);
+  // It stays up until something is done with it.
+  setStatus(QStringLiteral("Subject lifted · Ctrl+C copies it · Esc puts it back"));
+  updatePointerCursor();
+  update();
+}
+
+QRect CaptureEditor::liftSignRect() const {
+  // What paintLift says by the pointer when nothing stands out, with its
+  // border.
+  if (liftNotice_.isEmpty())
+    return {};
+  const QFontMetrics metrics(chromeMonoFont(12, true), this);
+  return measureBadgeRect(rect(), liftPoint_, liftNotice_, metrics)
+             .toAlignedRect()
+             .adjusted(-2, -2, 2, 2) &
+         rect();
+}
+
+QRect CaptureEditor::liftPatchRect() const {
+  const qreal reach = kLiftPatchReach + 2.0;
+  return QRectF(liftPoint_ - QPointF(reach, reach), QSizeF(2 * reach, 2 * reach))
+             .toAlignedRect() &
+         rect();
+}
+
+void CaptureEditor::paintLiftPatch(QPainter &painter, qreal opacity) const {
+  // A soft patch of light under the press, where the band will be born,
+  // breathing slowly: not a ring or a spinner, the light the band is made
+  // of, gathered before it runs. Its breath moves only its opacity and
+  // scale, a step every 100 ms.
+  const qint64 elapsed = liftState_ == LiftState::Working ? liftClock_.elapsed() : 0;
+  const int step = static_cast<int>(elapsed / kLiftBreathStepMs) % kLiftBreathSteps;
+  const qreal breath =
+      0.775 + 0.225 * std::cos(2.0 * std::numbers::pi * step / kLiftBreathSteps);
+  const qreal reach = kLiftPatchReach * (0.9 + 0.1 * breath);
+  QRadialGradient gradient(liftPoint_, reach);
+  gradient.setColorAt(0.0, QColor::fromRgbF(1, 1, 1, 0.34));
+  gradient.setColorAt(0.35, QColor::fromRgbF(1, 1, 1, 0.2));
+  gradient.setColorAt(0.7, QColor::fromRgbF(1, 1, 1, 0.06));
+  gradient.setColorAt(1.0, QColor::fromRgbF(1, 1, 1, 0.0));
+  painter.save();
+  painter.setRenderHint(QPainter::Antialiasing);
+  painter.setOpacity(opacity * (0.55 + 0.45 * breath));
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(gradient);
+  painter.drawEllipse(liftPoint_, reach, reach);
+  painter.restore();
+}
+
+qreal CaptureEditor::liftRaiseTo() const {
+  return liftRaiseFor(liftJob_.lift.bounds, liftPictureSize_);
+}
+
+LiftFrame CaptureEditor::liftFrame(qreal rise) const {
+  if (liftJob_.lift.cutout.isNull())
+    return {};
+  return liftFrameFor(liftJob_.lift.bounds, liftJob_.light, liftPictureSize_,
+                      liftView_, rise);
+}
+
+QRectF CaptureEditor::liftPaintedRect() const {
+  const LiftFrame low = liftFrame(1.0);
+  const LiftFrame high = liftFrame(liftRaiseTo());
+  QRectF painted = low.grid | low.shadow | high.grid | high.shadow;
+  // The patch going out under the band.
+  if (liftState_ == LiftState::Landed && liftClock_.elapsed() < kLiftPatchOutMs + 20)
+    painted |= QRectF(liftPatchRect());
+  if (editLiftUp())
+    painted |= liftPillRect();
+  return painted.adjusted(-2, -2, 2, 2);
+}
+
+void CaptureEditor::renderLiftRun(qreal progress) {
+  const LiftLight &light = liftJob_.light;
+  const int width = light.size.width();
+  const int height = light.size.height();
+  if (light.run.size() != static_cast<size_t>(width) * height || light.run.empty()) {
+    liftRun_ = {};
+    return;
+  }
+  if (liftRun_.size() != light.size)
+    liftRun_ = QImage(light.size, QImage::Format_ARGB32_Premultiplied);
+  const qreal reach = light.reach;
+  const qreal front = progress * reach * kLiftRunPast;
+  const auto strength = static_cast<float>(liftRunStrength(progress));
+  // The band depends on a pixel only through its distance from the press:
+  // worked out once per step of that distance, it is then looked up.
+  std::array<float, kLiftRunSteps> band{};
+  std::array<float, kLiftRunSteps> edge{};
+  int lit = kLiftRunSteps;
+  int last = -1;
+  for (int k = 0; k < kLiftRunSteps && strength > 0.0F; ++k) {
+    const qreal b = liftBandAt(front - k * light.step, reach, front);
+    band[static_cast<size_t>(k)] = static_cast<float>(b) / 255.0F;
+    // The edge lit only where the band's front is, barely in its glow.
+    edge[static_cast<size_t>(k)] = static_cast<float>(smoothstep(0.15, 0.6, b)) / 255.0F;
+    if (b > 0.0) {
+      lit = std::min(lit, k);
+      last = k;
+    }
+  }
+  for (int y = 0; y < height; ++y) {
+    auto *row = reinterpret_cast<QRgb *>(liftRun_.scanLine(y));
+    const auto [first, end] = light.rows[static_cast<size_t>(y)];
+    if (first > last || end < lit) {
+      std::fill_n(row, width, 0U);
+      continue;
+    }
+    const quint32 *word = light.run.data() + static_cast<size_t>(y) * width;
+    for (int x = 0; x < width; ++x) {
+      // The band on the subject alone, and the edge where its front is.
+      const quint32 w = word[x];
+      const size_t at = w >> 16;
+      const float e = static_cast<float>(w & 0xff) * edge[at];
+      const float b = static_cast<float>((w >> 8) & 0xff) * band[at];
+      const auto a = static_cast<quint32>(qRound(255.0F * strength * (e + b * (1.0F - e))));
+      row[x] = a << 24 | a << 16 | a << 8 | a;
+    }
+  }
+}
+
+void CaptureEditor::paintLift(QPainter &painter) {
+  if (liftState_ == LiftState::Nothing) {
+    drawMeasureBadge(painter, rect(), liftPoint_, liftNotice_);
+    return;
+  }
+  if (liftState_ == LiftState::Working) {
+    const qreal in = std::min<qreal>(
+        1.0, liftClock_.elapsed() / static_cast<qreal>(kLiftPatchInMs));
+    paintLiftPatch(painter, 1.0 - (1.0 - in) * (1.0 - in));
+    return;
+  }
+  const LiftRest &rest = liftJob_.rest;
+  if (liftState_ != LiftState::Landed || rest.cutout.isNull())
+    return;
+  const qint64 elapsed = liftClock_.elapsed();
+  // The patch goes out under the band, so the light only ever moves out.
+  if (elapsed < kLiftPatchOutMs) {
+    const qreal t = elapsed / static_cast<qreal>(kLiftPatchOutMs);
+    paintLiftPatch(painter, (1.0 - t) * (1.0 - t));
+  }
+  // The subject rises about its middle over a quarter second, easing out,
+  // over a soft shadow that comes with it; it comes up out of the dimmed
+  // picture as the band's light reaches across it. Its layers were scaled for rest on
+  // the worker: while it rises they are drawn a little smaller, then as they
+  // are.
+  const qreal riseT = std::min<qreal>(1.0, elapsed / static_cast<qreal>(kLiftRiseMs));
+  const qreal risen = std::sin(riseT * std::numbers::pi / 2.0);
+  const bool rising = riseT < 1.0;
+  const LiftFrame frame =
+      rising ? liftFrame(1.0 + (liftRaiseTo() - 1.0) * risen) : rest.frame;
+  const qreal progress =
+      std::min<qreal>(1.0, elapsed / static_cast<qreal>(kLiftRunMs));
+  painter.save();
+  painter.setRenderHint(QPainter::SmoothPixmapTransform);
+  painter.setOpacity(kLiftShadowOpacity * risen);
+  painter.drawImage(frame.shadow, rest.shadow);
+  painter.setRenderHint(QPainter::SmoothPixmapTransform, rising);
+  painter.setOpacity(std::min<qreal>(1.0, progress / 0.25));
+  painter.drawImage(frame.cutout, rest.cutout);
+  painter.setOpacity(1.0);
+  if (!liftRun_.isNull() && progress < 1.0) {
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(frame.grid, liftRun_);
+  }
+  // At rest, the soft light on its edge comes in.
+  if (elapsed > kLiftRunMs) {
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    painter.setOpacity(std::min<qreal>(
+        1.0, (elapsed - kLiftRunMs) / static_cast<qreal>(kLiftEaseMs)));
+    painter.drawImage(rest.frame.grid, rest.edge);
+  }
+  painter.restore();
+}
+
 void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
                                const QString &status) {
+  // Another picture: the reading of the last one is of no use any more.
+  dropReadAhead();
+  // Another picture taken over (a reopened recent, a stitched scroll) while
+  // omalift reads or a subject is up: its answer is of the last one, so it
+  // is stopped.
+  if (liftState_ != LiftState::Idle)
+    cancelLift();
   pinDocument_.reset();
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
@@ -6911,6 +8117,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
   cuts_.clear();
+  subjects_.clear();
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
   nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
@@ -7423,6 +8630,21 @@ QVector<QPair<QString, QString>> editorHotkeyEntries() {
           {QStringLiteral("Esc"), QStringLiteral("Close")}};
 }
 
+QVector<QPair<QString, QString>> CaptureEditor::editGuideEntries() const {
+  QVector<QPair<QString, QString>> entries = editorHotkeyEntries();
+  if (!liftAvailable_)
+    return entries;
+  // Only when it can lift, as the capture guide's Hold. That is known just
+  // after a window has laid itself out, so there it goes in only where the
+  // guide has a free place for it and nothing moves.
+  entries.push_back({QStringLiteral("Hold"), QStringLiteral("Lift a subject")});
+  if (windowedPresentation_ &&
+      hotkeyLegendAnchoredSize(entries, width() - 28.0).height() >
+          windowLegendSize().height())
+    entries.removeLast();
+  return entries;
+}
+
 void CaptureEditor::paintEdit(QPainter &painter) {
   painter.setCompositionMode(QPainter::CompositionMode_Source);
   // The overlay dims the screen it covers; a windowed editor has its own
@@ -7559,6 +8781,18 @@ void CaptureEditor::paintEdit(QPainter &painter) {
 
   painter.save();
   painter.setClipPath(clip, Qt::IntersectClip);
+  if (!opaqueBackdrop && !hasMat && !matGrown &&
+      (handedImage_ || captureMode_ == CaptureMode::File || !subjects_.isEmpty()) &&
+      capture_.source.hasAlphaChannel()) {
+    // A picture with transparency (a PNG, a lifted subject) would show the
+    // live desktop through it on the overlay, so whatever it came from
+    // ghosts behind it. Back it with the windowed editor's own surface.
+    // Only a picture handed in, or cut down to a subject, can be
+    // see-through: a frame of the screen
+    // has an alpha channel but is opaque, and needs no backing. Drawn here
+    // only: export renders the image without it.
+    painter.fillRect(sourceImage, chromeTheme().canvasSurface);
+  }
   if (!redactionLayer.isNull())
     painter.drawImage(sourceImage, redactionLayer);
   else
@@ -7880,7 +9114,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   // cropping is available. Draw above the viewport clip to frame the visible
   // portion when zoomed; crop handles still belong only to an empty selection.
   const bool cropAvailable =
-      tool_ == Tool::Select && selectedAnnotations_.isEmpty();
+      tool_ == Tool::Select && selectedAnnotations_.isEmpty() && !editLiftUp();
   painter.save();
   painter.setOpacity(cropAvailable ? 1.0 : 0.6);
   painter.setPen(QPen(chromeTheme().selectionBorder.brush(visibleImage),
@@ -7902,6 +9136,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
       if (!handle.isEmpty())
         painter.drawRoundedRect(handle, 3, 3);
   }
+  // Over the picture and its layers, under the toolbar.
+  paintEditLift(painter);
 
   const QString currentTool = toolAction(tool_);
   const QFont buttonFont = chromeFont(11, true);
@@ -8012,7 +9248,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     for (const ToolbarButton &button : buttons)
       legendAnchor = legendAnchor.isNull() ? button.rect
                                            : legendAnchor.united(button.rect);
-    drawAnchoredHotkeyLegend(painter, rect(), editorHotkeyEntries(),
+    drawAnchoredHotkeyLegend(painter, rect(), editGuideEntries(),
                              legendAnchor);
   }
   if (hoveredButton) {
@@ -8077,7 +9313,7 @@ bool CaptureEditor::shortcutGuideAllowed() const {
 void CaptureEditor::paintEvent(QPaintEvent *event) {
   const bool showGuide = shortcutGuideAllowed();
   if (showGuide)
-    shortcutGuide_->setEntries(phase_ == Phase::Edit ? editorHotkeyEntries()
+    shortcutGuide_->setEntries(phase_ == Phase::Edit ? editGuideEntries()
                                                    : captureHotkeyEntries());
   shortcutGuide_->setVisible(showGuide && shortcutGuide_->expanded());
   const bool firstPaint = !firstPaintReported_;
