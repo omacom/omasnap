@@ -1352,6 +1352,19 @@ bool runSubjectLiftSmoke(QApplication &application, QString &error) {
                     .arg(qRed(kept.pixel(350, 200)));
         return false;
       }
+      // With only kept steps older, the new step stays: the log runs long.
+      OperationLog keptLog = longLog;
+      keptLog.ops = QVector<Operation>(100, keepStep);
+      keptLog.index = 100;
+      CaptureEditor keptEditor(longFile, CaptureEditor::CaptureMode::File,
+                               QuickOutputMode::None, keptLog);
+      const bool keptReady = prepare(keptEditor);
+      QTest::keyClick(&keptEditor, Qt::Key_B);
+      if (!keptReady || keptEditor.operationLog().size() != 101 ||
+          keptEditor.operationLog().constLast().type != Operation::Type::Background) {
+        error = QStringLiteral("A log of kept subjects dropped the step just made");
+        return false;
+      }
     }
   }
   return true;

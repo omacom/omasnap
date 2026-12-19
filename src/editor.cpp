@@ -3505,7 +3505,9 @@ void CaptureEditor::commitOp(Operation op) {
     // Replay starts at the full monitor; the first Crop is the selected
     // region/window. Dropping it leaves annotations in cropped space.
     // A kept subject stays too: without it what it took away would be back.
-    // So do the cuts before one, whose picture its mask is placed in.
+    // So do the cuts before one, whose picture its mask is placed in. When
+    // only those are older, the log runs past the cap instead of dropping
+    // the step just made.
     const auto kept = [this](qsizetype index) {
       const Operation::Type type = ops_.at(index).type;
       return type == Operation::Type::Subject ||
@@ -3517,6 +3519,8 @@ void CaptureEditor::commitOp(Operation op) {
     qsizetype oldest = ops_.constFirst().type == Operation::Type::Crop ? 1 : 0;
     while (oldest < ops_.size() - 1 && kept(oldest))
       ++oldest;
+    if (oldest == ops_.size() - 1)
+      break;
     ops_.removeAt(oldest);
     if (opIndex_ > 0)
       --opIndex_;
