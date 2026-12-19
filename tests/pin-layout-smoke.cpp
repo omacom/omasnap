@@ -48,6 +48,41 @@ bool runPinLayoutSmoke(QString &error) {
     return false;
   }
 
+  // Wider previews scale their thumbnail bound for HiDPI cards (e.g. 800 px at
+  // 2x needs >= 1600x900) without upscaling small captures or exceeding the
+  // memory cap on tall images.
+  {
+    QImage uhdImage(3840, 2160, QImage::Format_RGB32);
+    uhdImage.fill(Qt::blue);
+    QImage smallImage(640, 360, QImage::Format_RGB32);
+    smallImage.fill(Qt::cyan);
+    QImage card2xImage(1600, 900, QImage::Format_RGB32);
+    card2xImage.fill(Qt::magenta);
+    QImage tallHighRes(1800, 4000, QImage::Format_RGB32);
+    tallHighRes.fill(Qt::red);
+    {
+      QPainter painter(&tallHighRes);
+      painter.fillRect(0, 0, 1800, 3600, Qt::green);
+    }
+    const QImage wideUhd = pinDisplayImage(uhdImage, kMaxPinWidth);
+    const QImage tallWideCard = pinDisplayImage(tallHighRes, kMaxPinWidth);
+    if (pinDisplayImage(uhdImage).size() != QSize(800, 450) ||
+        pinDisplayImage(uhdImage, 0).size() != QSize(800, 450) ||
+        pinDisplayImage(uhdImage, -50).size() != QSize(800, 450) ||
+        pinDisplayImage(uhdImage, 400).size() != QSize(1600, 900) ||
+        wideUhd.size() != QSize(2400, 1350) ||
+        pinDisplayImage(uhdImage, 5000).size() != QSize(2400, 1350) ||
+        pinDisplayImage(monitorImage, 50).size().width() != 600 ||
+        pinDisplayImage(smallImage, kMaxPinWidth) != smallImage ||
+        pinDisplayImage(card2xImage, kMaxPinWidth) != card2xImage ||
+        tallWideCard.size() != QSize(1600, 3200) ||
+        tallWideCard.pixelColor(0, 0) != QColor(Qt::green) ||
+        tallWideCard.pixelColor(1599, 3199) != QColor(Qt::green)) {
+      error = QStringLiteral("Pin thumbnails did not scale cleanly with configured preview width");
+      return false;
+    }
+  }
+
   // The frame follows the display's shape at a fixed width, clamps the
   // extremes, and guesses 16:9 when the display cannot be asked.
   if (pinFrameSize(QSize(2560, 1600)) != QSize(200, 125) ||

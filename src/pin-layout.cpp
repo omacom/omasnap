@@ -13,10 +13,15 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+int normalizedPinWidth(int width) {
+  return width > 0 ? std::clamp(width, kMinPinWidth, kMaxPinWidth)
+                   : kDefaultPinWidth;
+}
+} // namespace
+
 QSize pinFrameSize(const QSize &screenSize, int width) {
-  const int clampedWidth =
-      width > 0 ? std::clamp(width, kMinPinWidth, kMaxPinWidth)
-                : kDefaultPinWidth;
+  const int clampedWidth = normalizedPinWidth(width);
   const double aspect =
       screenSize.width() > 0 && screenSize.height() > 0
           ? static_cast<double>(screenSize.height()) / screenSize.width()
@@ -27,9 +32,20 @@ QSize pinFrameSize(const QSize &screenSize, int width) {
   return {clampedWidth, height};
 }
 
-QImage pinDisplayImage(const QImage &image) {
+QImage pinDisplayImage(const QImage &image, int previewWidth) {
   if (image.isNull())
     return {};
+  const int cardWidth = normalizedPinWidth(previewWidth);
+  // Four device pixels per logical pixel (matching 800x1600 at 200 px wide),
+  // capped so wide previews stay sharp on 2x-3x screens without unbounded
+  // thumbnail memory on tall captures.
+  constexpr int kDevicePixelsPerLogical = 4;
+  constexpr int kMaxDisplayWidth = 2400;
+  constexpr int kMaxDisplayHeight = 3200;
+  const int maxWidth =
+      std::min(cardWidth * kDevicePixelsPerLogical, kMaxDisplayWidth);
+  const int maxHeight =
+      std::min(cardWidth * 2 * kDevicePixelsPerLogical, kMaxDisplayHeight);
   // Cards cover their frame, centered horizontally and aligned at the top.
   // Nothing beyond these 4:1..1:2 extremes can appear in any preview frame.
   // Crop that invisible area first so a long scroll keeps sharp top pixels.
@@ -39,10 +55,11 @@ QImage pinDisplayImage(const QImage &image) {
                                               qint64(image.width()) * 2));
   const QRect crop((image.width() - width) / 2, 0, width, height);
   const QImage visible = crop == image.rect() ? image : image.copy(crop);
-  // Four device pixels per logical pixel, without upscaling small captures.
-  return width <= 800 && height <= 1600
+  // Never upscale small captures.
+  return width <= maxWidth && height <= maxHeight
              ? visible
-             : visible.scaled(800, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+             : visible.scaled(maxWidth, maxHeight, Qt::KeepAspectRatio,
+                              Qt::SmoothTransformation);
 }
 
 QRect pinVisibleRect(const QRect &rect, const QRect &screen, int margin) {

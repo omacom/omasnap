@@ -23,9 +23,13 @@ inline constexpr int kMaxPinWidth = 800;
 [[nodiscard]] QSize pinFrameSize(const QSize &screenSize,
                                  int width = kDefaultPinWidth);
 
-/// Bounded pixels for displaying any pin frame, including tall scroll captures.
+/// Bounded pixels for displaying a pin of `previewWidth` logical pixels
+/// (default 200, positive values clamped to [150, 800]), including tall scroll
+/// captures. Keeps up to four device pixels per logical pixel without
+/// upscaling, capped at 2400x3200 so wide cards stay bounded in memory.
 /// Call on a worker; never use this image for output or editing.
-[[nodiscard]] QImage pinDisplayImage(const QImage &image);
+[[nodiscard]] QImage pinDisplayImage(const QImage &image,
+                                     int previewWidth = kDefaultPinWidth);
 
 /// Keep a freely dropped pin inside a monitor's work area with the stack's
 /// edge inset. If it is smaller than the pin, keep the top-left controls visible.
