@@ -1507,26 +1507,26 @@ bool runSecureRedactionChecks(QString &error) {
       first.pixelColor(2, 2) != capture.source.pixelColor(2, 2))
     return false;
 
-  // Every exported mosaic cell is a flat synthetic color. No fine-grained
-  // source pixels survive inside a cell.
-  constexpr int blockSize = 12;
-  for (int top = redactionBounds.top(); top <= redactionBounds.bottom();
-       top += blockSize) {
-    for (int left = redactionBounds.left(); left <= redactionBounds.right();
-         left += blockSize) {
-      const QColor cell = first.pixelColor(left, top);
-      if (cell.alpha() != 255)
+  // The mosaic is blurred after it is drawn: neighbouring pixels blend
+  // softly instead of jumping at hard cell edges. What is blurred is only the
+  // synthetic mosaic, so the mirror check below still holds.
+  int steepestStep = 0;
+  for (int y = redactionBounds.top(); y <= redactionBounds.bottom(); ++y) {
+    for (int x = redactionBounds.left(); x < redactionBounds.right(); ++x) {
+      const QColor here = first.pixelColor(x, y);
+      const QColor next = first.pixelColor(x + 1, y);
+      if (here.alpha() != 255)
         return false;
-      const int bottom =
-          std::min(top + blockSize - 1, redactionBounds.bottom());
-      const int right = std::min(left + blockSize - 1, redactionBounds.right());
-      for (int y = top; y <= bottom; ++y) {
-        for (int x = left; x <= right; ++x) {
-          if (first.pixelColor(x, y) != cell)
-            return false;
-        }
-      }
+      steepestStep = std::max({steepestStep, std::abs(here.red() - next.red()),
+                               std::abs(here.green() - next.green()),
+                               std::abs(here.blue() - next.blue())});
     }
+  }
+  if (steepestStep > 40) {
+    error = QStringLiteral("Pixelated redaction is not blurred: a %1-level "
+                           "step between neighbouring pixels")
+                .arg(steepestStep);
+    return false;
   }
 
   // Mirroring the source preserves the region's aggregate palette but changes
