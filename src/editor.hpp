@@ -148,10 +148,17 @@ public:
    * for it would render the full capture for nothing and stall process exit.
    */
   void setSuppressSnapshots(bool suppress) { suppressSnapshots_ = suppress; }
+  /// Starts every tool variant (arrow style, fill, corners, smoothing,
+  /// highlighter mode, text size, spotlight shape, zoom and ring, redaction
+  /// style) at its last choice, and stores the choices again when this
+  /// editor hides. Off by default, so each editor a check builds starts from
+  /// the defaults.
+  void rememberToolChoicesAcrossCaptures();
 
 protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
   void closeEvent(QCloseEvent *event) override;
+  void hideEvent(QHideEvent *event) override;
   void keyPressEvent(QKeyEvent *event) override;
   bool focusNextPrevChild(bool next) override;
   void keyReleaseEvent(QKeyEvent *event) override;
@@ -184,6 +191,7 @@ public:
   };
 
 private:
+  void rememberToolChoices() const;
   enum class Phase { Select, Export, Edit };
   enum class OutputMode { Copy, Save, Both, CopyAndPreview };
   enum class HighlighterMode { Snap, Normal };
@@ -887,6 +895,7 @@ private:
   TextBackground textBackground_ = TextBackground::Pill;
   TextFont textFont_ = TextFont::Neucha;
   qreal spotlightMagnification_ = 2.0;
+  bool remembersToolChoices_ = false;
   /// Ring drawn around a spotlight's opening; 0 draws none.
   qreal spotlightBorder_ = 4.0;
   SpotlightShape spotlightShape_ = SpotlightShape::Ellipse;

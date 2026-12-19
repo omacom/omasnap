@@ -443,6 +443,11 @@ region after changing the display layout.
 
 ### Annotation editor
 
+Each tool starts where you last left it, even in a later capture: the arrow
+style, shape fill and corners, pen smoothing, highlighter mode, text style,
+font and size, spotlight shape, zoom and ring, and redaction style. Wheel a
+spotlight down to no zoom once, and later spotlights start without zoom.
+
 | Input | Action |
 |---|---|
 | `V` | Select/move/resize layers; carrying one past the source grows the canvas; drag empty canvas for a marquee; multi-select outlines each layer without treating the canvas as one layer; wheel scales the selected layer |

@@ -35,6 +35,7 @@
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QGuiApplication>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QLinearGradient>
 #include <QMouseEvent>
@@ -590,6 +591,29 @@ QString textBackgroundName(TextBackground background) {
 /// Shift+T choices carry over to later captures.
 const QString kTextStyleMarker = QStringLiteral("text-style");
 const QString kTextFontMarker = QStringLiteral("text-font");
+
+/// State markers holding every other tool's last choice, written when a
+/// remembering editor hides so the next capture starts where it left off.
+const QString kArrowStyleMarker = QStringLiteral("arrow-style");
+const QString kFillShapesMarker = QStringLiteral("shape-fill");
+const QString kCornerRadiusMarker = QStringLiteral("corner-radius");
+const QString kSmoothingMarker = QStringLiteral("pen-smoothing");
+const QString kHighlighterMarker = QStringLiteral("highlighter-mode");
+const QString kTextSizeMarker = QStringLiteral("text-size");
+const QString kSpotlightShapeMarker = QStringLiteral("spotlight-shape");
+const QString kSpotlightZoomMarker = QStringLiteral("spotlight-zoom");
+const QString kSpotlightBorderMarker = QStringLiteral("spotlight-border");
+const QString kRedactionStyleMarker = QStringLiteral("redaction-style");
+
+/// The remembered number, clamped to the tool's range, or `fallback` when
+/// nothing usable was remembered.
+qreal rememberedNumber(const QString &marker, qreal fallback, qreal minimum,
+                       qreal maximum) {
+  bool ok = false;
+  const qreal value = stateMarkerValue(marker).toDouble(&ok);
+  return ok && std::isfinite(value) ? std::clamp(value, minimum, maximum)
+                                    : fallback;
+}
 
 TextFont nextTextFont(TextFont textFont) {
   switch (textFont) {
@@ -4468,6 +4492,67 @@ void CaptureEditor::handleToolbar(const QString &action) {
     setStatus(toolStatus());
   updatePointerCursor();
   update();
+}
+
+void CaptureEditor::rememberToolChoicesAcrossCaptures() {
+  remembersToolChoices_ = true;
+  const QString arrow = stateMarkerValue(kArrowStyleMarker);
+  if (!arrow.isEmpty())
+    arrowStyle_ = arrowStyleFromSerialName(arrow);
+  const QString fill = stateMarkerValue(kFillShapesMarker);
+  if (!fill.isEmpty())
+    fillShapes_ = fill == QStringLiteral("filled");
+  cornerRadius_ = rememberedNumber(kCornerRadiusMarker, cornerRadius_, 0.0,
+                                   kMaximumCornerRadius);
+  freehandSmoothingLevel_ = qRound(rememberedNumber(
+      kSmoothingMarker, freehandSmoothingLevel_, stroke::minimumSmoothingLevel,
+      stroke::maximumSmoothingLevel));
+  const QString highlighter = stateMarkerValue(kHighlighterMarker);
+  if (!highlighter.isEmpty())
+    highlighterMode_ = highlighter == QStringLiteral("normal")
+                           ? HighlighterMode::Normal
+                           : HighlighterMode::Snap;
+  textSizeIndex_ =
+      qRound(rememberedNumber(kTextSizeMarker, textSizeIndex_, 0.0, 2.0));
+  const QString shape = stateMarkerValue(kSpotlightShapeMarker);
+  if (!shape.isEmpty())
+    spotlightShape_ = spotlightShapeFromSerialName(shape);
+  spotlightMagnification_ = rememberedNumber(
+      kSpotlightZoomMarker, spotlightMagnification_, 1.0, 4.0);
+  spotlightBorder_ =
+      rememberedNumber(kSpotlightBorderMarker, spotlightBorder_, 0.0, 12.0);
+  const QString redaction = stateMarkerValue(kRedactionStyleMarker);
+  if (!redaction.isEmpty())
+    redactionStyle_ = redactionStyleFromSerialName(redaction);
+}
+
+void CaptureEditor::rememberToolChoices() const {
+  setStateMarkerValue(kArrowStyleMarker, arrowStyleSerialName(arrowStyle_));
+  setStateMarkerValue(kFillShapesMarker, fillShapes_
+                                             ? QStringLiteral("filled")
+                                             : QStringLiteral("hollow"));
+  setStateMarkerValue(kCornerRadiusMarker, QString::number(cornerRadius_));
+  setStateMarkerValue(kSmoothingMarker,
+                      QString::number(freehandSmoothingLevel_));
+  setStateMarkerValue(kHighlighterMarker,
+                      highlighterMode_ == HighlighterMode::Normal
+                          ? QStringLiteral("normal")
+                          : QStringLiteral("snap"));
+  setStateMarkerValue(kTextSizeMarker, QString::number(textSizeIndex_));
+  setStateMarkerValue(kSpotlightShapeMarker,
+                      spotlightShapeSerialName(spotlightShape_));
+  setStateMarkerValue(kSpotlightZoomMarker,
+                      QString::number(spotlightMagnification_));
+  setStateMarkerValue(kSpotlightBorderMarker,
+                      QString::number(spotlightBorder_));
+  setStateMarkerValue(kRedactionStyleMarker,
+                      redactionStyleSerialName(redactionStyle_));
+}
+
+void CaptureEditor::hideEvent(QHideEvent *event) {
+  if (remembersToolChoices_)
+    rememberToolChoices();
+  QWidget::hideEvent(event);
 }
 
 void CaptureEditor::closeEvent(QCloseEvent *event) {

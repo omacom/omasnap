@@ -5986,6 +5986,153 @@ bool runAsyncCaptureRegionSmoke(QApplication &application, QString &error) {
 }
 
 /** Checks that the wheel retargets the spotlight under the cursor. */
+/** Forgets every remembered tool choice now and again when the returned
+ *  guard leaves scope, so a check that remembers them leaves nothing behind
+ *  for later checks. */
+[[nodiscard]] auto forgetToolChoicesAround() {
+  const auto forget = [] {
+    for (const char *marker :
+         {"arrow-style", "shape-fill", "corner-radius", "pen-smoothing",
+          "highlighter-mode", "text-size", "spotlight-shape",
+          "spotlight-zoom", "spotlight-border", "redaction-style"})
+      setStateMarker(QString::fromLatin1(marker), false);
+    finishSavingStateMarkers();
+  };
+  forget();
+  return qScopeGuard(forget);
+}
+
+/** A capture that remembers tool choices starts the spotlight, redaction and
+ *  arrow where the previous capture left them; one that doesn't starts from
+ *  the defaults. */
+bool runToolChoicesMemorySmoke(QApplication &application, QString &error) {
+  const auto forgetToolChoices = forgetToolChoicesAround();
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.monitor.pixelSize = {800, 600};
+  capture.monitor.scale = 1.0;
+  capture.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(QColor(QStringLiteral("#3a4a5a")));
+  capture.previewSize = capture.source.size();
+
+  const auto openEditing = [&application](CaptureEditor &editor) {
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(100, 100));
+    QTest::mouseMove(&editor, QPoint(700, 500), 20);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier,
+                        QPoint(700, 500));
+    application.processEvents();
+  };
+  const auto drag = [&application](CaptureEditor &editor, QPoint from,
+                                   QPoint to) {
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, from);
+    QTest::mouseMove(&editor, to, 20);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, to);
+    application.processEvents();
+  };
+  const auto wheelDown = [&application](CaptureEditor &editor, int notches) {
+    const QPointF position(160, 160);
+    for (int notch = 0; notch < notches; ++notch) {
+      QWheelEvent wheel(position, position, {}, {0, -120}, Qt::NoButton,
+                        Qt::NoModifier, Qt::NoScrollPhase, false);
+      QApplication::sendEvent(&editor, &wheel);
+    }
+    application.processEvents();
+  };
+  const auto lastOfKind = [](const CaptureEditor &editor,
+                             Annotation::Kind kind) -> const Annotation * {
+    const QVector<Annotation> &layers = editor.currentAnnotationsForTest();
+    for (auto layer = layers.crbegin(); layer != layers.crend(); ++layer) {
+      if (layer->kind == kind)
+        return &*layer;
+    }
+    return nullptr;
+  };
+  const auto placeOneOfEach = [&](CaptureEditor &editor) {
+    QTest::keyClick(&editor, Qt::Key_S);
+    drag(editor, QPoint(150, 150), QPoint(250, 230));
+    QTest::keyClick(&editor, Qt::Key_D);
+    drag(editor, QPoint(300, 150), QPoint(400, 230));
+    QTest::keyClick(&editor, Qt::Key_A);
+    drag(editor, QPoint(450, 300), QPoint(600, 420));
+  };
+
+  {
+    CaptureEditor first(capture);
+    first.rememberToolChoicesAcrossCaptures();
+    openEditing(first);
+    QTest::keyClick(&first, Qt::Key_S);
+    wheelDown(first, 4);
+    QTest::keyClick(&first, Qt::Key_S);
+    QTest::keyClick(&first, Qt::Key_D);
+    QTest::keyClick(&first, Qt::Key_D);
+    QTest::keyClick(&first, Qt::Key_A);
+    QTest::keyClick(&first, Qt::Key_A);
+    first.close();
+    application.processEvents();
+  }
+  finishSavingStateMarkers();
+
+  {
+    CaptureEditor remembering(capture);
+    remembering.rememberToolChoicesAcrossCaptures();
+    openEditing(remembering);
+    placeOneOfEach(remembering);
+    const Annotation *spotlight =
+        lastOfKind(remembering, Annotation::Kind::Spotlight);
+    const Annotation *redaction =
+        lastOfKind(remembering, Annotation::Kind::Redaction);
+    const Annotation *arrow = lastOfKind(remembering, Annotation::Kind::Arrow);
+    if (!spotlight || !redaction || !arrow) {
+      error = QStringLiteral("Tool choices check could not place its layers");
+      return false;
+    }
+    if (!qFuzzyCompare(spotlight->magnification, 1.0) ||
+        spotlight->spotlightShape != SpotlightShape::Rectangle) {
+      error = QStringLiteral(
+          "A later capture forgot the spotlight's zoom and shape");
+      return false;
+    }
+    if (redaction->redactionStyle != RedactionStyle::Solid) {
+      error = QStringLiteral("A later capture forgot the redaction style");
+      return false;
+    }
+    if (arrow->arrowStyle != ArrowStyle::Pointy) {
+      error = QStringLiteral("A later capture forgot the arrow style");
+      return false;
+    }
+    remembering.close();
+    application.processEvents();
+  }
+  finishSavingStateMarkers();
+
+  {
+    CaptureEditor forgetful(capture);
+    openEditing(forgetful);
+    placeOneOfEach(forgetful);
+    const Annotation *spotlight =
+        lastOfKind(forgetful, Annotation::Kind::Spotlight);
+    const Annotation *redaction =
+        lastOfKind(forgetful, Annotation::Kind::Redaction);
+    const Annotation *arrow = lastOfKind(forgetful, Annotation::Kind::Arrow);
+    if (!spotlight || !redaction || !arrow ||
+        !qFuzzyCompare(spotlight->magnification, 2.0) ||
+        spotlight->spotlightShape != SpotlightShape::Ellipse ||
+        redaction->redactionStyle != RedactionStyle::Pixelate ||
+        arrow->arrowStyle != ArrowStyle::Standard) {
+      error = QStringLiteral(
+          "An editor that does not remember picked up remembered choices");
+      return false;
+    }
+    forgetful.close();
+    application.processEvents();
+  }
+  return true;
+}
+
 bool runSpotlightWheelSmoke(QApplication &application, QString &error) {
   CaptureData capture;
   capture.monitor.name = QStringLiteral("TEST");
@@ -13285,6 +13432,10 @@ int main(int argc, char **argv) {
   if (!runSpotlightWheelSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 94;
+  }
+  if (!runToolChoicesMemorySmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 131;
   }
   if (!runCutToolSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
