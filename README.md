@@ -498,10 +498,10 @@ dimmed picture with its edge lit. It stays up with two choices beside the
 pointer: **Copy** (or `Ctrl+C`) puts it on the clipboard by itself, and
 **Remove background** takes away everything round it and crops to it, ready
 for a backdrop with `B`, as one undo step. `Esc`, a right-click or a press
-elsewhere puts the subject back, and moving the pointer well away before
-letting go turns the press back into a marquee. When nothing stands out there
-the editor says so by the pointer. Redacted parts stay redacted in what is
-lifted. Without an `omalift` that can lift here (`omalift --check`), a held
+elsewhere puts the subject back. Until it is up, moving the pointer well away
+before letting go turns the press back into a marquee. When nothing stands out
+there the editor says so by the pointer. Redacted parts stay redacted in what
+is lifted. Without an `omalift` that can lift here (`omalift --check`), a held
 press is an ordinary press and the guide shows no Hold entry; the same goes
 for the rest of an editor once a lift has failed.
 

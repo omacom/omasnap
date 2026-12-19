@@ -180,8 +180,9 @@ constexpr int kBackdropDim = 143;
 /// A press held this long without moving lifts the subject under it. Half a
 /// second is past any click and short of a deliberate pause before a drag;
 /// moving more than kLiftStillPx first leaves the press a click or drag.
-/// Once it has lifted (or tried), a hand drifting less than kLiftDriftPx is
-/// still the same press; farther, it was a pause before a drag.
+/// Until a subject is up (while omalift reads, or once it found none), a hand
+/// drifting less than kLiftDriftPx is still the same press; farther, it was a
+/// pause before a drag. A subject that is up ends the press.
 constexpr int kLiftHoldMs = 500;
 constexpr qreal kLiftStillPx = 4.0;
 constexpr qreal kLiftDriftPx = 16.0;
