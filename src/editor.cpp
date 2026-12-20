@@ -4213,7 +4213,7 @@ void CaptureEditor::finish(OutputMode mode) {
   const QString appSlug =
       appFilenameSlug(dominantAppClass(capture_.windows, selection_));
   const auto launcher = processLauncher_;
-  const bool savedPreview = phase_ == Phase::Edit;
+  const bool fromEditor = phase_ == Phase::Edit;
   QFuture<void> pendingClipboardCopy;
   if (mode != OutputMode::Save) {
     pendingClipboardHex_.clear();
@@ -4222,7 +4222,7 @@ void CaptureEditor::finish(OutputMode mode) {
   finishWatcher_.setFuture(QtConcurrent::run([captureCopy, source, log, previous, selection,
                                               annotations, background,
                                               imageShadow, canvasBoundary,
-                                              backdrop, appSlug, mode, launcher, savedPreview,
+                                              backdrop, appSlug, mode, launcher, fromEditor,
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
@@ -4257,7 +4257,7 @@ void CaptureEditor::finish(OutputMode mode) {
           qWarning().noquote() << recoveryError;
       }
     });
-    const bool autosave = mode == OutputMode::CopyAndPreview &&
+    const bool autosave = mode == OutputMode::CopyAndPreview && !fromEditor &&
                           loadOutputConfig(defaultConfigPath()).autosave;
     if (mode == OutputMode::CopyAndPreview && !autosave) {
       pendingClipboardCopy.waitForFinished();
@@ -4297,7 +4297,7 @@ void CaptureEditor::finish(OutputMode mode) {
       }
       // Under --notify, the toast is the completion UI for every saved
       // capture; otherwise a fresh or edited capture keeps its timed preview.
-      const bool preview = (savedPreview || autosave) && !notifySavedCaptures();
+      const bool preview = (fromEditor || autosave) && !notifySavedCaptures();
       if (preview) {
         const QString pin = launchPinnedCapture(
             image, renderedCaptureLogicalSize(captureCopy, image.size()), false,
@@ -4313,7 +4313,7 @@ void CaptureEditor::finish(OutputMode mode) {
                                     : QStringLiteral("Screenshot saved and copied"),
                                 result.saved, log.recentId, launcher);
       }
-      if (savedPreview || autosave) {
+      if (fromEditor || autosave) {
         result.savedPreview = true;
         if (document)
           document->finishSavedPreview(log, result.saved);

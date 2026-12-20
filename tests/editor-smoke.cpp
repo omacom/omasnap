@@ -48,6 +48,7 @@
 #include <QElapsedTimer>
 #include <QEnterEvent>
 #include <QScopeGuard>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
 #include <QFile>
@@ -3032,6 +3033,23 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       }
     }
     const QImage expected = editor.renderCurrentOutput();
+    const bool changeAutosave = !autosave && action == EditorFinishAction::ReturnKey;
+    QSettings settings(defaultConfigPath(), QSettings::IniFormat);
+    const QString autosaveKey = QStringLiteral("output/autosave");
+    const auto restoreEditorAutosave = qScopeGuard([&] {
+      if (changeAutosave) {
+        settings.setValue(autosaveKey, false);
+        settings.sync();
+      }
+    });
+    if (changeAutosave) {
+      settings.setValue(autosaveKey, true);
+      settings.sync();
+      if (settings.status() != QSettings::NoError) {
+        error = QStringLiteral("Could not enable autosave while the editor was open");
+        return false;
+      }
+    }
     if (action == EditorFinishAction::SaveKey) {
       QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
     } else if (action == EditorFinishAction::ReturnKey) {
