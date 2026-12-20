@@ -41,10 +41,9 @@ QString saveAsDirectoryStatePath() {
 }
 
 QString usableSaveAsDirectory(const QString &directory) {
-  const QString trimmed = directory.trimmed();
-  if (trimmed.isEmpty() || !QDir::isAbsolutePath(trimmed))
+  if (directory.isEmpty() || !QDir::isAbsolutePath(directory))
     return {};
-  const QString clean = QDir::cleanPath(trimmed);
+  const QString clean = QDir::cleanPath(directory);
   const QFileInfo info(clean);
   if (!info.exists() || !info.isDir() || !info.isWritable())
     return {};
@@ -61,10 +60,15 @@ QString loadRememberedSaveAsDirectory() {
   QFile file(statePath);
   if (!file.open(QIODevice::ReadOnly))
     return {};
-  const QByteArray raw = file.read(kMaxSaveAsStateBytes + 1);
+  QByteArray raw = file.read(kMaxSaveAsStateBytes + 1);
   if (raw.size() > kMaxSaveAsStateBytes || raw.contains('\0'))
     return {};
-  return QString::fromUtf8(raw).trimmed();
+  if (raw.endsWith('\n')) {
+    raw.chop(1);
+    if (raw.endsWith('\r'))
+      raw.chop(1);
+  }
+  return QString::fromUtf8(raw);
 }
 
 void rememberSaveAsDirectory(const QString &directory) {

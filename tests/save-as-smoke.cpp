@@ -547,7 +547,7 @@ bool runSaveAsSmoke(QString &error) {
             .filePath(QStringLiteral("save-as-directory"));
     QFile recorded(stateFile);
     if (!recorded.open(QIODevice::ReadOnly) ||
-        QString::fromUtf8(recorded.readAll()).trimmed() != customDir) {
+        recorded.readAll() != customDir.toUtf8() + '\n') {
       error = QStringLiteral("Save As did not write its remembered directory state");
       return false;
     }
@@ -616,20 +616,99 @@ bool runSaveAsSmoke(QString &error) {
       return false;
     }
 
-    // Leading/trailing whitespace and newlines in the state file are trimmed.
+    // Folder names with trailing spaces round-trip across captures instead of
+    // resolving to an untrimmed sibling or falling back.
+    const QString siblingDir =
+        QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("project")));
+    const QString trailingSpaceDir =
+        QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("project ")));
+    if (!QDir().mkpath(siblingDir) || !QDir().mkpath(trailingSpaceDir)) {
+      error = QStringLiteral("Could not create trailing-space Save As directory fixtures");
+      return false;
+    }
+    const QString spacedOutput =
+        QDir(trailingSpaceDir).filePath(QStringLiteral("spaced.png"));
     {
-      QFile padded(stateFile);
-      const QByteArray bytes = QByteArray("  ") + secondDir.toUtf8() + " \r\n\n";
-      if (!padded.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
-          padded.write(bytes) != bytes.size()) {
-        error = QStringLiteral("Could not write padded Save As state fixture");
+      CaptureEditor spaced(capture, CaptureEditor::CaptureMode::File);
+      spaced.setSuppressSnapshots(true);
+      preparePreview(spaced);
+      spaced.show();
+      spaced.saveAsToPath(spacedOutput);
+      if (!waitUntil([&] { return !spaced.busy_; }) || spaced.isVisible() ||
+          QImage(spacedOutput).isNull() ||
+          spaced.saveAsDirectory_ != trailingSpaceDir) {
+        error = QStringLiteral("Save As did not persist a directory with a trailing space");
         return false;
       }
     }
-    if (!openedSaveAsDirectory(opened, QStringLiteral("Padded state file")))
+    {
+      QFile recordedSpace(stateFile);
+      if (!recordedSpace.open(QIODevice::ReadOnly) ||
+          recordedSpace.readAll() != trailingSpaceDir.toUtf8() + '\n') {
+        error = QStringLiteral("Save As did not preserve trailing space in state file");
+        return false;
+      }
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Trailing-space Save As")))
+      return false;
+    if (opened != trailingSpaceDir) {
+      error = QStringLiteral("Trailing-space Save As opened '%1' instead of '%2'")
+                  .arg(opened, trailingSpaceDir);
+      return false;
+    }
+
+    // CRLF line endings strip only the newline, preserving trailing spaces.
+    {
+      QFile crlfState(stateFile);
+      const QByteArray bytes = trailingSpaceDir.toUtf8() + "\r\n";
+      if (!crlfState.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          crlfState.write(bytes) != bytes.size()) {
+        error = QStringLiteral("Could not write CRLF trailing-space state fixture");
+        return false;
+      }
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("CRLF trailing-space state file")))
+      return false;
+    if (opened != trailingSpaceDir) {
+      error = QStringLiteral("CRLF trailing-space state file opened '%1' instead of '%2'")
+                  .arg(opened, trailingSpaceDir);
+      return false;
+    }
+
+    // Empty and whitespace-only state files fall back to the default directory.
+    for (const QByteArray &blank : {QByteArray(), QByteArray("\n"), QByteArray("   \n")}) {
+      {
+        QFile blankState(stateFile);
+        if (!blankState.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            blankState.write(blank) != blank.size()) {
+          error = QStringLiteral("Could not write blank Save As state fixture");
+          return false;
+        }
+      }
+      if (!openedSaveAsDirectory(opened, QStringLiteral("Blank state file")))
+        return false;
+      if (opened != defaultDir) {
+        error = QStringLiteral("Blank state file opened '%1' instead of '%2'")
+                    .arg(opened, defaultDir);
+        return false;
+      }
+    }
+
+    // Record secondDir with a CRLF ending, verify it opens, then delete it to
+    // verify fallback to the default directory.
+    {
+      QFile secondState(stateFile);
+      const QByteArray bytes = secondDir.toUtf8() + "\r\n";
+      if (!secondState.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          secondState.write(bytes) != bytes.size()) {
+        error = QStringLiteral("Could not write secondDir Save As state fixture");
+        return false;
+      }
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Second remembered directory")))
       return false;
     if (opened != secondDir) {
-      error = QStringLiteral("Whitespace-padded state file opened %1 instead of %2")
+      error = QStringLiteral("Second remembered state file opened %1 instead of %2")
                   .arg(opened, secondDir);
       return false;
     }
