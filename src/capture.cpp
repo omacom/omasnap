@@ -1870,10 +1870,13 @@ QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
   const QString targetPath = screenshotTargetPath(error, appSlug);
   if (targetPath.isEmpty())
     return {};
-  if (QFile::rename(sourcePath, targetPath))
+  if (QFile::rename(sourcePath, targetPath)) {
+    runScreenshotSavedHook(targetPath);
     return targetPath;
+  }
   if (QFile::copy(sourcePath, targetPath)) {
     QFile::remove(sourcePath);
+    runScreenshotSavedHook(targetPath);
     return targetPath;
   }
   error = QStringLiteral("Could not move screenshot snapshot to: %1")
@@ -1885,8 +1888,10 @@ QString copySnapshotToScreenshots(const QString &sourcePath, QString &error) {
   const QString targetPath = screenshotTargetPath(error, {});
   if (targetPath.isEmpty())
     return {};
-  if (QFile::copy(sourcePath, targetPath))
+  if (QFile::copy(sourcePath, targetPath)) {
+    runScreenshotSavedHook(targetPath);
     return targetPath;
+  }
   error = QStringLiteral("Could not save screenshot to: %1").arg(targetPath);
   return {};
 }
@@ -2879,6 +2884,24 @@ void sendCaptureNotification(
   if (!(launcher ? launcher(program, arguments)
                  : QProcess::startDetached(program, arguments)))
     qWarning("Could not start %s", qPrintable(program));
+}
+
+void runScreenshotSavedHook(
+    const QString &savedPath,
+    const std::function<bool(const QString &, const QStringList &)> &launcher) {
+  if (savedPath.isEmpty())
+    return;
+  const QString path = QDir::cleanPath(QFileInfo(savedPath).absoluteFilePath());
+  const QStringList arguments{QStringLiteral("screenshot-saved"), path};
+  if (launcher) {
+    static_cast<void>(launcher(QStringLiteral("omarchy-hook"), arguments));
+    return;
+  }
+  const QString program =
+      QStandardPaths::findExecutable(QStringLiteral("omarchy-hook"));
+  if (program.isEmpty())
+    return;
+  static_cast<void>(QProcess::startDetached(program, arguments));
 }
 
 void describeFileCapture(CaptureData &capture, QImage image,

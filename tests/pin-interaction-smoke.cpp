@@ -113,6 +113,15 @@ bool runPinRevealSmoke(QString &error) {
       !write(QStringLiteral("wl-paste"),
              "#!/bin/sh\n/bin/cat \"${0%/*}/clipboard\"\n", true) ||
       !write(QStringLiteral("hyprctl"), "#!/bin/sh\nexit 1\n", true) ||
+      !write(QStringLiteral("omarchy-hook"),
+             "#!/bin/sh\n"
+             "dir=\"${0%/*}/hook-calls\"\n"
+             "/bin/mkdir -p \"$dir\"\n"
+             "tmp=\"$dir/.tmp-$$\"\n"
+             "printf '%s\\0' \"$@\" > \"$tmp\"\n"
+             "n=0\n"
+             "while ! /bin/ln \"$tmp\" \"$dir/call-$$-$n\" 2>/dev/null; do n=$((n + 1)); done\n"
+             "/bin/rm -f \"$tmp\"\n", true) ||
       !write(QStringLiteral("default-app"), "org.example.ChosenBrowser.desktop\n") ||
       !write(QStringLiteral("bus-ok"), "")) {
     error = QStringLiteral("Could not isolate the reveal commands");
@@ -122,6 +131,29 @@ bool runPinRevealSmoke(QString &error) {
   qputenv("XDG_RUNTIME_DIR", files.path().toUtf8());
   const QString screenshots = files.filePath(QStringLiteral("shots # ' ü"));
   qputenv("OMASNAP_SCREENSHOT_DIR", screenshots.toUtf8());
+  const QString hookCallsDir = files.filePath(QStringLiteral("hook-calls"));
+  const auto hookCalls = [&] {
+    QVector<QStringList> calls;
+    for (const QFileInfo &entry : QDir(hookCallsDir).entryInfoList(
+             {QStringLiteral("call-*")}, QDir::Files, QDir::Name)) {
+      QFile file(entry.absoluteFilePath());
+      if (!file.open(QIODevice::ReadOnly))
+        continue;
+      QByteArray raw = file.readAll();
+      if (raw.endsWith('\0'))
+        raw.chop(1);
+      QStringList args;
+      for (const QByteArray &part : raw.split('\0'))
+        args.push_back(QString::fromUtf8(part));
+      calls.push_back(std::move(args));
+    }
+    return calls;
+  };
+  const auto clearHookCalls = [&] {
+    for (const QFileInfo &entry :
+         QDir(hookCallsDir).entryInfoList({QStringLiteral("call-*")}, QDir::Files))
+      QFile::remove(entry.absoluteFilePath());
+  };
   const auto drain = [] {
     for (int pass = 0; pass < 3; ++pass) {
       pinPool().waitForDone();
@@ -149,6 +181,11 @@ bool runPinRevealSmoke(QString &error) {
       error = QStringLiteral("Copy from a thumbnail lost full-resolution screenshot pixels");
       return false;
     }
+    QTest::qWait(60);
+    if (!hookCalls().isEmpty()) {
+      error = QStringLiteral("Copying a pin image unexpectedly ran omarchy-hook");
+      return false;
+    }
     QTest::mouseClick(&pin, Qt::LeftButton, Qt::NoModifier, folder);
     drain();
     const QStringList exports = QDir(screenshots).entryList({QStringLiteral("*.png")}, QDir::Files);
@@ -157,6 +194,16 @@ bool runPinRevealSmoke(QString &error) {
       return false;
     }
     saved = QDir(screenshots).filePath(exports.constFirst());
+    if (!QTest::qWaitFor([&] { return !hookCalls().isEmpty(); }, 3000)) {
+      error = QStringLiteral("Revealing a temporary preview did not run omarchy-hook");
+      return false;
+    }
+    QTest::qWait(60);
+    if (hookCalls() != QVector<QStringList>{{QStringLiteral("screenshot-saved"), saved}}) {
+      error = QStringLiteral("Revealing a temporary preview passed wrong args to omarchy-hook");
+      return false;
+    }
+    clearHookCalls();
     const QString uri = QUrl::fromLocalFile(saved).toString(QUrl::FullyEncoded);
     const QByteArray expected = QStringList{
         QStringLiteral("--user"), QStringLiteral("--timeout=3s"), QStringLiteral("--"),
@@ -290,6 +337,11 @@ bool runPinRevealSmoke(QString &error) {
     error = QStringLiteral("An existing file or retained export was copied unnecessarily");
     return false;
   }
+  QTest::qWait(60);
+  if (!hookCalls().isEmpty()) {
+    error = QStringLiteral("Reusing an already-saved preview path ran omarchy-hook again");
+    return false;
+  }
   // Returned edits use their rendered preview, with a fresh saved copy.
   const QString edited = pinnedSnapshotPath(2) + QStringLiteral(".preview.png");
   image.fill(Qt::magenta);
@@ -301,6 +353,16 @@ bool runPinRevealSmoke(QString &error) {
     error = QStringLiteral("Revealing returned edits lost the rendered image");
     return false;
   }
+  if (!QTest::qWaitFor([&] { return !hookCalls().isEmpty(); }, 3000)) {
+    error = QStringLiteral("Saving returned pin edits did not run omarchy-hook");
+    return false;
+  }
+  QTest::qWait(60);
+  if (hookCalls() != QVector<QStringList>{{QStringLiteral("screenshot-saved"), editedCopy}}) {
+    error = QStringLiteral("Saving returned pin edits passed wrong args to omarchy-hook");
+    return false;
+  }
+  clearHookCalls();
   if (!QFile::remove(files.filePath(QStringLiteral("xdg-open"))))
     return false;
   QString launchError;
@@ -312,6 +374,11 @@ bool runPinRevealSmoke(QString &error) {
   if (!sharedPinPath(files.filePath(QStringLiteral("missing.png")), {}, missingError).isEmpty() ||
       missingError.isEmpty()) {
     error = QStringLiteral("A missing screenshot produced a shareable path");
+    return false;
+  }
+  QTest::qWait(60);
+  if (!hookCalls().isEmpty()) {
+    error = QStringLiteral("Missing screenshot path unexpectedly ran omarchy-hook");
     return false;
   }
   return true;
