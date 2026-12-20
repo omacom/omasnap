@@ -249,6 +249,11 @@ private:
     OperationLog log;
     QString error;
   };
+  struct SaveAsResult {
+    bool saved = false;
+    QString directory;
+    QString error;
+  };
 
   struct EditState {
     QVector<Annotation> annotations;
@@ -994,7 +999,7 @@ private:
   quint64 saveAsRequest_ = 0;
   QPointer<QFileDialog> saveAsDialog_;
   QString saveAsDirectory_;
-  QFuture<QString> saveAsFuture_;
+  QFuture<SaveAsResult> saveAsFuture_;
   QFuture<QString> dismissFuture_;
   QFutureWatcher<void> clipboardCopyWatcher_;
   bool clipboardCopyBusy_ = false;

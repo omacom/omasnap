@@ -22,10 +22,15 @@
 #include <QWidget>
 #include <QWindow>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
+#include <QFileDevice>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QIODevice>
 #include <QPlainTextEdit>
 #include <QLineEdit>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QThread>
@@ -35,6 +40,7 @@
 #include <QtTest/qtestkeyboard.h>
 
 #include <memory>
+#include <unistd.h>
 
 namespace {
 template <typename Predicate> bool waitUntil(Predicate ready) {
@@ -70,6 +76,14 @@ bool runSaveAsSmoke(QString &error) {
       qputenv("OMASNAP_RECENT_DIR", previousRecents);
   });
   qputenv("OMASNAP_RECENT_DIR", directory.filePath(QStringLiteral("recent")).toUtf8());
+  const QByteArray previousStateHome = qgetenv("XDG_STATE_HOME");
+  const auto restoreStateHome = qScopeGuard([&] {
+    if (previousStateHome.isNull())
+      qunsetenv("XDG_STATE_HOME");
+    else
+      qputenv("XDG_STATE_HOME", previousStateHome);
+  });
+  qputenv("XDG_STATE_HOME", directory.filePath(QStringLiteral("state")).toUtf8());
   const QString target = directory.filePath(QStringLiteral("chosen.png"));
   QImage original(100, 80, QImage::Format_ARGB32);
   original.fill(Qt::red);
@@ -280,6 +294,7 @@ bool runSaveAsSmoke(QString &error) {
     editor.saveAsToPath(directory.filePath(QStringLiteral("missing/file.png")));
     if (!waitUntil([&] { return !editor.busy_; }) || !editor.isVisible() ||
         editor.operationIndex() != savedIndex ||
+        editor.saveAsDirectory_ != directory.path() ||
         !editor.statusForTest().contains(QStringLiteral("Could not"))) {
       error = QStringLiteral("Failed Save As changed or closed the editor");
       return false;
@@ -436,6 +451,295 @@ bool runSaveAsSmoke(QString &error) {
     if (QImage(output).isNull()) {
       error = QStringLiteral("Destroying editor interrupted accepted Save As output");
       return false;
+    }
+  }
+  // Remember the last Save As folder across separate editor instances without
+  // affecting regular Save, falling back to the default directory when the
+  // remembered folder is removed or unwritable.
+  {
+    const QTemporaryDir persistenceRoot;
+    if (!persistenceRoot.isValid()) {
+      error = QStringLiteral("Could not create Save As persistence test directory");
+      return false;
+    }
+    const QString stateHome = persistenceRoot.filePath(QStringLiteral("state"));
+    const QString defaultDir =
+        QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("default-screenshots")));
+    const QString customDir =
+        QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("custom-one")));
+    const QString secondDir =
+        QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("custom-two")));
+    if (!QDir().mkpath(defaultDir) || !QDir().mkpath(customDir) ||
+        !QDir().mkpath(secondDir)) {
+      error = QStringLiteral("Could not create Save As persistence fixture directories");
+      return false;
+    }
+    const QByteArray savedStateHome = qgetenv("XDG_STATE_HOME");
+    const auto restoreNestedState = qScopeGuard([&] {
+      if (savedStateHome.isNull())
+        qunsetenv("XDG_STATE_HOME");
+      else
+        qputenv("XDG_STATE_HOME", savedStateHome);
+    });
+    qputenv("XDG_STATE_HOME", stateHome.toUtf8());
+
+    const QByteArray previousScreenshotDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+    const auto restoreScreenshotDir = qScopeGuard([&] {
+      if (previousScreenshotDir.isNull())
+        qunsetenv("OMASNAP_SCREENSHOT_DIR");
+      else
+        qputenv("OMASNAP_SCREENSHOT_DIR", previousScreenshotDir);
+    });
+    qputenv("OMASNAP_SCREENSHOT_DIR", defaultDir.toUtf8());
+
+    const auto openedSaveAsDirectory = [&](QString &openedDir,
+                                           const QString &context) -> bool {
+      CaptureEditor probe(capture, CaptureEditor::CaptureMode::File);
+      probe.setSuppressSnapshots(true);
+      probe.resize(800, 600);
+      probe.show();
+      QCoreApplication::processEvents();
+      QTest::keyClick(&probe, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+      QFileDialog *dialog = nullptr;
+      if (!waitUntil([&] {
+            dialog = saveDialog();
+            return dialog != nullptr;
+          })) {
+        error = QStringLiteral("%1: Ctrl+Shift+S did not open Save As").arg(context);
+        return false;
+      }
+      openedDir = QDir::cleanPath(dialog->directory().absolutePath());
+      dialog->reject();
+      if (!waitUntil([&] { return !probe.busy_ && saveDialog() == nullptr; })) {
+        error = QStringLiteral("%1: Save As chooser did not close cleanly").arg(context);
+        return false;
+      }
+      probe.close();
+      QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+      return true;
+    };
+
+    QString opened;
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Initial Save As")))
+      return false;
+    if (opened != defaultDir) {
+      error = QStringLiteral("Initial Save As opened %1 instead of default %2")
+                  .arg(opened, defaultDir);
+      return false;
+    }
+
+    const QString firstOutput = QDir(customDir).filePath(QStringLiteral("first.png"));
+    {
+      CaptureEditor first(capture, CaptureEditor::CaptureMode::File);
+      first.setSuppressSnapshots(true);
+      preparePreview(first);
+      first.show();
+      first.saveAsToPath(firstOutput);
+      if (!waitUntil([&] { return !first.busy_; }) || first.isVisible() ||
+          QImage(firstOutput).isNull() || first.saveAsDirectory_ != customDir) {
+        error = QStringLiteral("Save As did not persist its first custom export");
+        return false;
+      }
+    }
+
+    const QString stateFile =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("save-as-directory"));
+    QFile recorded(stateFile);
+    if (!recorded.open(QIODevice::ReadOnly) ||
+        QString::fromUtf8(recorded.readAll()).trimmed() != customDir) {
+      error = QStringLiteral("Save As did not write its remembered directory state");
+      return false;
+    }
+    recorded.close();
+
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Remembered Save As")))
+      return false;
+    if (opened != customDir) {
+      error = QStringLiteral("Next CaptureEditor Save As opened %1 instead of %2")
+                  .arg(opened, customDir);
+      return false;
+    }
+
+    // A failed Save As must not replace the remembered folder.
+    {
+      CaptureEditor failed(capture, CaptureEditor::CaptureMode::File);
+      failed.setSuppressSnapshots(true);
+      preparePreview(failed);
+      failed.show();
+      failed.saveAsToPath(persistenceRoot.filePath(QStringLiteral("missing/fail.png")));
+      if (!waitUntil([&] { return !failed.busy_; }) || !failed.isVisible()) {
+        error = QStringLiteral("Failed Save As did not remain open");
+        return false;
+      }
+      failed.close();
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("After failed Save As")))
+      return false;
+    if (opened != customDir) {
+      error = QStringLiteral("Failed Save As overwrote remembered directory: %1")
+                  .arg(opened);
+      return false;
+    }
+
+    // Regular Save (Ctrl+S) still writes to OMASNAP_SCREENSHOT_DIR and does not
+    // overwrite or reset the remembered Save As folder.
+    {
+      CaptureEditor regular(capture, CaptureEditor::CaptureMode::File);
+      regular.setSuppressSnapshots(true);
+      preparePreview(regular);
+      regular.resize(800, 600);
+      regular.show();
+      QCoreApplication::processEvents();
+      QTest::keyClick(&regular, Qt::Key_S, Qt::ControlModifier);
+      regular.waitForExport();
+      if (regular.isVisible()) {
+        error = QStringLiteral("Regular Ctrl+S did not complete and close");
+        return false;
+      }
+    }
+    const QStringList defaultFiles =
+        QDir(defaultDir).entryList({QStringLiteral("*.png")}, QDir::Files);
+    const QStringList customFiles =
+        QDir(customDir).entryList({QStringLiteral("*.png")}, QDir::Files);
+    if (defaultFiles.size() != 1 || customFiles != QStringList{QStringLiteral("first.png")}) {
+      error = QStringLiteral("Save As affected regular Save directory: default=%1 custom=%2")
+                  .arg(defaultFiles.size())
+                  .arg(customFiles.size());
+      return false;
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("After regular Save")))
+      return false;
+    if (opened != customDir) {
+      error = QStringLiteral("Regular Save changed remembered Save As directory to %1")
+                  .arg(opened);
+      return false;
+    }
+
+    // Leading/trailing whitespace and newlines in the state file are trimmed.
+    {
+      QFile padded(stateFile);
+      const QByteArray bytes = QByteArray("  ") + secondDir.toUtf8() + " \r\n\n";
+      if (!padded.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          padded.write(bytes) != bytes.size()) {
+        error = QStringLiteral("Could not write padded Save As state fixture");
+        return false;
+      }
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Padded state file")))
+      return false;
+    if (opened != secondDir) {
+      error = QStringLiteral("Whitespace-padded state file opened %1 instead of %2")
+                  .arg(opened, secondDir);
+      return false;
+    }
+
+    // Deleting the remembered folder falls back to the default directory.
+    if (!QDir(secondDir).removeRecursively()) {
+      error = QStringLiteral("Could not remove remembered Save As directory fixture");
+      return false;
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Removed directory fallback")))
+      return false;
+    if (opened != defaultDir) {
+      error = QStringLiteral("Removed remembered directory opened %1 instead of %2")
+                  .arg(opened, defaultDir);
+      return false;
+    }
+
+    // A regular file recorded in state also falls back to the default directory.
+    const QString notADir = persistenceRoot.filePath(QStringLiteral("not-a-dir"));
+    {
+      QFile plainFile(notADir);
+      if (!plainFile.open(QIODevice::WriteOnly) || plainFile.write("x") != 1) {
+        error = QStringLiteral("Could not create non-directory fixture");
+        return false;
+      }
+      QFile stateWriter(stateFile);
+      const QByteArray bytes = notADir.toUtf8() + '\n';
+      if (!stateWriter.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+          stateWriter.write(bytes) != bytes.size()) {
+        error = QStringLiteral("Could not write non-directory state fixture");
+        return false;
+      }
+    }
+    if (!openedSaveAsDirectory(opened, QStringLiteral("Non-directory fallback")))
+      return false;
+    if (opened != defaultDir) {
+      error = QStringLiteral("Non-directory state path opened %1 instead of %2")
+                  .arg(opened, defaultDir);
+      return false;
+    }
+
+    if (::geteuid() != 0) {
+      // An unwritable remembered directory falls back to the default directory.
+      const QString lockedDir =
+          QDir::cleanPath(persistenceRoot.filePath(QStringLiteral("locked")));
+      if (!QDir().mkpath(lockedDir)) {
+        error = QStringLiteral("Could not create locked directory fixture");
+        return false;
+      }
+      const auto restoreLockedDir = qScopeGuard([&] {
+        static_cast<void>(QFile::setPermissions(
+            lockedDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                           QFileDevice::ExeOwner));
+      });
+      {
+        CaptureEditor lockedEditor(capture, CaptureEditor::CaptureMode::File);
+        lockedEditor.setSuppressSnapshots(true);
+        preparePreview(lockedEditor);
+        lockedEditor.show();
+        const QString lockedOutput =
+            QDir(lockedDir).filePath(QStringLiteral("before-lock.png"));
+        lockedEditor.saveAsToPath(lockedOutput);
+        if (!waitUntil([&] { return !lockedEditor.busy_; }) ||
+            lockedEditor.isVisible() || QImage(lockedOutput).isNull()) {
+          error = QStringLiteral("Could not save to locked directory fixture before chmod");
+          return false;
+        }
+      }
+      if (!QFile::setPermissions(lockedDir,
+                                 QFileDevice::ReadOwner | QFileDevice::ExeOwner)) {
+        error = QStringLiteral("Could not make remembered directory read-only");
+        return false;
+      }
+      if (!openedSaveAsDirectory(opened, QStringLiteral("Unwritable directory fallback")))
+        return false;
+      if (opened != defaultDir) {
+        error = QStringLiteral("Unwritable remembered directory opened %1 instead of %2")
+                    .arg(opened, defaultDir);
+        return false;
+      }
+
+      // A read-only state directory must not break Save As.
+      const QString readOnlyState =
+          persistenceRoot.filePath(QStringLiteral("read-only-state"));
+      if (!QDir().mkpath(readOnlyState) ||
+          !QFile::setPermissions(readOnlyState,
+                                 QFileDevice::ReadOwner | QFileDevice::ExeOwner)) {
+        error = QStringLiteral("Could not create read-only state directory fixture");
+        return false;
+      }
+      const auto restoreReadOnlyState = qScopeGuard([&] {
+        static_cast<void>(QFile::setPermissions(
+            readOnlyState, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                               QFileDevice::ExeOwner));
+        qputenv("XDG_STATE_HOME", stateHome.toUtf8());
+      });
+      qputenv("XDG_STATE_HOME", readOnlyState.toUtf8());
+      const QString readOnlyOutput =
+          QDir(customDir).filePath(QStringLiteral("read-only-state.png"));
+      CaptureEditor readOnlyEditor(capture, CaptureEditor::CaptureMode::File);
+      readOnlyEditor.setSuppressSnapshots(true);
+      preparePreview(readOnlyEditor);
+      readOnlyEditor.show();
+      readOnlyEditor.saveAsToPath(readOnlyOutput);
+      if (!waitUntil([&] { return !readOnlyEditor.busy_; }) ||
+          readOnlyEditor.isVisible() || QImage(readOnlyOutput).isNull() ||
+          readOnlyEditor.saveAsDirectory_ != customDir) {
+        error = QStringLiteral("Read-only state directory caused Save As to fail");
+        return false;
+      }
     }
   }
   return true;

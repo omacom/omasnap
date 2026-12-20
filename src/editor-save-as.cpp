@@ -9,13 +9,17 @@
 #include <LayerShellQt/Window>
 #include <QDialog>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QGuiApplication>
+#include <QIODevice>
 #include <QObject>
 #include <QProcess>
 #include <QPromise>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <QString>
 #include <QTimer>
 #include <Qt>
@@ -23,7 +27,80 @@
 #include <QtLogging>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <unistd.h>
+
 namespace {
+constexpr qint64 kMaxSaveAsStateBytes = 16 * 1024;
+
+QString saveAsDirectoryStatePath() {
+  const QString state =
+      QStandardPaths::writableLocation(QStandardPaths::StateLocation);
+  return state.isEmpty()
+             ? QString()
+             : QDir(state).filePath(QStringLiteral("save-as-directory"));
+}
+
+QString usableSaveAsDirectory(const QString &directory) {
+  const QString trimmed = directory.trimmed();
+  if (trimmed.isEmpty() || !QDir::isAbsolutePath(trimmed))
+    return {};
+  const QString clean = QDir::cleanPath(trimmed);
+  const QFileInfo info(clean);
+  if (!info.exists() || !info.isDir() || !info.isWritable())
+    return {};
+  const QByteArray encoded = QFile::encodeName(clean);
+  if (::access(encoded.constData(), W_OK | X_OK) != 0)
+    return {};
+  return clean;
+}
+
+QString loadRememberedSaveAsDirectory() {
+  const QString statePath = saveAsDirectoryStatePath();
+  if (statePath.isEmpty())
+    return {};
+  QFile file(statePath);
+  if (!file.open(QIODevice::ReadOnly))
+    return {};
+  const QByteArray raw = file.read(kMaxSaveAsStateBytes + 1);
+  if (raw.size() > kMaxSaveAsStateBytes || raw.contains('\0'))
+    return {};
+  return QString::fromUtf8(raw).trimmed();
+}
+
+void rememberSaveAsDirectory(const QString &directory) {
+  const QString clean = QDir::cleanPath(directory);
+  if (clean.isEmpty() || !QDir::isAbsolutePath(clean))
+    return;
+  const QString statePath = saveAsDirectoryStatePath();
+  if (statePath.isEmpty())
+    return;
+  const QString stateDirectory = QFileInfo(statePath).path();
+  if (!QDir().mkpath(stateDirectory)) {
+    qWarning("Could not create Save As state directory: %s",
+             qPrintable(stateDirectory));
+    return;
+  }
+  QSaveFile file(statePath);
+  file.setDirectWriteFallback(false);
+  const QByteArray payload = clean.toUtf8() + '\n';
+  if (!file.open(QIODevice::WriteOnly) ||
+      !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+    qWarning("Could not remember Save As directory: %s",
+             qPrintable(file.errorString()));
+    return;
+  }
+  if (file.write(payload) != payload.size()) {
+    file.cancelWriting();
+    qWarning("Could not remember Save As directory: %s",
+             qPrintable(file.errorString()));
+    return;
+  }
+  if (!file.commit()) {
+    qWarning("Could not remember Save As directory: %s",
+             qPrintable(file.errorString()));
+  }
+}
+
 void prepareSaveAsWindow() {
   // The overlay has no xdg-shell parent for its chooser. Without a rule,
   // Hyprland tiles the independent dialog and rearranges the user's windows.
@@ -84,9 +161,12 @@ void CaptureEditor::saveAs() {
     if (wayland)
       prepareSaveAsWindow();
     const QString suggested = suggestedScreenshotPath(appSlug);
-    return directory.isEmpty()
+    QString targetDirectory = usableSaveAsDirectory(directory);
+    if (targetDirectory.isEmpty())
+      targetDirectory = usableSaveAsDirectory(loadRememberedSaveAsDirectory());
+    return targetDirectory.isEmpty()
                ? suggested
-               : QDir(directory).filePath(QFileInfo(suggested).fileName());
+               : QDir(targetDirectory).filePath(QFileInfo(suggested).fileName());
   }));
 }
 
@@ -174,35 +254,38 @@ void CaptureEditor::saveAsToPath(const QString &path) {
   saveAsActive_ = true;
   const quint64 request = saveAsRequest_;
   setStatus(QStringLiteral("Saving screenshot…"));
-  auto *watcher = new QFutureWatcher<QString>(this);
-  connect(watcher, &QFutureWatcher<QString>::resultReadyAt, this,
+  auto *watcher = new QFutureWatcher<SaveAsResult>(this);
+  connect(watcher, &QFutureWatcher<SaveAsResult>::resultReadyAt, this,
           [this, watcher, request] {
-    const QString error = watcher->result();
+    const SaveAsResult result = watcher->result();
     watcher->deleteLater();
     if (request != saveAsRequest_)
       return;
     saveAsActive_ = false;
     busy_ = false;
-    if (!error.isEmpty()) {
-      setStatus(error);
+    if (result.saved)
+      saveAsDirectory_ = result.directory;
+    if (!result.error.isEmpty()) {
+      setStatus(result.error);
       return;
     }
     close();
   });
-  saveAsDirectory_ = QFileInfo(path).absolutePath();
   saveAsFuture_ = QtConcurrent::run(
       [capture = capture_, selection = selection_, annotations = annotations_,
        background = backgroundStyle_, shadow = imageShadow_,
        boundary = canvasBoundaryMode_, backdrop = customBackdrop_,
        source = pristineSource_, log = currentOperationLog(),
        previous = editingRecent_, document = pinDocument_,
-       launcher = processLauncher_, path](QPromise<QString> &completion) {
+       launcher = processLauncher_, path](QPromise<SaveAsResult> &completion) {
     RecentSnapWriter recent(log.recentId);
     const QImage image = renderCapture(capture, selection, annotations,
                                        background, shadow, boundary, backdrop);
-    QString error;
-    const bool saved = savePngFile(image, path, error);
-    if (saved) {
+    SaveAsResult result;
+    result.saved = savePngFile(image, path, result.error);
+    if (result.saved) {
+      result.directory = QFileInfo(path).absolutePath();
+      rememberSaveAsDirectory(result.directory);
       // Without --notify, the saved file keeps its timed preview.
       bool announced = true;
       if (notifySavedCaptures()) {
@@ -210,11 +293,11 @@ void CaptureEditor::saveAsToPath(const QString &path) {
                                 log.recentId, launcher);
       } else if (launchPinnedCapture(
                      image, renderedCaptureLogicalSize(capture, image.size()), false,
-                     PinLifetime::Timed, error, launcher, log.recentId, path)
+                     PinLifetime::Timed, result.error, launcher, log.recentId, path)
                      .isEmpty()) {
         announced = false;
-        error = QStringLiteral("Saved to %1, but could not show its preview: %2")
-                    .arg(path, error);
+        result.error = QStringLiteral("Saved to %1, but could not show its preview: %2")
+                           .arg(path, result.error);
       }
       if (announced && document)
         document->finishSavedPreview(log, path);
@@ -223,8 +306,8 @@ void CaptureEditor::saveAsToPath(const QString &path) {
     // log afterward, just as other completed captures do. Skip retention when
     // writing the file failed so an earlier recent entry is not evicted while
     // the editor stays open for retry.
-    completion.addResult(error);
-    if (!saved)
+    completion.addResult(result);
+    if (!result.saved)
       return;
     QString recentError;
     if (!recent.record(source, log, image, recentError,
