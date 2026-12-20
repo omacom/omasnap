@@ -464,8 +464,9 @@ int main(int argc, char **argv) {
     // The guide band's height depends on how wide the card may be, so
     // measure it at the width this window will have.
     const int legendHeight =
-        hotkeyLegendAnchoredSize(editorHotkeyEntries(),
-                                 std::max(392, hugged.width() + 100))
+        hotkeyLegendAnchoredSize(
+            editorHotkeyEntries(loadOutputConfig(defaultConfigPath()).autosave),
+            std::max(392, hugged.width() + 100))
             .height();
     const QSize naturalSize =
         editorWindowSize(hugged, targetScreen->availableGeometry().size(),

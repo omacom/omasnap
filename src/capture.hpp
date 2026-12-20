@@ -150,6 +150,9 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// Set on a returned pin document once its replacement preview has launched,
+  /// including copy-only previews when [output] autosave = false.
+  bool previewReplaced = false;
 
   bool operator==(const OperationLog &) const = default;
 };

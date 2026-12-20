@@ -15,6 +15,9 @@ public:
   void setEntries(const QVector<QPair<QString, QString>> &entries);
   void setExpanded(bool expanded);
   [[nodiscard]] bool expanded() const { return expanded_; }
+  [[nodiscard]] const QVector<QPair<QString, QString>> &entriesForTest() const {
+    return entries_;
+  }
 
 protected:
   bool eventFilter(QObject *watched, QEvent *event) override;

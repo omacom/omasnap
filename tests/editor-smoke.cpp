@@ -2950,24 +2950,49 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     }
   }
 
-  // Explicit editor Save and Copy + Save close into an unpinned preview that
-  // points Reveal at the saved PNG. Only Copy + Save changes the clipboard.
-  for (const auto key : {Qt::Key_S, Qt::Key_Return}) {
+  // Editor primary finish (Enter / Return / accent toolbar button) follows
+  // [output] autosave: with autosave = true it copies and saves; with
+  // autosave = false it copies with a timed preview and writes no PNG to disk.
+  // Explicit Ctrl+S always saves to disk regardless of autosave.
+  enum class EditorFinishAction { SaveKey, ReturnKey, EnterKey, ToolbarPrimary };
+  for (const EditorFinishAction action :
+       {EditorFinishAction::SaveKey, EditorFinishAction::ReturnKey,
+        EditorFinishAction::EnterKey, EditorFinishAction::ToolbarPrimary}) {
     const QTemporaryDir savedDirectory;
+    if (!savedDirectory.isValid())
+      return false;
     const QByteArray oldOutputDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
     const auto restoreOutput = qScopeGuard([&] {
       oldOutputDir.isNull() ? qunsetenv("OMASNAP_SCREENSHOT_DIR")
                            : qputenv("OMASNAP_SCREENSHOT_DIR", oldOutputDir);
     });
     qputenv("OMASNAP_SCREENSHOT_DIR", savedDirectory.path().toUtf8());
-    const QImage previousClipboard(clipboard);
+    QImage previousClipboard(3, 2, QImage::Format_ARGB32_Premultiplied);
+    previousClipboard.fill(Qt::yellow);
+    if (!previousClipboard.save(clipboard))
+      return false;
     QString preview;
     const auto cleanup = qScopeGuard([&] {
       if (!preview.isEmpty()) {
         const PinSnapshotFile owned(preview);
       }
     });
-    CaptureEditor editor(capture, Mode::File);
+    const bool freshRegion = action == EditorFinishAction::ToolbarPrimary;
+    const bool fromPin = action == EditorFinishAction::EnterKey;
+    std::shared_ptr<PinSnapshotFile> originatingPin;
+    if (fromPin) {
+      const QString sourcePath = pinnedSnapshotPath(1);
+      if (!savePinnedSnapshot(capture.source, sourcePath, capture.previewSize,
+                              error))
+        return false;
+      originatingPin = std::make_shared<PinSnapshotFile>(sourcePath);
+      if (!originatingPin->isLocked())
+        return false;
+    }
+    CaptureEditor editor(capture, freshRegion ? Mode::Region : Mode::File,
+                         QuickOutputMode::None);
+    if (originatingPin)
+      editor.setPinDocument(originatingPin);
     bool launchedOnWorker = false;
     editor.setProcessLauncherForTest([&](const QString &, const QStringList &args) {
       launchedOnWorker = QThread::currentThread() != qApp->thread();
@@ -2976,20 +3001,84 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       preview = args.last();
       return true;
     });
+    editor.resize(800, 600);
     editor.show();
+    if (freshRegion) {
+      QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, {100, 100});
+      QTest::mouseMove(&editor, {400, 300});
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, {400, 300});
+      if (!editor.editingForTest()) {
+        error = QStringLiteral("Fresh region capture did not enter editor");
+        return false;
+      }
+    }
+    if (action == EditorFinishAction::ReturnKey) {
+      const QString expectedTooltip =
+          autosave ? QStringLiteral("Copy and save · Enter")
+                   : QStringLiteral("Copy · Enter");
+      const QPair<QString, QString> expectedEntry{
+          QStringLiteral("Enter"),
+          autosave ? QStringLiteral("Copy + save") : QStringLiteral("Copy")};
+      static_cast<void>(editor.grab());
+      auto *guide = editor.findChild<ShortcutGuide *>();
+      if (editor.toolbarButtonTooltipForTest(QStringLiteral("both")) !=
+              expectedTooltip ||
+          !editorHotkeyEntries(autosave).contains(expectedEntry) || !guide ||
+          !guide->entriesForTest().contains(expectedEntry)) {
+        error = QStringLiteral(
+            "Editor toolbar tooltip or shortcuts card did not match autosave=%1")
+                    .arg(autosave);
+        return false;
+      }
+    }
     const QImage expected = editor.renderCurrentOutput();
-    QTest::keyClick(&editor, key, key == Qt::Key_S ? Qt::ControlModifier : Qt::NoModifier);
+    if (action == EditorFinishAction::SaveKey) {
+      QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
+    } else if (action == EditorFinishAction::ReturnKey) {
+      QTest::keyClick(&editor, Qt::Key_Return);
+    } else if (action == EditorFinishAction::EnterKey) {
+      QTest::keyClick(&editor, Qt::Key_Enter);
+    } else {
+      const QPoint button =
+          editor.toolbarButtonCenterForTest(QStringLiteral("both"));
+      if (button.x() < 0) {
+        error = QStringLiteral("Primary finish toolbar button not found");
+        return false;
+      }
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, button);
+    }
     editor.waitForExport();
     OperationLog metadata;
-    const QImage expectedClipboard = key == Qt::Key_S ? previousClipboard : expected;
+    const bool expectSave = action == EditorFinishAction::SaveKey || autosave;
+    const QStringList savedFiles =
+        QDir(savedDirectory.path()).entryList({QStringLiteral("*.png")}, QDir::Files);
+    const QImage expectedClipboard =
+        action == EditorFinishAction::SaveKey ? previousClipboard : expected;
     if (editor.isVisible() || !launchedOnWorker || preview.isEmpty() ||
         !loadOperationLog(operationLogPath(preview), metadata, error) ||
-        QFileInfo(metadata.savedPath).absolutePath() != savedDirectory.path() ||
-        QImage(metadata.savedPath).convertToFormat(expected.format()) != expected ||
+        savedFiles.size() != (expectSave ? 1 : 0) ||
+        metadata.savedPath.isEmpty() == expectSave ||
+        (expectSave &&
+         (QFileInfo(metadata.savedPath).absolutePath() != savedDirectory.path() ||
+          QImage(metadata.savedPath).convertToFormat(expected.format()) != expected)) ||
         QImage(preview).convertToFormat(expected.format()) != expected ||
         QImage(clipboard).convertToFormat(expectedClipboard.format()) != expectedClipboard) {
-      error = QStringLiteral("Saving from the editor did not return the correct unpinned preview");
+      error = QStringLiteral("Editor output action %1 did not match autosave=%2")
+                  .arg(static_cast<int>(action))
+                  .arg(autosave);
       return false;
+    }
+    if (originatingPin) {
+      OperationLog retired;
+      if (!loadOperationLog(operationLogPath(originatingPin->path()), retired,
+                            error) ||
+          !retired.previewReplaced ||
+          retired.savedPath.isEmpty() == expectSave) {
+        error = QStringLiteral(
+            "Editor finish did not retire the originating pin document for autosave=%1")
+                    .arg(autosave);
+        return false;
+      }
     }
   }
 
@@ -8466,7 +8555,9 @@ bool runWindowedPaletteAnchorCheck(QApplication &application, QString &error) {
 
   const qreal toolbarY =
       14 +
-      hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
+      hotkeyLegendAnchoredSize(
+          editorHotkeyEntries(loadOutputConfig(defaultConfigPath()).autosave),
+          editor.width() - 28.0)
           .height() +
       42;
   const QRectF palette = editor.colorPaletteRectForTest();
@@ -8610,7 +8701,9 @@ bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
 
   const int bandTop =
       14 +
-      hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
+      hotkeyLegendAnchoredSize(
+          editorHotkeyEntries(loadOutputConfig(defaultConfigPath()).autosave),
+          editor.width() - 28.0)
           .height() +
       42 + 36;
   const int bandBottom = editor.height() - 64;
