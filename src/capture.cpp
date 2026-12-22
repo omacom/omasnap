@@ -2883,6 +2883,10 @@ void sendCaptureNotification(
 
 void describeFileCapture(CaptureData &capture, QImage image,
                          const OperationLog &log) {
+  // Qt treats a file named `photo@2x.jpg` as a 2x asset and sets the image's
+  // device pixel ratio from that suffix. An opened picture is a pixel buffer,
+  // not a screen asset, so keep the ratio at 1 and use the file's pixels.
+  image.setDevicePixelRatio(1.0);
   capture = CaptureData();
   capture.previewSize = image.size();
   capture.monitor.scale = 1.0;
