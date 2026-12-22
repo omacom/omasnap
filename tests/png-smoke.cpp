@@ -269,6 +269,45 @@ bool runPngSmoke(QString &error) {
     return false;
   }
 
+  QByteArray invalidIcc = cleanP3Icc + QByteArray(2, '\0');
+  invalidIcc[36] = 'x'; // Break the ICC signature so Qt retains an invalid profile.
+
+  QByteArray opaqueIcc = cleanP3Icc;
+  const qsizetype redTransferTag = opaqueIcc.indexOf("rTRC", 132);
+  if (redTransferTag < 0) {
+    error = QStringLiteral("Could not find the reference ICC red transfer tag");
+    return false;
+  }
+  // A missing red transfer tag prevents Qt from interpreting the space.
+  opaqueIcc[redTransferTag] = 'x';
+
+  QImage reference(19, 13, QImage::Format_RGB32);
+  reference.fill(QColor(220, 48, 72));
+  for (const QByteArray &rawIcc : {invalidIcc, opaqueIcc}) {
+    QImage tagged = reference;
+    tagged.setColorSpace(QColorSpace::fromIccProfile(rawIcc));
+    tagged.setText(QStringLiteral("Description"), QStringLiteral("ICC fixture"));
+    if (tagged.colorSpace().isValid() || tagged.colorSpace().iccProfile() != rawIcc) {
+      error = QStringLiteral("Qt did not retain the invalid ICC fixture");
+      return false;
+    }
+    QByteArray encoded;
+    QBuffer output(&encoded);
+    if (!output.open(QIODevice::WriteOnly) || !writePng(tagged, output)) {
+      error = QStringLiteral("PNG output failed with an invalid ICC profile");
+      return false;
+    }
+    const QImage decoded = QImage::fromData(encoded, "PNG");
+    const QByteArray expectedIcc = rawIcc == opaqueIcc ? opaqueIcc : QByteArray();
+    QImage pixels = decoded.convertToFormat(QImage::Format_RGB32);
+    pixels.setColorSpace(QColorSpace());
+    if (pixels != reference || decoded.colorSpace().iccProfile() != expectedIcc ||
+        decoded.text() != tagged.text()) {
+      error = QStringLiteral("PNG output altered pixels, text, or writable ICC data");
+      return false;
+    }
+  }
+
   // Exercise the file-open -> render -> save + recent-snap path with a
   // disposable JPEG carrying the odd-length Display P3 ICC profile.
   const QTemporaryDir fixtureDir;

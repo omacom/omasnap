@@ -29,8 +29,6 @@ constexpr QLatin1StringView kLogicalSizeKey("Omasnap logical size");
 constexpr qsizetype kMinIccProfileBytes = 132; // 128-byte header + 4-byte tag count
 
 bool hasConsistentIccLength(const QByteArray &icc) {
-  if (icc.isEmpty())
-    return true;
   if (icc.size() < kMinIccProfileBytes)
     return false;
   return qFromBigEndian<quint32>(icc.constData()) ==
@@ -47,28 +45,31 @@ QImage withColorSpace(const QImage &image, const QColorSpace &colorSpace) {
   return copy;
 }
 
-bool pngAcceptsColorSpace(const QImage &probe, const QColorSpace &colorSpace) {
-  const QImage candidate = withColorSpace(probe, colorSpace);
+bool pngAcceptsColorSpace(const QImage &probe) {
   QByteArray encoded;
   QBuffer buffer(&encoded);
   if (!buffer.open(QIODevice::WriteOnly))
     return false;
   QImageWriter writer(&buffer, "PNG");
   writer.setCompression(11);
-  return writer.write(candidate);
+  return writer.write(probe);
 }
 
 QImage preparePngColorSpace(const QImage &image) {
   const QColorSpace original = image.colorSpace();
-  if (!original.isValid())
+  const QByteArray icc = original.iccProfile();
+  if (icc.isEmpty())
     return image;
 
   const QImage probe = image.copy(0, 0, 1, 1);
   if (probe.isNull())
     return image;
-  const QByteArray icc = original.iccProfile();
-  if (hasConsistentIccLength(icc) && pngAcceptsColorSpace(probe, original))
+  if (hasConsistentIccLength(icc) && pngAcceptsColorSpace(probe))
     return image;
+
+  // Qt can retain ICC bytes even when it cannot interpret the color space.
+  if (!original.isValid())
+    return withColorSpace(image, QColorSpace());
 
   // Bounded trim: some JPEGs carry trailing bytes past the ICC header's
   // declared length, which Qt retains verbatim and libpng rejects in iCCP.
@@ -80,7 +81,7 @@ QImage preparePngColorSpace(const QImage &image) {
           icc.left(static_cast<qsizetype>(declared)));
       if (trimmed.isValid() && trimmed == original &&
           hasConsistentIccLength(trimmed.iccProfile()) &&
-          pngAcceptsColorSpace(probe, trimmed)) {
+          pngAcceptsColorSpace(withColorSpace(probe, trimmed))) {
         return withColorSpace(image, trimmed);
       }
     }
@@ -100,7 +101,7 @@ QImage preparePngColorSpace(const QImage &image) {
   if (regenerated.isValid() && regenerated == original &&
       !regeneratedIcc.isEmpty() && regeneratedIcc != icc &&
       hasConsistentIccLength(regeneratedIcc) &&
-      pngAcceptsColorSpace(probe, regenerated)) {
+      pngAcceptsColorSpace(withColorSpace(probe, regenerated))) {
     return withColorSpace(image, regenerated);
   }
 
