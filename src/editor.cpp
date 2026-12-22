@@ -4222,7 +4222,8 @@ void CaptureEditor::finish(OutputMode mode) {
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
-                                              workingSource, workingLog](QPromise<FinishResult> &completion) mutable {
+                                              workingSource, workingLog,
+                                              openedFilePath = openedFilePath_](QPromise<FinishResult> &completion) mutable {
     FinishResult result;
     result.mode = mode;
     result.snapshotsSuppressed = snapshotsSuppressed;
@@ -4280,7 +4281,10 @@ void CaptureEditor::finish(OutputMode mode) {
       }
     }
     if (mode == OutputMode::Save || mode == OutputMode::Both || autosave) {
-      result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
+      result.saved = openedFilePath.isEmpty()
+                         ? moveSnapshotToScreenshots(exportPath, error, appSlug)
+                         : moveSnapshotBesideFile(exportPath, openedFilePath,
+                                                  error);
       if (result.saved.isEmpty()) {
         QFile::remove(exportPath);
         result.error = error;

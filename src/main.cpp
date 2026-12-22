@@ -328,9 +328,9 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  QString inputName;
   if (editingImage) {
     QImage image;
-    QString inputName;
     if (clipboardInput) {
       if (!loadClipboardImage(image, error)) {
         const QString message =
@@ -442,6 +442,8 @@ int main(int argc, char **argv) {
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));
+  if (editingImage && !clipboardInput && QFileInfo::exists(inputName))
+    editor.setOpenedFilePath(inputName);
   startupTimingMark("CaptureEditor constructed");
   editor.setScreen(targetScreen);
   if (windowedEditorProcess && editingImage) {

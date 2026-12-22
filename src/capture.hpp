@@ -427,6 +427,10 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
 [[nodiscard]] QString moveSnapshotToScreenshots(const QString &sourcePath,
                                                 QString &error,
                                                 const QString &appSlug = {});
+/** Moves a finished export beside an image that was opened from disk. */
+[[nodiscard]] QString moveSnapshotBesideFile(const QString &sourcePath,
+                                             const QString &openedPath,
+                                             QString &error);
 /** Saves an already-rendered PNG without consuming the live pin's source. */
 [[nodiscard]] QString copySnapshotToScreenshots(const QString &sourcePath,
                                                 QString &error);
