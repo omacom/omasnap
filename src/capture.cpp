@@ -926,9 +926,8 @@ quint32 nextRedactionRandom(quint32 &state) {
   return state;
 }
 
-QRect redactionPixelRect(const Annotation &annotation, const QSize &imageSize,
-                         qreal scaleX, qreal scaleY,
-                         const QPointF &originOffset) {
+QRect redactionPixelRect(const Annotation &annotation, qreal scaleX,
+                         qreal scaleY, const QPointF &originOffset) {
   const QRectF logical(annotation.start, annotation.end);
   const QRectF normalized = logical.normalized();
   const int left = static_cast<int>(
@@ -939,8 +938,7 @@ QRect redactionPixelRect(const Annotation &annotation, const QSize &imageSize,
       std::ceil(normalized.right() * scaleX + originOffset.x()));
   const int bottom = static_cast<int>(
       std::ceil(normalized.bottom() * scaleY + originOffset.y()));
-  return QRect(left, top, std::max(0, right - left), std::max(0, bottom - top))
-      .intersected(QRect(QPoint(), imageSize));
+  return QRect(left, top, std::max(0, right - left), std::max(0, bottom - top));
 }
 
 QVector<QColor> aggregateRedactionPalette(const QRect &region,
@@ -1054,11 +1052,12 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
   for (const Annotation &annotation : annotations) {
     if (annotation.kind != Annotation::Kind::Redaction)
       continue;
-    const QRect region = redactionPixelRect(annotation, image.size(), scaleX,
-                                            scaleY, originOffset);
+    const QRect bounds = redactionPixelRect(annotation, scaleX, scaleY,
+                                            originOffset);
+    const QRect region = bounds.intersected(image.rect());
     if (region.isEmpty())
       continue;
-    RedactionMosaic mosaic = annotation.cutMosaic;
+    RedactionMosaic mosaic = annotation.redactionMosaic;
     if (annotation.redactionStyle == RedactionStyle::Pixelate &&
         mosaic.colors.isEmpty()) {
       mosaic = makeMosaic(annotation, region, scaleX, scaleY,
@@ -1074,14 +1073,18 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
       continue;
     }
 
-    fitMosaic(mosaic, region.size());
+    // A crop clips the full layer at the image boundary. Fitting its grid to
+    // the visible portion would squeeze hidden tiles back into the picture.
+    const QRect frame = annotation.redactionMosaic.colors.isEmpty()
+                            ? region : bounds;
+    fitMosaic(mosaic, frame.size());
     qsizetype cell = 0;
-    int top = region.top();
+    int top = frame.top();
     for (const int row : std::as_const(mosaic.rowEnds)) {
-      const int bottom = region.top() + row;
-      int left = region.left();
+      const int bottom = frame.top() + row;
+      int left = frame.left();
       for (const int column : std::as_const(mosaic.columnEnds)) {
-        const int right = region.left() + column;
+        const int right = frame.left() + column;
         if (right > left && bottom > top)
           painter.fillRect(QRect(left, top, right - left, bottom - top),
                            QColor::fromRgb(mosaic.colors.at(cell)));
@@ -1147,75 +1150,83 @@ int mosaicCell(const QVector<int> &ends, int position) {
 
 } // namespace
 
-void cutRedactionMosaics(QVector<Annotation> &annotations,
-                         const QImage &pristine, QSize sourceSize,
-                         QSize logicalSize, const QRectF &selection,
-                         const QVector<CutOp> &previous, const CutOp &cut) {
+void prepareRedactionMosaics(QVector<Annotation> &annotations,
+                             const QImage &pristine, QSize sourceSize,
+                             QSize logicalSize, const QRectF &selection,
+                             const QVector<CutOp> &previous, const CutOp *cut) {
+  if (annotations.isEmpty() || sourceSize.isEmpty() || logicalSize.isEmpty())
+    return;
   const QRect crop = pixelSelection(sourceSize, logicalSize, selection);
   const qreal sx = static_cast<qreal>(sourceSize.width()) / logicalSize.width();
   const qreal sy = static_cast<qreal>(sourceSize.height()) / logicalSize.height();
   const QPointF offset(selection.left() * sx - crop.left(),
                        selection.top() * sy - crop.top());
-  const bool rows = cut.orientation == Qt::Horizontal;
   struct Mask {
     Annotation *layer;
-    QRect rect;
-    RedactionMosaic mosaic;
+    QRect bounds;
   };
   QVector<Mask> masks;
+  // Sample the native pixels in layer order, even for a smaller preview.
+  // Earlier masks must still have their pre-cut edges while we sample them.
+  const auto sample = [&](QPoint p) {
+    for (auto it = masks.crbegin(); it != masks.crend(); ++it) {
+      if (!it->bounds.contains(p))
+        continue;
+      if (it->layer->redactionStyle == RedactionStyle::Solid)
+        return QColor::fromRgb(kSolidRedaction);
+      const auto &grid = it->layer->redactionMosaic;
+      const int x = mosaicCell(grid.columnEnds, p.x() - it->bounds.left());
+      const int y = mosaicCell(grid.rowEnds, p.y() - it->bounds.top());
+      return QColor::fromRgb(grid.colors.at(y * grid.columnEnds.size() + x));
+    }
+    return sampleBeforeCut(pristine, p + crop.topLeft(), previous);
+  };
   for (Annotation &layer : annotations) {
     if (layer.kind != Annotation::Kind::Redaction)
       continue;
-    const QRect rect = redactionPixelRect(layer, crop.size(), sx, sy, offset);
-    if (!rect.isEmpty()) {
-      masks.push_back({&layer, rect, layer.cutMosaic});
-      fitMosaic(masks.last().mosaic, rect.size());
-    }
-  }
-
-  // A later redaction samples the already protected pixels beneath it,
-  // just as applyRedactions does. Build those grids only on overlap.
-  const auto prepare = [&](auto &self, qsizetype index) -> void {
-    Mask &mask = masks[index];
-    if (!mask.mosaic.colors.isEmpty())
-      return;
-    mask.mosaic = makeMosaic(*mask.layer, mask.rect, sx, sy, [&](QPoint p) {
-      for (qsizetype i = index; i-- > 0;) {
-        Mask &below = masks[i];
-        if (!below.rect.contains(p))
-          continue;
-        if (below.layer->redactionStyle == RedactionStyle::Solid)
-          return QColor::fromRgb(kSolidRedaction);
-        self(self, i);
-        const auto &grid = below.mosaic;
-        const int x = mosaicCell(grid.columnEnds, p.x() - below.rect.left());
-        const int y = mosaicCell(grid.rowEnds, p.y() - below.rect.top());
-        return QColor::fromRgb(grid.colors.at(y * grid.columnEnds.size() + x));
-      }
-      return sampleBeforeCut(pristine, p + crop.topLeft(), previous);
-    });
-  };
-  for (qsizetype i = 0; i < masks.size(); ++i) {
-    Mask &mask = masks[i];
-    if (mask.layer->redactionStyle != RedactionStyle::Pixelate &&
-        mask.layer->cutMosaic.colors.isEmpty())
+    const QRect bounds = redactionPixelRect(layer, sx, sy, offset);
+    const QRect visible = bounds.intersected(QRect(QPoint(), crop.size()));
+    if (visible.isEmpty())
       continue;
-    const int origin = rows ? crop.top() + mask.rect.top()
-                            : crop.left() + mask.rect.left();
-    const int extent = rows ? mask.rect.height() : mask.rect.width();
-    const int lo = std::clamp(cut.sourceStart - origin, 0, extent);
-    const int hi = std::clamp(cut.sourceEnd - origin, 0, extent);
-    if (cut.insert) {
+    auto &grid = layer.redactionMosaic;
+    if (layer.redactionStyle == RedactionStyle::Pixelate &&
+        grid.colors.isEmpty()) {
+      grid = makeMosaic(layer, visible, sx, sy, sample);
+      // A mask first rendered in a cropped selection can extend beyond
+      // it. Keep the grid relative to the layer without sampling off-crop.
+      if (visible != bounds) {
+        for (int &x : grid.columnEnds)
+          x += visible.left() - bounds.left();
+        for (int &y : grid.rowEnds)
+          y += visible.top() - bounds.top();
+        grid.columnEnds.last() = bounds.width();
+        grid.rowEnds.last() = bounds.height();
+      }
+    } else {
+      fitMosaic(grid, bounds.size());
+    }
+    masks.push_back({&layer, bounds});
+  }
+  if (!cut)
+    return;
+  const bool rows = cut->orientation == Qt::Horizontal;
+  for (const Mask &mask : std::as_const(masks)) {
+    auto &grid = mask.layer->redactionMosaic;
+    if (grid.colors.isEmpty())
+      continue;
+    const int origin = rows ? crop.top() + mask.bounds.top()
+                            : crop.left() + mask.bounds.left();
+    const int extent = rows ? mask.bounds.height() : mask.bounds.width();
+    const int lo = std::clamp(cut->sourceStart - origin, 0, extent);
+    const int hi = std::clamp(cut->sourceEnd - origin, 0, extent);
+    if (cut->insert) {
       if (lo > 0 && lo < extent)
-        mask.layer->cutMosaic = {};
+        grid = {};
       continue;
     }
     if (hi <= lo || hi - lo == extent)
       continue;
-    prepare(prepare, i);
-    mask.layer->cutMosaic = mask.mosaic;
-    auto &ends = rows ? mask.layer->cutMosaic.rowEnds
-                      : mask.layer->cutMosaic.columnEnds;
+    auto &ends = rows ? grid.rowEnds : grid.columnEnds;
     for (int &edge : ends)
       edge -= std::clamp(edge - lo, 0, hi - lo);
   }

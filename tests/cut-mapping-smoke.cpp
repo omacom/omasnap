@@ -193,7 +193,10 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
   // the shorter image would turn the existing mosaic into a solid block.
   QImage source(480, 384, QImage::Format_RGB32);
   source.fill(Qt::darkGray);
-  QPainter(&source).fillRect(0, 132, source.width(), 42, QColor(250, 160, 50));
+  // One-pixel stripes blend into a different palette in the 1x preview.
+  for (int y = 132; y < 174; ++y)
+    QPainter(&source).fillRect(0, y, source.width(), 1,
+                               y % 2 ? QColor(250, 160, 50) : Qt::blue);
   CaptureData capture = fixtureCapture(source);
   capture.previewSize = source.size() / 2;
   capture.monitor.scale = 2.0;
@@ -270,8 +273,23 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
     return false;
   CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
                          QuickOutputMode::None, log);
-  return checkCut(restored, smaller, QStringLiteral("reopened pixelated cuts"),
-                  error);
+  if (!checkCut(restored, smaller, QStringLiteral("reopened pixelated cuts"),
+                error))
+    return false;
+
+  // A later crop hides a tile on the left and top. The remaining tiles keep
+  // their original sizes, including through another cut in this crop.
+  crop.crop = QRectF(72, 56, 107, 99);
+  log.ops.push_back(crop);
+  log.index = log.ops.size();
+  CaptureEditor recropped(capture, CaptureEditor::CaptureMode::File,
+                          QuickOutputMode::None, log);
+  const QImage visible = smaller.copy(48, 48, 214, 198);
+  if (!checkCut(recropped, visible, QStringLiteral("recropped mosaic"), error))
+    return false;
+  recropped.applyCutForTest({Qt::Horizontal, 128, 150, 64, 75});
+  return checkCut(recropped, removeBand(visible, Qt::Horizontal, 16, 38),
+                  QStringLiteral("cut through recropped mosaic"), error);
 }
 
 bool checkOverlappingPixelatedCut(QString &error) {
@@ -330,8 +348,16 @@ bool checkSubpixelCut(QString &error) {
   // A drag from 48.5 to 64.5 rounds outward to the entire logical mask
   // but leaves one protected native column on each side of the seam.
   editor.applyCutForTest({Qt::Vertical, 97, 129, 48, 65});
-  return checkCut(editor, removeBand(before, Qt::Vertical, 97, 129),
-                  QStringLiteral("subpixel redaction cut"), error);
+  if (!checkCut(editor, removeBand(before, Qt::Vertical, 97, 129),
+                QStringLiteral("subpixel redaction cut"), error))
+    return false;
+  // The logical band rounds out to the entire width. One native column
+  // remains on each side, so this is still a valid cut.
+  CaptureEditor almostFull(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, log);
+  almostFull.applyCutForTest({Qt::Vertical, 1, 319, 0, 160});
+  return checkCut(almostFull, removeBand(before, Qt::Vertical, 1, 319),
+                  QStringLiteral("near-full HiDPI cut"), error);
 }
 
 } // namespace

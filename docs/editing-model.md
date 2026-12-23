@@ -98,11 +98,12 @@ still fully undoable because of how they're kept in the log:
   (`CaptureEditor::refreshComposedCapture()`). Replay maps each layer from
   crop-relative coordinates to the source pixels at that step, then back
   using the scale after the cut. The native edges matter because a cut can
-  leave part of a logical pixel protected by a redaction. For a cut through
-  a pixelated mask, replay reconstructs its synthetic colors from the image
-  as it was just before the cut. It clips the tile edges along the cut axis
-  so removing a strip cannot change the palette or shuffle surviving tiles.
-  The grid is derived from the log and stays out of the saved document.
+  leave part of a logical pixel protected by a redaction. The preview and
+  export share a mosaic derived from native pixels. Replay clips its tile
+  edges along the cut axis so removing a strip cannot change the palette
+  or shuffle surviving tiles. Later crops hide tiles outside the selection
+  while the grid stays anchored to the full mask. The grid is derived from
+  the log and stays out of the saved document.
   Fully removed layers drop out of the replayed list. Undo restores them
   from the log along with the original pixels from `pristineSource_`.
 - **Redaction** exists to permanently destroy sensitive content, so it is

@@ -2978,7 +2978,7 @@ void CaptureEditor::commitOp(Operation op) {
 void CaptureEditor::commitAnnotate(Annotation annotation) {
   if (annotation.id == 0)
     annotation.id = nextAnnotationId_++;
-  annotation.cutMosaic = {};
+  annotation.redactionMosaic = {};
   Operation op;
   op.type = Operation::Type::Annotate;
   op.annotations = {std::move(annotation)};
@@ -2994,7 +2994,7 @@ void CaptureEditor::commitPatch(const QVector<int> &indices) {
     Annotation annotation = annotations_.at(index);
     if (annotation.id == 0)
       annotation.id = nextAnnotationId_++;
-    annotation.cutMosaic = {};
+    annotation.redactionMosaic = {};
     op.annotations.push_back(std::move(annotation));
   }
   if (op.annotations.isEmpty())
@@ -3224,7 +3224,7 @@ void CaptureEditor::replayLog() {
           // Moving or resizing it samples the newly covered area instead.
           if (updated.start == match->start && updated.end == match->end &&
               updated.redactionSeed == match->redactionSeed)
-            updated.cutMosaic = match->cutMosaic;
+            updated.redactionMosaic = match->redactionMosaic;
           annotations.erase(match);
           annotations.push_back(std::move(updated));
         }
@@ -3243,17 +3243,18 @@ void CaptureEditor::replayLog() {
       int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
       const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
       const int band = op.cut.logicalEnd - op.cut.logicalStart;
-      if (pixelBand <= 0 || band <= 0 ||
-          (!op.cut.insert && (pixelBand >= pixels || band >= logical)))
+      if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
         break;
 
-      cutRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
-                           selection, cuts, op.cut);
+      prepareRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
+                              selection, cuts, &op.cut);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.
       const qreal oldScale = static_cast<qreal>(pixels) / logical;
-      const int delta = op.cut.insert ? band : -band;
+      // A near-full HiDPI cut can round out to the entire logical extent.
+      // Keep one logical pixel for the surviving native rows or columns.
+      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
       pixels += op.cut.insert ? pixelBand : -pixelBand;
       logical += delta;
       const qreal newScale = static_cast<qreal>(pixels) / logical;
@@ -3301,7 +3302,9 @@ void CaptureEditor::replayLog() {
         selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
       else
         selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
-      cuts.push_back(op.cut);
+      CutOp applied = op.cut;
+      applied.logicalEnd = applied.logicalStart + std::abs(delta);
+      cuts.push_back(applied);
       break;
     }
     }
@@ -3315,6 +3318,9 @@ void CaptureEditor::replayLog() {
     cuts_ = std::move(cuts);
     refreshComposedCapture();
   }
+  // Use the same native palette before the first cut as during cut replay.
+  prepareRedactionMosaics(annotations_, capture_.source, sourceSize, logicalSize,
+                          selection, {});
   if (!selection.isEmpty())
     selection_ = selection;
   refreshCanvasRect();
@@ -6296,7 +6302,11 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
     const qreal band = hi - lo;
     const qreal extent =
         horizontal ? selection_.height() : selection_.width();
-    if (band <= 0.0 || (!liveCut_.insert && band >= extent)) {
+    const bool coversSelection =
+        liveCut_.sourceStart <= std::floor(cutDragOriginOffset_ * cutDragRatio_) &&
+        liveCut_.sourceEnd >=
+            std::ceil((cutDragOriginOffset_ + extent) * cutDragRatio_);
+    if (band <= 0.0 || (!liveCut_.insert && (band >= extent || coversSelection))) {
       // Full-extent (or empty) remove is a no-op in removeBand(), so
       // applying it would still shrink composedLogicalSize/selection_
       // while the pixels stay put. Insert may grow past the current
