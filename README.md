@@ -344,6 +344,11 @@ window = floating
 # translucent: it keeps the overlay's see-through dim.
 backdrop = opaque
 
+[preview]
+# Corner where capture previews and pinned windows anchor and stack.
+# Default: bottom-right. Also accepts bottom-left, top-right, or top-left.
+corner = bottom-right
+
 [output]
 # Save fresh captures while still copying and showing the timed preview.
 # Default: true. Set false to opt out.

@@ -55,12 +55,67 @@ QRect pinVisibleRect(const QRect &rect, const QRect &screen, int margin) {
                  std::clamp(rect.y(), top, bottom)), rect.size()};
 }
 
+namespace {
+constexpr bool isLeftCorner(PinCorner corner) {
+  return corner == PinCorner::BottomLeft || corner == PinCorner::TopLeft;
+}
+
+constexpr bool isTopCorner(PinCorner corner) {
+  return corner == PinCorner::TopRight || corner == PinCorner::TopLeft;
+}
+
+// Involution reflecting X for left corners and Y for top corners so all four
+// corners share the canonical BottomRight packing, folding, and insertion math.
+QRect mirrorRect(const QRect &rect, const QSize &screenSize, PinCorner corner) {
+  if (corner == PinCorner::BottomRight)
+    return rect;
+  const int x = isLeftCorner(corner)
+                    ? screenSize.width() - rect.x() - rect.width()
+                    : rect.x();
+  const int y = isTopCorner(corner)
+                    ? screenSize.height() - rect.y() - rect.height()
+                    : rect.y();
+  return {x, y, rect.width(), rect.height()};
+}
+
+QVector<QRect> mirrorRects(const QVector<QRect> &rects, const QSize &screenSize,
+                           PinCorner corner) {
+  if (corner == PinCorner::BottomRight)
+    return rects;
+  QVector<QRect> mirrored;
+  mirrored.reserve(rects.size());
+  for (const QRect &rect : rects)
+    mirrored.push_back(mirrorRect(rect, screenSize, corner));
+  return mirrored;
+}
+
+QVector<QPair<QString, QRect>>
+mirrorPairs(const QVector<QPair<QString, QRect>> &pairs,
+            const QSize &screenSize, PinCorner corner) {
+  if (corner == PinCorner::BottomRight)
+    return pairs;
+  QVector<QPair<QString, QRect>> mirrored;
+  mirrored.reserve(pairs.size());
+  for (const auto &[title, rect] : pairs)
+    mirrored.push_back({title, mirrorRect(rect, screenSize, corner)});
+  return mirrored;
+}
+} // namespace
+
 std::optional<QPoint> pinPackedPosition(const QVector<QRect> &blockers,
                          const QSize &screenSize, const QSize &frame, int gap,
-                         int margin) {
-  int x = screenSize.width() - margin - frame.width();
+                         int margin, PinCorner corner) {
   if (frame.isEmpty() || gap < 0 || margin < 0)
     return std::nullopt;
+  if (corner != PinCorner::BottomRight) {
+    const auto pos =
+        pinPackedPosition(mirrorRects(blockers, screenSize, corner), screenSize,
+                          frame, gap, margin, PinCorner::BottomRight);
+    if (!pos)
+      return std::nullopt;
+    return mirrorRect(QRect(*pos, frame), screenSize, corner).topLeft();
+  }
+  int x = screenSize.width() - margin - frame.width();
   while (x >= margin) {
     int y = screenSize.height() - margin - frame.height();
     while (y >= margin) {
@@ -85,7 +140,14 @@ std::optional<QPoint> pinPackedPosition(const QVector<QRect> &blockers,
 QVector<QPair<QString, QRect>>
 pinStackLayout(const QVector<QPair<QString, QRect>> &ordered,
                const QVector<QRect> &blockers, const QSize &screenSize,
-               int gap, int margin, bool expanded) {
+               int gap, int margin, bool expanded, PinCorner corner) {
+  if (corner != PinCorner::BottomRight) {
+    return mirrorPairs(
+        pinStackLayout(mirrorPairs(ordered, screenSize, corner),
+                       mirrorRects(blockers, screenSize, corner), screenSize,
+                       gap, margin, expanded, PinCorner::BottomRight),
+        screenSize, corner);
+  }
   QVector<QRect> occupied = blockers;
   QVector<QPair<QString, QRect>> layout;
   for (const auto &[title, rect] : ordered) {
@@ -155,7 +217,19 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
                                   const QVector<QRect> &blockers,
                                   const QRect &dragged,
                                   const QSize &screenSize, int gap,
-                                  int margin) {
+                                  int margin, PinCorner corner) {
+  if (corner != PinCorner::BottomRight) {
+    PinInsertionPlan plan = pinInsertionPlan(
+        mirrorPairs(column, screenSize, corner),
+        mirrorRects(blockers, screenSize, corner),
+        mirrorRect(dragged, screenSize, corner), screenSize, gap, margin,
+        PinCorner::BottomRight);
+    if (plan.index >= 0) {
+      plan.spot = mirrorRect(plan.spot, screenSize, corner);
+      plan.spread = mirrorPairs(plan.spread, screenSize, corner);
+    }
+    return plan;
+  }
   PinInsertionPlan plan;
   std::sort(column.begin(), column.end(),
             [screenSize, gap, margin](const auto &a, const auto &b) {
@@ -253,7 +327,11 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
   return plan;
 }
 
-bool pinInColumn(const QRect &rect, const QSize &screenSize, int margin, int gap) {
+bool pinInColumn(const QRect &rect, const QSize &screenSize, int margin, int gap,
+                 PinCorner corner) {
+  if (corner != PinCorner::BottomRight)
+    return pinInColumn(mirrorRect(rect, screenSize, corner), screenSize, margin,
+                       gap, PinCorner::BottomRight);
   constexpr int tolerance = 6;
   const int stride = rect.width() + gap;
   if (stride <= 0 || rect.left() < margin - tolerance)
