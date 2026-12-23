@@ -1140,7 +1140,10 @@ QColor sampleBeforeCut(const QImage &pristine, QPoint point,
     const int band = it->sourceEnd - it->sourceStart;
     coordinate += it->insert ? -band : band;
   }
-  return pristine.pixelColor(point);
+  // Match the premultiplied crop used for export. Straight-alpha PNGs can
+  // store arbitrary RGB at alpha zero. Never turn it into an opaque tile.
+  const QRgb pixel = pristine.pixelColor(point).rgba();
+  return QColor::fromRgba(qUnpremultiply(qPremultiply(pixel)));
 }
 
 int mosaicCell(const QVector<int> &ends, int position) {

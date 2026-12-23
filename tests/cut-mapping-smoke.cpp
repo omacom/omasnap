@@ -292,6 +292,80 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
                   QStringLiteral("cut through recropped mosaic"), error);
 }
 
+bool checkNativeMosaic(QApplication &application, QString &error) {
+  // Straight-alpha imports can carry arbitrary RGB behind zero alpha.
+  // Replay must produce the same opaque mask as the premultiplied export.
+  CaptureData capture;
+  capture.monitor.geometry = {0, 0, 800, 600};
+  capture.source = QImage(640, 480, QImage::Format_ARGB32);
+  capture.source.fill(qRgba(255, 0, 0, 0));
+  capture.previewSize = capture.source.size() / 2;
+  capture.monitor.scale = 2.0;
+  capture.monitor.pixelSize = capture.source.size();
+  Annotation mask;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.id = 1;
+  mask.start = {40, 40};
+  mask.end = {232, 160};
+  mask.redactionSeed = 11;
+  Operation annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.ops = {annotate};
+  log.index = 1;
+  CaptureEditor transparent(capture, CaptureEditor::CaptureMode::File,
+                            QuickOutputMode::None, log);
+  const QImage expected = renderCapture(capture, transparent.currentSelection(),
+                                        {mask}, BackgroundStyle::None);
+  if (!checkCut(transparent, expected, QStringLiteral("hidden RGB"), error))
+    return false;
+  transparent.applyCutForTest({Qt::Horizontal, 112, 148, 56, 74});
+  if (!checkCut(transparent, removeBand(expected, Qt::Horizontal, 112, 148),
+                QStringLiteral("hidden RGB after cut"), error))
+    return false;
+
+  // These colors blend at display resolution. Releasing at the same point
+  // should keep the tiles seen during the drag.
+  {
+    QPainter painter(&capture.source);
+    painter.fillRect(capture.source.rect(), Qt::green);
+    for (int y = 0; y < 240; ++y)
+      painter.fillRect(0, y, capture.source.width(), 1,
+                       y % 2 ? Qt::blue : Qt::red);
+  }
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  QTest::keyClick(&editor, Qt::Key_D);
+  const QPoint start = screenOf(editor, 40, 40);
+  const QPoint end = screenOf(editor, 232, 100);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, start);
+  QTest::mouseMove(&editor, end, 10);
+  const QRect inside = QRect(start, end).adjusted(10, 10, -10, -10);
+  const QImage draft = editor.grab(inside).toImage();
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, end);
+  if (editor.annotationCountForTest() != 1 ||
+      editor.grab(inside).toImage() != draft) {
+    error = QStringLiteral("Scaled mosaic changed when the drag ended");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_V);
+  const QPoint from = screenOf(editor, 100, 70);
+  const QPoint to = screenOf(editor, 100, 170);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, from);
+  QTest::mouseMove(&editor, to, 10);
+  const QRect moved = inside.translated(to - from);
+  const QImage moving = editor.grab(moved).toImage();
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, to);
+  if (moving.pixelColor(10, 10) != QColor(Qt::green) ||
+      editor.grab(moved).toImage() != moving) {
+    error = QStringLiteral("Moving mosaic kept the previous area's colors");
+    return false;
+  }
+  return true;
+}
+
 bool checkOverlappingPixelatedCut(QString &error) {
   const CaptureData capture = fixtureCapture(rowBandImage(160, 16, 10));
   Operation trim;
@@ -371,6 +445,7 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
   QDir().mkpath(QFileInfo(outputRoot).path());
   if (!checkAnnotatedCut(application, outputRoot, error) ||
       !checkPixelatedCut(application, error) ||
+      !checkNativeMosaic(application, error) ||
       !checkOverlappingPixelatedCut(error) ||
       !checkSubpixelCut(error))
     return false;

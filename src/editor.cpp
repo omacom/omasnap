@@ -5527,6 +5527,8 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
           Annotation &annotation = annotations_[index];
           annotation = originalSelectedAnnotations_.at(position);
           translateAnnotation(annotation, delta);
+          if (annotation.kind == Annotation::Kind::Redaction && !delta.isNull())
+            annotation.redactionMosaic = {};
         }
         dragChanged_ = true;
       } else {
@@ -5621,6 +5623,10 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
         annotation.curveControl =
             handlePoint * 2.0 - (annotation.start + annotation.end) * 0.5;
       }
+      if (annotation.kind == Annotation::Kind::Redaction &&
+          (annotation.start != originalAnnotation_.start ||
+           annotation.end != originalAnnotation_.end))
+        annotation.redactionMosaic = {};
       }
       dragChanged_ = true;
     }
@@ -7581,6 +7587,11 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   if (redactionLayerCache_.isNull() ||
       cachedCommittedRedactions_ != committedRedactions) {
     cachedCommittedRedactions_ = committedRedactions;
+    if (dragging_ && (interaction_ == Interaction::Move ||
+                      isLayerResize(interaction_)))
+      prepareRedactionMosaics(committedRedactions, capture_.source,
+                              capture_.source.size(), capture_.previewSize,
+                              selection_, {});
     redactionLayerCache_ =
         committedRedactions.isEmpty()
             ? redactionBase_
@@ -7591,13 +7602,22 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   QImage redactionLayer = redactionLayerCache_;
   if (dragging_ && interaction_ == Interaction::None &&
       tool_ == Tool::Redact) {
+    const QLineF span = creationSpan(toUnclampedAnnotationPoint(cursor_));
     Annotation preview;
     preview.kind = Annotation::Kind::Redaction;
-    preview.start = dragStart_;
-    preview.end = toUnclampedAnnotationPoint(cursor_);
+    preview.start = span.p1();
+    preview.end = span.p2();
     preview.redactionStyle = redactionStyle_;
     preview.redactionSeed = activeRedactionSeed_;
-    redactionLayer = applyRedactionsScaled(redactionLayerCache_, {preview},
+    // Sample the same native pixels as release, including masks underneath.
+    // The committed grids are shared, so only the new layer needs sampling.
+    committedRedactions.push_back(std::move(preview));
+    if (redactionStyle_ == RedactionStyle::Pixelate)
+      prepareRedactionMosaics(committedRedactions, capture_.source,
+                              capture_.source.size(), capture_.previewSize,
+                              selection_, {});
+    redactionLayer = applyRedactionsScaled(redactionLayerCache_,
+                                           {committedRedactions.constLast()},
                                            selection_, QSizeF(targetSize));
   }
 
