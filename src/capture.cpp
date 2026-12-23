@@ -1003,6 +1003,57 @@ QVector<QColor> aggregateRedactionPalette(const QImage &image,
   return palette;
 }
 
+/// Two separable box-blur passes, close to a Gaussian, over a small image of
+/// mosaic cells. `radius` is in that image's pixels.
+QImage blurredCells(QImage image, int radius) {
+  Q_ASSERT(radius > 0 && !image.isNull());
+  image = image.convertToFormat(QImage::Format_ARGB32);
+  QImage scratch(image.size(), QImage::Format_ARGB32);
+  // Running sums keep each pass linear in the pixel count, whatever the
+  // radius; edges repeat their outermost pixel.
+  const auto pass = [radius](const QImage &from, QImage &to, bool horizontal) {
+    const int length = horizontal ? from.width() : from.height();
+    const int lines = horizontal ? from.height() : from.width();
+    const int count = (2 * radius) + 1;
+    for (int line = 0; line < lines; ++line) {
+      const auto at = [&](int index) {
+        const int clamped = std::clamp(index, 0, length - 1);
+        return horizontal
+                   ? reinterpret_cast<const QRgb *>(
+                         from.constScanLine(line))[clamped]
+                   : reinterpret_cast<const QRgb *>(
+                         from.constScanLine(clamped))[line];
+      };
+      int red = 0;
+      int green = 0;
+      int blue = 0;
+      for (int offset = -radius; offset <= radius; ++offset) {
+        const QRgb pixel = at(offset);
+        red += qRed(pixel);
+        green += qGreen(pixel);
+        blue += qBlue(pixel);
+      }
+      for (int index = 0; index < length; ++index) {
+        const QRgb blurred = qRgb(red / count, green / count, blue / count);
+        if (horizontal)
+          reinterpret_cast<QRgb *>(to.scanLine(line))[index] = blurred;
+        else
+          reinterpret_cast<QRgb *>(to.scanLine(index))[line] = blurred;
+        const QRgb leaving = at(index - radius);
+        const QRgb entering = at(index + radius + 1);
+        red += qRed(entering) - qRed(leaving);
+        green += qGreen(entering) - qGreen(leaving);
+        blue += qBlue(entering) - qBlue(leaving);
+      }
+    }
+  };
+  for (int round = 0; round < 2; ++round) {
+    pass(image, scratch, true);
+    pass(scratch, image, false);
+  }
+  return image;
+}
+
 void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
                      qreal scaleX, qreal scaleY,
                      const QPointF &originOffset = {}) {
@@ -1035,17 +1086,30 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
     }
     const int blockWidth = std::max(1, qRound(12.0 * scaleX));
     const int blockHeight = std::max(1, qRound(12.0 * scaleY));
-    for (int y = region.top(); y <= region.bottom(); y += blockHeight) {
-      for (int x = region.left(); x <= region.right(); x += blockWidth) {
-        const QColor color = palette.at(
-            static_cast<qsizetype>(nextRedactionRandom(randomState) %
-                                   static_cast<quint32>(palette.size())));
-        painter.fillRect(QRect(x, y,
-                               std::min(blockWidth, region.right() - x + 1),
-                               std::min(blockHeight, region.bottom() - y + 1)),
-                         color);
+    const int columns = (region.width() + blockWidth - 1) / blockWidth;
+    const int rows = (region.height() + blockHeight - 1) / blockHeight;
+    QImage cells(columns, rows, QImage::Format_ARGB32);
+    for (int row = 0; row < rows; ++row) {
+      for (int column = 0; column < columns; ++column) {
+        cells.setPixelColor(
+            column, row,
+            palette.at(static_cast<qsizetype>(
+                nextRedactionRandom(randomState) %
+                static_cast<quint32>(palette.size()))));
       }
     }
+    // Blurring the finished mosaic, never the source, softens it while
+    // keeping it a function of the palette and seed alone.
+    painter.setClipRect(region);
+    constexpr int kCellDetail = 4;
+    const QImage soft = blurredCells(
+        cells.scaled(columns * kCellDetail, rows * kCellDetail,
+                     Qt::IgnoreAspectRatio, Qt::FastTransformation),
+        kCellDetail);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRect(region.topLeft(),
+                            QSize(columns * blockWidth, rows * blockHeight)),
+                      soft);
   }
 }
 
