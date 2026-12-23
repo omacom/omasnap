@@ -458,6 +458,14 @@ QString screenshotTargetPath(QString &error, const QString &appSlug) {
   return path;
 }
 
+QString workspaceAddress(const QJsonObject &workspace) {
+  const QString address = workspace.value(QStringLiteral("address")).toString();
+  if (!address.isEmpty())
+    return address;
+  const int id = workspace.value(QStringLiteral("id")).toInt();
+  return id == 0 ? QString{} : QString::number(id);
+}
+
 bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                   QString &error) {
   QJsonParseError parseError;
@@ -488,10 +496,10 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                         logicalHeight};
     monitor.pixelSize = {rawWidth, rawHeight};
     monitor.scale = scale;
-    monitor.workspaceId = object.value(QStringLiteral("activeWorkspace"))
-                              .toObject()
-                              .value(QStringLiteral("id"))
-                              .toInt();
+    monitor.workspaceAddress =
+        workspaceAddress(object.value(QStringLiteral("activeWorkspace")).toObject());
+    monitor.specialWorkspaceAddress =
+        workspaceAddress(object.value(QStringLiteral("specialWorkspace")).toObject());
     return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
   }
 
@@ -502,16 +510,19 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
 QVector<WindowTarget> parseWindows(const QByteArray &json,
                                    const MonitorInfo &monitor) {
   QVector<WindowTarget> result;
+  QVector<WindowTarget> specialWindows;
   const QJsonDocument document = QJsonDocument::fromJson(json);
   if (!document.isArray())
     return result;
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
-    if (object.value(QStringLiteral("workspace"))
-            .toObject()
-            .value(QStringLiteral("id"))
-            .toInt() != monitor.workspaceId)
+    const QString address =
+        workspaceAddress(object.value(QStringLiteral("workspace")).toObject());
+    if (address.isEmpty())
+      continue;
+    const bool onSpecialWorkspace = address == monitor.specialWorkspaceAddress;
+    if (address != monitor.workspaceAddress && !onSpecialWorkspace)
       continue;
 
     const QJsonArray at = object.value(QStringLiteral("at")).toArray();
@@ -530,9 +541,11 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
     QString title = object.value(QStringLiteral("title")).toString();
     if (title.isEmpty())
       title = appClass.isEmpty() ? QStringLiteral("window") : appClass;
-    result.push_back({rect, object.value(QStringLiteral("stableId")).toString(),
-                      std::move(title), std::move(appClass)});
+    WindowTarget target{rect, object.value(QStringLiteral("stableId")).toString(),
+                        std::move(title), std::move(appClass), onSpecialWorkspace};
+    (onSpecialWorkspace ? specialWindows : result).push_back(std::move(target));
   }
+  result += specialWindows;
   return result;
 }
 
@@ -1846,19 +1859,19 @@ QString appFilenameSlug(const QString &appClass) {
 
 QString dominantAppClass(const QVector<WindowTarget> &windows,
                          const QRectF &selection) {
-  QString best;
+  const WindowTarget *best = nullptr;
   qreal bestArea = 0.0;
   for (const WindowTarget &window : windows) {
     if (window.appClass.isEmpty())
       continue;
     const QRectF overlap = QRectF(window.rect).intersected(selection);
     const qreal area = overlap.width() * overlap.height();
-    if (area > bestArea) {
+    if (area > bestArea || (best && area == bestArea && window.onSpecialWorkspace)) {
       bestArea = area;
-      best = window.appClass;
+      best = &window;
     }
   }
-  return best;
+  return best ? best->appClass : QString{};
 }
 
 QString suggestedScreenshotPath(const QString &appSlug) {

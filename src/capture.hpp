@@ -27,7 +27,8 @@ struct MonitorInfo {
   QRect geometry;
   QSize pixelSize;
   qreal scale = 1.0;
-  int workspaceId = 0;
+  QString workspaceAddress = {};
+  QString specialWorkspaceAddress = {};
 };
 
 struct WindowTarget {
@@ -36,6 +37,7 @@ struct WindowTarget {
   QString title;
   /** Hyprland window class (e.g. `firefox`, `org.gnome.Nautilus`). */
   QString appClass;
+  bool onSpecialWorkspace = false;
 };
 
 struct CaptureData {
