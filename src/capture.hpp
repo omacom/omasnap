@@ -4,6 +4,7 @@
 #include "cut.hpp"
 #include "pin.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -181,9 +182,9 @@ enum class AnnotationLayer { Redaction, Default };
  * grab, so callers that never show the overlay should skip it. Pure I/O and
  * image work (no GUI objects): safe on any thread.
  */
-[[nodiscard]] bool captureMonitorPixels(const MonitorInfo &monitor,
-                                        CaptureData &capture,
-                                        bool includeWindows, QString &error);
+[[nodiscard]] bool captureMonitorPixels(
+    const MonitorInfo &monitor, CaptureData &capture, bool includeWindows,
+    QString &error, const std::atomic<bool> *cancel = nullptr);
 /** Convenience: probes the focused monitor, then captures its pixels. */
 [[nodiscard]] bool captureFocusedMonitor(CaptureData &capture,
                                          bool includeWindows, QString &error);
@@ -261,8 +262,9 @@ private:
   std::unique_ptr<State> state_;
 };
 
-[[nodiscard]] bool captureOutputSurface(const MonitorInfo &monitor,
-                                        QImage &image, QString &error);
+[[nodiscard]] bool captureOutputSurface(
+    const MonitorInfo &monitor, QImage &image, QString &error,
+    const std::atomic<bool> *cancel = nullptr);
 [[nodiscard]] QString operationLogPath(const QString &imagePath);
 [[nodiscard]] bool saveOperationLog(const QString &path, const OperationLog &log,
                                     QString &error);
@@ -468,6 +470,25 @@ bool removeEditorHandoff(const QString &path, const QString &token);
 [[nodiscard]] bool saveTemporarySnapshot(const QImage &image, QString path,
                                          QString &error);
 [[nodiscard]] QString recognizeText(const QImage &image, QString &error);
+/** Whether `layerNamespace` belongs to an omasnap overlay surface. */
+[[nodiscard]] inline bool isOmasnapLayerNamespace(const QString &layerNamespace) {
+  return layerNamespace == QLatin1String("omasnap") ||
+         layerNamespace.startsWith(QLatin1String("omasnap-"));
+}
+
+/** Formats `<W> × <H> · <size>` for capture notification / toast subtitles. */
+[[nodiscard]] QString formatCaptureSizeSummary(const QSize &size,
+                                               qint64 fileBytes);
+
+/** Returns true when Hyprland's `layers -j` JSON shows a visible non-omasnap
+ *  overlay layer sitting above `omarchy-notifications` on `monitorName`. */
+[[nodiscard]] bool isNotificationLayerOccludedInJson(const QByteArray &layersJson,
+                                                     const QString &monitorName);
+
+/** Queries `hyprctl -j layers` (400 ms timeout) to check whether
+ *  `omarchy-notifications` is occluded on `monitorName`. */
+[[nodiscard]] bool isNotificationLayerOccluded(const QString &monitorName);
+
 /** Whether saved captures are announced with Open and Edit buttons instead
  *  of a timed preview: set by --notify, which a caller passes once its
  *  omarchy-notification-send takes --action, and inherited by the pins and
@@ -486,6 +507,10 @@ captureNotificationArguments(
     const QString &message, const QString &imagePath = {},
     const QString &recentId = {}, bool actions = false,
     const std::function<QString(const QString &)> &text = {});
+/** Looks up the --notify toast wording with `omarchy-i18n`, falling back to
+ *  English when a lookup fails or Omarchy echoes the key. Runs blocking
+ *  subprocesses: call only on a worker thread. */
+[[nodiscard]] std::function<QString(const QString &)> omarchyText();
 /** Starts omarchy-notification-send through the launcher when one is given,
  *  with Open and Edit buttons under --notify, worded in Omarchy's language.
  *  Reading the saved image's size and looking up that wording start
@@ -494,4 +519,5 @@ captureNotificationArguments(
 void sendCaptureNotification(
     const QString &message, const QString &imagePath = {},
     const QString &recentId = {},
-    const std::function<bool(const QString &, const QStringList &)> &launcher = {});
+    const std::function<bool(const QString &, const QStringList &)> &launcher = {},
+    const std::function<QString(const QString &)> &text = {});
