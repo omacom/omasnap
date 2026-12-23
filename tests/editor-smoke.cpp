@@ -25,6 +25,7 @@
 #include "stitch-smoke.hpp"
 #include "scroll-startup-smoke.hpp"
 #include "save-as-smoke.hpp"
+#include "rotation-smoke.hpp"
 #include "stitch.hpp"
 #include "stroke-smoothing-smoke.hpp"
 #include "pin-lifecycle-smoke.hpp"
@@ -2952,7 +2953,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
 
   // Explicit editor Save and Copy + Save close into an unpinned preview that
   // points Reveal at the saved PNG. Only Copy + Save changes the clipboard.
-  for (const auto key : {Qt::Key_S, Qt::Key_Return}) {
+  enum class EditorSave { Save, CopyAndSave, RotatedCopyAndSave };
+  for (const auto mode : {EditorSave::Save, EditorSave::CopyAndSave,
+                          EditorSave::RotatedCopyAndSave}) {
+    const bool copy = mode != EditorSave::Save;
     const QTemporaryDir savedDirectory;
     const QByteArray oldOutputDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
     const auto restoreOutput = qScopeGuard([&] {
@@ -2977,11 +2981,22 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       return true;
     });
     editor.show();
+    if (mode == EditorSave::RotatedCopyAndSave) {
+      const int before = editor.operationIndex();
+      QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                       editor.toolbarButtonCenterForTest(QStringLiteral("rotate-clockwise")));
+      if (!QTest::qWaitFor([&] { return editor.operationIndex() == before + 1; }) ||
+          editor.composedSourceForTest().size() != capture.source.size().transposed()) {
+        error = QStringLiteral("Could not rotate the clipboard and preview fixture");
+        return false;
+      }
+    }
     const QImage expected = editor.renderCurrentOutput();
-    QTest::keyClick(&editor, key, key == Qt::Key_S ? Qt::ControlModifier : Qt::NoModifier);
+    QTest::keyClick(&editor, copy ? Qt::Key_Return : Qt::Key_S,
+                     copy ? Qt::NoModifier : Qt::ControlModifier);
     editor.waitForExport();
     OperationLog metadata;
-    const QImage expectedClipboard = key == Qt::Key_S ? previousClipboard : expected;
+    const QImage expectedClipboard = copy ? expected : previousClipboard;
     if (editor.isVisible() || !launchedOnWorker || preview.isEmpty() ||
         !loadOperationLog(operationLogPath(preview), metadata, error) ||
         QFileInfo(metadata.savedPath).absolutePath() != savedDirectory.path() ||
@@ -3102,7 +3117,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
   }
   // Explicit pinning stays on screen, including a text draft committed by
   // Ctrl+P before the renderer takes its snapshot.
-  for (const bool textDraft : {false, true}) {
+  enum class ExplicitPin { Plain, TextDraft, Rotated };
+  for (const auto mode : {ExplicitPin::Plain, ExplicitPin::TextDraft,
+                          ExplicitPin::Rotated}) {
+    const bool textDraft = mode == ExplicitPin::TextDraft;
     CaptureEditor editor(capture, Mode::File);
     editor.setSuppressSnapshots(true);
     QString pin;
@@ -3128,6 +3146,15 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       QTest::keyClicks(draft, QStringLiteral("Keep this annotation"));
       QTest::keyClick(draft, Qt::Key_P, Qt::ControlModifier);
     } else {
+      if (mode == ExplicitPin::Rotated) {
+        const int before = editor.operationIndex();
+        QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                         editor.toolbarButtonCenterForTest(QStringLiteral("rotate-clockwise")));
+        if (!QTest::qWaitFor([&] { return editor.operationIndex() == before + 1; })) {
+          error = QStringLiteral("Could not rotate the explicit pin fixture");
+          return false;
+        }
+      }
       QTest::keyClick(&editor, Qt::Key_P, Qt::ControlModifier);
     }
     for (int attempt = 0; attempt < 500 && editor.isVisible(); ++attempt)
@@ -3154,6 +3181,12 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
     CaptureEditor pinnedEditor(restored, Mode::File, QuickOutputMode::None, log);
     pinnedEditor.setPinDocument(document);
     pinnedEditor.show();
+    if (!QTest::qWaitFor([&] {
+          return pinnedEditor.currentSelection().size() == editor.currentSelection().size();
+        })) {
+      error = QStringLiteral("Could not restore the pin's rotated document");
+      return false;
+    }
     const qsizetype count = listRecentSnaps(false).size();
     QTest::keyClick(&pinnedEditor, Qt::Key_Escape);
     if (!QTest::qWaitFor([&] { return !pinnedEditor.isVisible(); }, 5000) ||
@@ -12959,6 +12992,10 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   if (!runSaveAsSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runRotationSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return EXIT_FAILURE;
   }

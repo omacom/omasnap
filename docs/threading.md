@@ -30,6 +30,7 @@ reading its corresponding worker:
 | `ocrWatcher_` | Renders the OCR crop and runs `tesseract` |
 | `finishWatcher_` | Renders/encodes the export, copies/saves/launches the preview, then records the recent document |
 | `snapshotWatcher_` | Writes the crash-recovery working snapshot + operation log |
+| `rotationWatcher_` | Builds the oriented working raster from the original source and any subsequent cuts |
 | `pinWatcher_` | Renders and launches a pinned compositor window, then records the capture |
 | `recentsWatcher_` | Lists and decodes thumbnails for the recents shelf |
 | `backdropWatcher_` | Decodes an optional user-supplied backdrop image |
