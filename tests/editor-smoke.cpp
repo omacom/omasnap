@@ -741,6 +741,7 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   }
   const auto checkCropHandles = [&](CaptureEditor &target) {
     const QRectF before = target.sourceFrameWidgetRectForTest();
+    const QPointF origin = target.annotationPointToWidgetForTest({});
     const qreal scale = target.editScaleForTest();
     const QImage output = target.renderCurrentOutput();
     const std::array<QPointF, 8> handles{
@@ -757,12 +758,13 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
       QTest::mousePress(&target, Qt::LeftButton, Qt::NoModifier, point);
       QApplication::processEvents();
       if (!target.croppingForTest()) {
-        error = QStringLiteral("Native preview crop handle %1 is missing").arg(index);
+        error = QStringLiteral("Preview crop handle %1 is missing").arg(index);
         return false;
       }
       if (!qFuzzyCompare(target.editScaleForTest(), scale) ||
-          target.sourceFrameWidgetRectForTest() != before) {
-        error = QStringLiteral("Pressing a crop handle rescaled the fractional preview");
+          target.sourceFrameWidgetRectForTest() != before ||
+          target.annotationPointToWidgetForTest({}) != origin) {
+        error = QStringLiteral("Pressing a crop handle moved or rescaled the fractional preview");
         return false;
       }
       QTest::mouseRelease(&target, Qt::LeftButton, Qt::NoModifier, point);
@@ -776,6 +778,11 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   };
   if (!checkCropHandles(editor))
     return false;
+
+  QTest::keyClick(&editor, Qt::Key_Plus, Qt::ControlModifier);
+  if (!checkCropHandles(editor))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_0, Qt::ControlModifier);
 
   // Drag the top-left handle within the first source pixel, out across its
   // left edge, then across both inward edges. A retained pixel must stay
@@ -981,13 +988,26 @@ bool runFractionalRegionPaintingCheck(QString &error, const QString &outputRoot)
   }
   for (int step = 0; step < 4; ++step)
     QTest::keyClick(&eyedropper, Qt::Key_Plus, Qt::ControlModifier);
+  // Map both ends of the zoomed frame back to the exported crop. The
+  // selection starts 0.9 source pixels inside its first row and column.
+  const QRectF zoomedFrame = eyedropper.sourceFrameWidgetRectForTest();
+  for (const QPointF mark : {QPointF(10, 10), QPointF(290, 170)}) {
+    const QPointF local = eyedropper.annotationPointToWidgetForTest(mark) -
+                          zoomedFrame.topLeft();
+    const QPointF pixel(local.x() * pixels.width() / zoomedFrame.width(),
+                        local.y() * pixels.height() / zoomedFrame.height());
+    if (QLineF(pixel, mark + QPointF(0.9, 0.9)).length() > 0.000001) {
+      error = QStringLiteral("Zoomed mark at %1,%2 maps to crop pixel %3,%4")
+                  .arg(mark.x()).arg(mark.y()).arg(pixel.x()).arg(pixel.y());
+      return false;
+    }
+  }
   QTest::keyClick(&eyedropper, Qt::Key_D);
   QTest::keyClick(&eyedropper, Qt::Key_D);
   drag(eyedropper, eyedropper.annotationPointToWidgetForTest({10.2, 20.5}),
         eyedropper.annotationPointToWidgetForTest({65, 45.5}));
   const QImage zoomedOutput = eyedropper.renderCurrentOutput();
   const QImage zoomedPreview = eyedropper.grab().toImage();
-  const QRectF zoomedFrame = eyedropper.sourceFrameWidgetRectForTest();
   for (const int x : {10, 12}) {
     const QPointF at(zoomedFrame.left() + (x + 0.5) * zoomedFrame.width() / pixels.width(),
                      zoomedFrame.top() + 30.5 * zoomedFrame.height() / pixels.height());
@@ -7377,7 +7397,12 @@ bool runCropDragKeepsContentStill(QApplication &application, QString &error) {
             expected.setTop(target.y());
           if (edge.y() > 0)
             expected.setBottom(target.y());
-          const QRectF actual = editor.sourceFrameWidgetRectForTest();
+          // The logical crop follows the pointer. The bitmap includes the
+          // whole source pixels touched by that crop, even at fitted scale.
+          const QRectF actual = editor.editImageRectForTest();
+          const QRect pixels = editor.currentSelection().toAlignedRect();
+          const QRectF bitmap(frame.topLeft() + QPointF(pixels.topLeft()) * scale,
+                              QSizeF(pixels.size()) * scale);
           const QPointF retained =
               landmark -
               (editor.currentSelection().topLeft() - original.topLeft());
@@ -7385,7 +7410,7 @@ bool runCropDragKeepsContentStill(QApplication &application, QString &error) {
               !near(actual.bottomRight(), expected.bottomRight()) ||
               !near(editor.annotationPointToWidgetForTest(retained), fixedPixel) ||
               std::abs(editor.editScaleForTest() - scale) > 0.0001 ||
-              editor.editImageRectForTest() != actual ||
+              editor.sourceFrameWidgetRectForTest() != bitmap ||
               editor.operationIndex() != history ||
               !colorNear(grabLogicalPixel(editor.grab().toImage(), editor,
                                          fixedPixel), landmarkColor, 2)) {
@@ -7456,10 +7481,13 @@ bool runCropDragKeepsContentStill(QApplication &application, QString &error) {
           QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, zoomHandle);
           QTest::mouseMove(&editor, zoomTarget, 20);
           const QRectF live = editor.sourceFrameWidgetRectForTest();
+          const qreal firstPixel = std::floor(editor.currentSelection().left()) -
+                                   std::floor(cropped.left());
           if (zoomedScale <= scale ||
               panned.center().y() - settled.center().y() < 20 ||
               !near(live.topRight(), panned.topRight()) ||
-              std::abs(live.left() - zoomTarget.x()) > 0.01 ||
+              std::abs(editor.editImageRectForTest().left() - zoomTarget.x()) > 0.01 ||
+              std::abs(live.left() - panned.left() - firstPixel * zoomedScale) > 0.01 ||
               std::abs(editor.editScaleForTest() - zoomedScale) > 0.0001) {
             error = QStringLiteral(
                 "Cropping a zoomed, panned image moved its pixels");

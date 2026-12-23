@@ -2256,8 +2256,9 @@ QRectF CaptureEditor::editImageRect() const {
     const qreal scale = cropDragImageRect_.width() / originalSelection_.width();
     const QPointF origin =
         selection_.topLeft() - originalSelection_.topLeft() + canvasRect_.topLeft();
-    return {cropDragImageRect_.topLeft() + origin * scale,
-            canvasRect_.size() * scale};
+    // Anchor the logical canvas at the selection, since the rounded bitmap
+    // can start a fraction of a source pixel earlier.
+    return {dragStart_ + origin * scale, canvasRect_.size() * scale};
   }
   const QRectF base = baseImageRect();
   if (base.isEmpty() || qFuzzyCompare(viewZoom_, 1.0))
@@ -2440,28 +2441,20 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
   if (canvas.isEmpty() || canvasRect_.isEmpty())
     return {};
   const qreal scale = std::max<qreal>(editScale(), 0.001);
-  // At one device pixel per source pixel the frame shows exactly the pixels the
-  // export carries. A selection that lands between source pixels rounds
-  // outward to whole ones in pixelSelection, so the native crop is up to a
-  // pixel wider than the selection itself — and a fractional selection is the
-  // normal case, not an edge one: Wayland pointer coordinates are fixed point.
-  // Drawing that fractional frame resamples the whole capture through a
-  // sub-pixel scale, which reads soft on screen while the export keeps every
-  // native pixel. Snap the frame to the grid the export crops on; the document
-  // keeps its own coordinates, and layers still map through editScale.
+  // At every zoom the bitmap contains the outward-rounded source crop.
+  // Show that full extent at editScale so marks track the same source
+  // pixels from one edge to the other. Only snap at native resolution.
   const QSizeF density = sourcePixelDensity(capture_);
   const qreal deviceRatio = devicePixelRatioF();
   const qreal pixelScale = scale * deviceRatio;
-  const auto nativeAxis = [&](qreal origin, qreal length, qreal axisDensity) {
-    if (!isNativeSourceScale(pixelScale, axisDensity))
-      return length * scale;
+  const auto shownLength = [scale](qreal origin, qreal length, qreal axisDensity) {
     const qreal pixels = std::ceil((origin + length) * axisDensity) -
                          std::floor(origin * axisDensity);
     return pixels / axisDensity * scale;
   };
   const QSizeF shown(
-      nativeAxis(selection_.left(), selection_.width(), density.width()),
-      nativeAxis(selection_.top(), selection_.height(), density.height()));
+      shownLength(selection_.left(), selection_.width(), density.width()),
+      shownLength(selection_.top(), selection_.height(), density.height()));
   const QPointF origin = canvas.topLeft() - canvasRect_.topLeft() * scale;
   // A native-sized image still blurs when its origin is between device pixels
   // (for example an odd logical position on a 1.5x display).
@@ -2469,8 +2462,11 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
   const auto snappedAxis = [&](qreal viewOrigin, qreal dragOrigin,
                                qreal current, qreal original,
                                qreal axisDensity) {
-    if (!isNativeSourceScale(pixelScale, axisDensity))
-      return viewOrigin;
+    if (!isNativeSourceScale(pixelScale, axisDensity)) {
+      // Keep the logical selection anchored as the crop expands outward.
+      const qreal first = std::floor(current * axisDensity);
+      return viewOrigin - (current - first / axisDensity) * scale;
+    }
     if (!cropping)
       return std::round(viewOrigin * deviceRatio) / deviceRatio;
     // Keep retained pixels still by moving the press-time frame only as the
@@ -2488,22 +2484,12 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
 }
 
 QPointF CaptureEditor::annotationWidgetOrigin() const {
-  // On a snapped axis the bitmap begins at the first whole source pixel.
-  // Offset annotations to the actual selection origin, as in the export.
-  QPointF origin = sourceFrameWidgetRect().topLeft();
+  // The bitmap begins at the first whole source pixel at every zoom.
+  const QPointF offset = selectionSourcePixelOffset(capture_, selection_);
   const QSizeF density = sourcePixelDensity(capture_);
   const qreal scale = std::max<qreal>(editScale(), 0.001);
-  const qreal pixelScale = scale * devicePixelRatioF();
-  const bool nativeX = isNativeSourceScale(pixelScale, density.width());
-  const bool nativeY = isNativeSourceScale(pixelScale, density.height());
-  if (!nativeX && !nativeY)
-    return origin;
-  const QPointF offset = selectionSourcePixelOffset(capture_, selection_);
-  if (nativeX)
-    origin.rx() += offset.x() / density.width() * scale;
-  if (nativeY)
-    origin.ry() += offset.y() / density.height() * scale;
-  return origin;
+  return sourceFrameWidgetRect().topLeft() +
+         QPointF(offset.x() / density.width(), offset.y() / density.height()) * scale;
 }
 
 QPointF CaptureEditor::toAnnotationPoint(const QPointF &position) const {
