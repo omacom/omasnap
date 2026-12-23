@@ -419,8 +419,8 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
 [[nodiscard]] QString secureRuntimeDirectory();
 /**
  * Filename-safe token for a window class: lowercase, `[a-z0-9-]` only,
- * last segment of a reverse-DNS class, at most 24 characters. Empty when
- * nothing usable remains.
+ * last segment of a reverse-DNS class or the site of a Chromium web app, at
+ * most 24 characters. Empty when nothing usable remains.
  */
 [[nodiscard]] QString appFilenameSlug(const QString &appClass);
 /**

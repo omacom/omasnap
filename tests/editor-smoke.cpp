@@ -3253,6 +3253,8 @@ bool runScreenshotFilenameChecks(QString &error) {
       {"Code - OSS", "code-oss"},
       {"a.very.long.segment-name-that-keeps-going-on",
        "segment-name-that-keeps"},
+      {"chrome-youtube.com__-Default", "youtube-com"},
+      {"brave-www.example.com__docs_v1.2_start-Profile 1", "example-com"},
       {"---", ""},
       {"", ""},
   };

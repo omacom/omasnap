@@ -1974,10 +1974,16 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
 }
 
 QString appFilenameSlug(const QString &appClass) {
-  // Reverse-DNS classes (org.gnome.Nautilus) name the app in their last
-  // segment; everything before it is noise in a filename.
+  // Chromium web apps (chrome-youtube.com__-Default) are named by their site:
+  // <browser>-<host>_<path>-<profile>, where the path's slashes are
+  // underscores too. Any other reverse-DNS class (org.gnome.Nautilus) names
+  // the app in its last segment; everything before it is noise in a filename.
+  static const QRegularExpression webApp(
+      QStringLiteral("^[a-z]+-(?:www\\.)?([^_]+)__.*-[^-]+$"));
   QString base = appClass;
-  if (const qsizetype dot = base.lastIndexOf(QLatin1Char('.')); dot >= 0)
+  if (const auto match = webApp.match(appClass); match.hasMatch())
+    base = match.captured(1);
+  else if (const qsizetype dot = base.lastIndexOf(QLatin1Char('.')); dot >= 0)
     base = base.mid(dot + 1);
   QString slug;
   bool pendingDash = false;
