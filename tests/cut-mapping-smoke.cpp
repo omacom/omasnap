@@ -14,6 +14,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QPainter>
 #include <QTest>
 
 namespace {
@@ -359,6 +360,46 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
     if (!checkCut(restored, output, QStringLiteral("restored insertion"), error))
       return false;
     restored.close();
+    editor.close();
+  }
+
+  // A dragged region starts partway into the capture. A redaction made before a
+  // cut above it has to move with the picture, or it lets go of what it hid.
+  {
+    constexpr int kHidden = 7;
+    OperationLog log;
+    log.previewSize = source.size();
+    Operation region;
+    region.type = Operation::Type::Crop;
+    region.crop = QRectF(0, 3 * kBand, kWidth, 7 * kBand);
+    Operation hide;
+    hide.type = Operation::Type::Annotate;
+    Annotation solid;
+    solid.id = 1;
+    solid.kind = Annotation::Kind::Redaction;
+    solid.redactionStyle = RedactionStyle::Solid;
+    solid.start = QPointF(0, (kHidden - 3) * kBand);
+    solid.end = QPointF(kWidth, (kHidden - 2) * kBand);
+    hide.annotations = {solid};
+    log.ops = {region, hide};
+    log.index = 2;
+    log.nextId = 2;
+    CaptureEditor editor(fixtureCapture(source),
+                         CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+    editor.applyCutForTest(CutOp{Qt::Horizontal, 5 * kBand, 6 * kBand,
+                                 5 * kBand, 6 * kBand});
+    QImage expected = rowBandsKept(kWidth, kBand, {3, 4, 6, 7, 8, 9});
+    QPainter painter(&expected);
+    painter.fillRect(0, 3 * kBand, kWidth, kBand, QColor(0x12, 0x12, 0x16));
+    painter.end();
+    if (!checkCut(editor, expected,
+                  QStringLiteral("redaction after a cut on a dragged region"),
+                  error))
+      return false;
     editor.close();
   }
 
