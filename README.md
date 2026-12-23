@@ -63,9 +63,13 @@ preview keeps it on screen.
   and drag handles for precise placement. They return on release or cancellation.
 - A subtle dotted image boundary stays visible with every tool. Select mode
   brightens it and shows crop handles when no annotation is selected.
-- Cut tool: drag across a band of the image to remove it and collapse the gap, with a
-  live preview and dashed seam marker while dragging; annotations shift to follow.
-  Hold **Ctrl** (or **Ctrl+X**) to insert a transparent band instead; the toolbar
+- Drag the Cut tool across a band of the image to remove it and close the gap.
+  The preview marks the seam with a dashed line. Annotations inside the band
+  disappear and layers past the cut move with the image. Cuts through a
+  pixelated redaction keep the surviving mosaic tiles in place. Text and
+  numbered markers go with their anchor points. One undo restores the image
+  and its layers.
+  Hold **Ctrl** (or **Ctrl+X**) to insert a transparent band instead. The toolbar
   icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.

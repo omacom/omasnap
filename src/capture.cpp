@@ -943,8 +943,8 @@ QRect redactionPixelRect(const Annotation &annotation, const QSize &imageSize,
       .intersected(QRect(QPoint(), imageSize));
 }
 
-QVector<QColor> aggregateRedactionPalette(const QImage &image,
-                                          const QRect &region) {
+QVector<QColor> aggregateRedactionPalette(const QRect &region,
+                                          const auto &sample) {
   struct Bucket {
     quint64 red = 0;
     quint64 green = 0;
@@ -964,9 +964,8 @@ QVector<QColor> aggregateRedactionPalette(const QImage &image,
        sampleY < region.bottom() + 1.0; sampleY += sampleStride) {
     for (qreal sampleX = region.left() + sampleStride / 2.0;
          sampleX < region.right() + 1.0; sampleX += sampleStride) {
-      const QColor color = image.pixelColor(
-          std::clamp(static_cast<int>(sampleX), region.left(), region.right()),
-          std::clamp(static_cast<int>(sampleY), region.top(), region.bottom()));
+      const QColor color =
+          sample(QPoint(static_cast<int>(sampleX), static_cast<int>(sampleY)));
       const int bucketIndex = (color.red() >> 6) * 16 +
                               (color.green() >> 6) * 4 + (color.blue() >> 6);
       Bucket &bucket = buckets.at(static_cast<std::size_t>(bucketIndex));
@@ -1003,6 +1002,52 @@ QVector<QColor> aggregateRedactionPalette(const QImage &image,
   return palette;
 }
 
+QVector<int> mosaicEdges(int extent, qreal scale) {
+  const int block = std::max(1, qRound(12.0 * scale));
+  QVector<int> ends;
+  for (int start = 0; start < extent; start += block)
+    ends.push_back(std::min(start + block, extent));
+  return ends;
+}
+
+RedactionMosaic makeMosaic(const Annotation &annotation, const QRect &region,
+                           qreal scaleX, qreal scaleY, const auto &sample) {
+  const auto palette = aggregateRedactionPalette(region, sample);
+  quint32 randomState = annotation.redactionSeed;
+  if (randomState == 0) {
+    randomState = static_cast<quint32>(region.x()) * 73856093U ^
+                  static_cast<quint32>(region.y()) * 19349663U ^
+                  static_cast<quint32>(region.width()) * 83492791U ^
+                  static_cast<quint32>(region.height()) * 2654435761U;
+  }
+  RedactionMosaic mosaic;
+  mosaic.columnEnds = mosaicEdges(region.width(), scaleX);
+  mosaic.rowEnds = mosaicEdges(region.height(), scaleY);
+  mosaic.colors.resize(mosaic.columnEnds.size() * mosaic.rowEnds.size());
+  for (QRgb &color : mosaic.colors) {
+    const auto index = nextRedactionRandom(randomState) %
+                       static_cast<quint32>(palette.size());
+    color = palette.at(index).rgb();
+  }
+  return mosaic;
+}
+
+constexpr QRgb kSolidRedaction = qRgb(18, 18, 22);
+
+// Scale shared edges, never individual tile sizes. Even at fractional
+// display scales this covers every pixel of the mask exactly once.
+void fitMosaic(RedactionMosaic &mosaic, QSize size) {
+  const auto fit = [](QVector<int> &ends, int extent) {
+    if (ends.isEmpty() || ends.constLast() == extent)
+      return;
+    const qreal scale = static_cast<qreal>(extent) / ends.constLast();
+    for (int &edge : ends)
+      edge = qRound(edge * scale);
+  };
+  fit(mosaic.columnEnds, size.width());
+  fit(mosaic.rowEnds, size.height());
+}
+
 void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
                      qreal scaleX, qreal scaleY,
                      const QPointF &originOffset = {}) {
@@ -1013,38 +1058,37 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
                                             scaleY, originOffset);
     if (region.isEmpty())
       continue;
-    QVector<QColor> palette;
-    if (annotation.redactionStyle == RedactionStyle::Pixelate)
-      palette = aggregateRedactionPalette(image, region);
+    RedactionMosaic mosaic = annotation.cutMosaic;
+    if (annotation.redactionStyle == RedactionStyle::Pixelate &&
+        mosaic.colors.isEmpty()) {
+      mosaic = makeMosaic(annotation, region, scaleX, scaleY,
+                          [&image](QPoint p) { return image.pixelColor(p); });
+    }
 
     // Finish all source reads before activating a painter on the same image.
     QPainter painter(&image);
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.setRenderHint(QPainter::Antialiasing, false);
     if (annotation.redactionStyle == RedactionStyle::Solid) {
-      painter.fillRect(region, QColor(QStringLiteral("#121216")));
+      painter.fillRect(region, QColor::fromRgb(kSolidRedaction));
       continue;
     }
 
-    quint32 randomState = annotation.redactionSeed;
-    if (randomState == 0) {
-      randomState = static_cast<quint32>(region.x()) * 73856093U ^
-                    static_cast<quint32>(region.y()) * 19349663U ^
-                    static_cast<quint32>(region.width()) * 83492791U ^
-                    static_cast<quint32>(region.height()) * 2654435761U;
-    }
-    const int blockWidth = std::max(1, qRound(12.0 * scaleX));
-    const int blockHeight = std::max(1, qRound(12.0 * scaleY));
-    for (int y = region.top(); y <= region.bottom(); y += blockHeight) {
-      for (int x = region.left(); x <= region.right(); x += blockWidth) {
-        const QColor color = palette.at(
-            static_cast<qsizetype>(nextRedactionRandom(randomState) %
-                                   static_cast<quint32>(palette.size())));
-        painter.fillRect(QRect(x, y,
-                               std::min(blockWidth, region.right() - x + 1),
-                               std::min(blockHeight, region.bottom() - y + 1)),
-                         color);
+    fitMosaic(mosaic, region.size());
+    qsizetype cell = 0;
+    int top = region.top();
+    for (const int row : std::as_const(mosaic.rowEnds)) {
+      const int bottom = region.top() + row;
+      int left = region.left();
+      for (const int column : std::as_const(mosaic.columnEnds)) {
+        const int right = region.left() + column;
+        if (right > left && bottom > top)
+          painter.fillRect(QRect(left, top, right - left, bottom - top),
+                           QColor::fromRgb(mosaic.colors.at(cell)));
+        ++cell;
+        left = right;
       }
+      top = bottom;
     }
   }
 }
@@ -1056,29 +1100,126 @@ QSizeF captureOutputScale(const CaptureData &capture) {
           capture.source.height() / static_cast<qreal>(capture.previewSize.height())};
 }
 
-QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
+QRect pixelSelection(QSize source, QSize preview, const QRectF &selection) {
   const QRectF bounded = selection.normalized().intersected(
-      QRectF(QPointF(), capture.previewSize));
-  const qreal scaleX =
-      capture.source.width() / static_cast<qreal>(capture.previewSize.width());
-  const qreal scaleY =
-      capture.source.height() / static_cast<qreal>(capture.previewSize.height());
+      QRectF(QPointF(), preview));
+  const qreal scaleX = source.width() / static_cast<qreal>(preview.width());
+  const qreal scaleY = source.height() / static_cast<qreal>(preview.height());
   const int left =
       std::clamp(static_cast<int>(std::floor(bounded.left() * scaleX)), 0,
-                 capture.source.width());
+                 source.width());
   const int top =
       std::clamp(static_cast<int>(std::floor(bounded.top() * scaleY)), 0,
-                 capture.source.height());
+                 source.height());
   const int right =
       std::clamp(static_cast<int>(std::ceil(bounded.right() * scaleX)), left,
-                 capture.source.width());
+                 source.width());
   const int bottom =
       std::clamp(static_cast<int>(std::ceil(bounded.bottom() * scaleY)), top,
-                 capture.source.height());
+                 source.height());
   return QRect(QPoint(left, top), QPoint(right - 1, bottom - 1));
 }
 
+QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
+  return pixelSelection(capture.source.size(), capture.previewSize, selection);
+}
+
+// Replay only needs the bounded palette samples, not another full-size
+// composition of the screenshot at every intermediate cut.
+QColor sampleBeforeCut(const QImage &pristine, QPoint point,
+                       const QVector<CutOp> &previous) {
+  for (auto it = previous.crbegin(); it != previous.crend(); ++it) {
+    int &coordinate = it->orientation == Qt::Horizontal ? point.ry() : point.rx();
+    if (coordinate < it->sourceStart)
+      continue;
+    if (it->insert && coordinate < it->sourceEnd)
+      return Qt::transparent;
+    const int band = it->sourceEnd - it->sourceStart;
+    coordinate += it->insert ? -band : band;
+  }
+  return pristine.pixelColor(point);
+}
+
+int mosaicCell(const QVector<int> &ends, int position) {
+  return static_cast<int>(std::upper_bound(ends.begin(), ends.end(), position) -
+                          ends.begin());
+}
+
 } // namespace
+
+void cutRedactionMosaics(QVector<Annotation> &annotations,
+                         const QImage &pristine, QSize sourceSize,
+                         QSize logicalSize, const QRectF &selection,
+                         const QVector<CutOp> &previous, const CutOp &cut) {
+  const QRect crop = pixelSelection(sourceSize, logicalSize, selection);
+  const qreal sx = static_cast<qreal>(sourceSize.width()) / logicalSize.width();
+  const qreal sy = static_cast<qreal>(sourceSize.height()) / logicalSize.height();
+  const QPointF offset(selection.left() * sx - crop.left(),
+                       selection.top() * sy - crop.top());
+  const bool rows = cut.orientation == Qt::Horizontal;
+  struct Mask {
+    Annotation *layer;
+    QRect rect;
+    RedactionMosaic mosaic;
+  };
+  QVector<Mask> masks;
+  for (Annotation &layer : annotations) {
+    if (layer.kind != Annotation::Kind::Redaction)
+      continue;
+    const QRect rect = redactionPixelRect(layer, crop.size(), sx, sy, offset);
+    if (!rect.isEmpty()) {
+      masks.push_back({&layer, rect, layer.cutMosaic});
+      fitMosaic(masks.last().mosaic, rect.size());
+    }
+  }
+
+  // A later redaction samples the already protected pixels beneath it,
+  // just as applyRedactions does. Build those grids only on overlap.
+  const auto prepare = [&](auto &self, qsizetype index) -> void {
+    Mask &mask = masks[index];
+    if (!mask.mosaic.colors.isEmpty())
+      return;
+    mask.mosaic = makeMosaic(*mask.layer, mask.rect, sx, sy, [&](QPoint p) {
+      for (qsizetype i = index; i-- > 0;) {
+        Mask &below = masks[i];
+        if (!below.rect.contains(p))
+          continue;
+        if (below.layer->redactionStyle == RedactionStyle::Solid)
+          return QColor::fromRgb(kSolidRedaction);
+        self(self, i);
+        const auto &grid = below.mosaic;
+        const int x = mosaicCell(grid.columnEnds, p.x() - below.rect.left());
+        const int y = mosaicCell(grid.rowEnds, p.y() - below.rect.top());
+        return QColor::fromRgb(grid.colors.at(y * grid.columnEnds.size() + x));
+      }
+      return sampleBeforeCut(pristine, p + crop.topLeft(), previous);
+    });
+  };
+  for (qsizetype i = 0; i < masks.size(); ++i) {
+    Mask &mask = masks[i];
+    if (mask.layer->redactionStyle != RedactionStyle::Pixelate &&
+        mask.layer->cutMosaic.colors.isEmpty())
+      continue;
+    const int origin = rows ? crop.top() + mask.rect.top()
+                            : crop.left() + mask.rect.left();
+    const int extent = rows ? mask.rect.height() : mask.rect.width();
+    const int lo = std::clamp(cut.sourceStart - origin, 0, extent);
+    const int hi = std::clamp(cut.sourceEnd - origin, 0, extent);
+    if (cut.insert) {
+      if (lo > 0 && lo < extent)
+        mask.layer->cutMosaic = {};
+      continue;
+    }
+    if (hi <= lo || hi - lo == extent)
+      continue;
+    prepare(prepare, i);
+    mask.layer->cutMosaic = mask.mosaic;
+    auto &ends = rows ? mask.layer->cutMosaic.rowEnds
+                      : mask.layer->cutMosaic.columnEnds;
+    for (int &edge : ends)
+      edge -= std::clamp(edge - lo, 0, hi - lo);
+  }
+}
 
 QRectF arrowVisualBounds(const Annotation &annotation, qreal displayScale) {
   return arrowVisualBoundsInternal(annotation, displayScale);

@@ -84,6 +84,256 @@ bool checkCut(const CaptureEditor &editor, const QImage &expected,
   return false;
 }
 
+// Cutting a cropped, annotated screenshot should keep the same pixels as
+// cutting its export, while retaining editable layers and a single undo step.
+bool checkAnnotatedCut(QApplication &application, const QString &outputRoot,
+                       QString &error) {
+  CaptureData capture = fixtureCapture(columnBandImage(384, 48, 10));
+  capture.previewSize = capture.source.size() / 2;
+  capture.monitor.scale = 2.0;
+  capture.monitor.pixelSize = capture.source.size();
+  OperationLog log;
+  Operation crop;
+  crop.type = Operation::Type::Crop;
+  crop.crop = QRectF(48, 32, 160, 144);
+  log.ops.push_back(crop);
+  const auto add = [&](Annotation layer) {
+    layer.id = log.nextId++;
+    Operation op;
+    op.type = Operation::Type::Annotate;
+    op.annotations = {layer};
+    log.ops.push_back(op);
+  };
+  Annotation mask;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.redactionStyle = RedactionStyle::Solid;
+  mask.start = {60, 12};
+  mask.end = {88, 32};
+  add(mask); // entirely inside
+  mask.start = {112, 40};
+  mask.end = {28, 20};
+  add(mask); // spans the seam, drawn right to left
+  mask.start = {42, 54};
+  mask.end = {64, 84};
+  add(mask); // only the left edge survives
+  mask.start = {108, 48};
+  mask.end = {140, 88};
+  mask.redactionStyle = RedactionStyle::Pixelate;
+  mask.redactionSeed = 42;
+  add(mask); // follows the pixels on the right
+  Annotation marker;
+  marker.kind = Annotation::Kind::Marker;
+  marker.start = {72, 74};
+  marker.number = 1;
+  marker.color = Qt::red;
+  add(marker);
+  Annotation line;
+  line.kind = Annotation::Kind::Line;
+  line.start = {20, 106};
+  line.end = {136, 106};
+  line.color = Qt::white;
+  add(line); // crosses the vertical cut and moves up with the row cut
+  log.index = log.ops.size();
+  log.previewSize = capture.previewSize;
+
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  const QImage before = editor.renderCurrentOutput();
+  const auto original = editor.currentAnnotationsForTest();
+  if (!dragCut(application, editor, screenOf(editor, 48, 120),
+               screenOf(editor, 96, 120), error))
+    return false;
+  const QImage narrower = removeBand(before, Qt::Vertical, 96, 192);
+  if (!saveBmp(before, outputRoot + QStringLiteral("-cut-layers-before.bmp"), error) ||
+      !saveBmp(editor.renderCurrentOutput(),
+               outputRoot + QStringLiteral("-cut-layers-after.bmp"), error))
+    return false;
+  if (!checkCut(editor, narrower, QStringLiteral("annotated column cut"), error))
+    return false;
+  const auto &layers = editor.currentAnnotationsForTest();
+  if (layers.size() != 4 || layers[0].id != 2 || layers[1].id != 3 ||
+      layers[2].id != 4 || layers[2].redactionSeed != 42 ||
+      layers[3].end != QPointF(88, 106)) {
+    error = QStringLiteral("Cut left a layer at the seam or replaced a survivor");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (layers != original || editor.renderCurrentOutput() != before) {
+    error = QStringLiteral("Undo did not restore the annotated crop");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  if (!checkCut(editor, narrower, QStringLiteral("redo annotated cut"), error))
+    return false;
+
+  // Remove rows 48..96 of the crop, which are rows 80..128 of the source.
+  editor.applyCutForTest({Qt::Horizontal, 160, 256, 80, 128});
+  const QImage shorter = removeBand(narrower, Qt::Horizontal, 96, 192);
+  if (!checkCut(editor, shorter, QStringLiteral("annotated row cut"), error))
+    return false;
+  if (layers.size() != 2 || layers.first().id != 2 ||
+      layers.last().start != QPointF(20, 58)) {
+    error = QStringLiteral("Row cut did not retain just the spanning mask and line");
+    return false;
+  }
+  if (!editor.waitForSnapshot() ||
+      !loadOperationLog(editor.workingLogPath(), log, error))
+    return false;
+  CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  return checkCut(restored, shorter, QStringLiteral("reopened annotated cut"),
+                  error);
+}
+
+bool checkPixelatedCut(QApplication &application, QString &error) {
+  // All the contrast under the mask is in the rows we remove. Resampling
+  // the shorter image would turn the existing mosaic into a solid block.
+  QImage source(480, 384, QImage::Format_RGB32);
+  source.fill(Qt::darkGray);
+  QPainter(&source).fillRect(0, 132, source.width(), 42, QColor(250, 160, 50));
+  CaptureData capture = fixtureCapture(source);
+  capture.previewSize = source.size() / 2;
+  capture.monitor.scale = 2.0;
+  capture.monitor.pixelSize = source.size();
+  Operation crop;
+  crop.type = Operation::Type::Crop;
+  crop.crop = QRectF(48, 32, 160, 144);
+  Annotation mask;
+  mask.id = 1;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.start = {12, 12};
+  mask.end = {108, 94};
+  mask.redactionStyle = RedactionStyle::Pixelate;
+  mask.redactionSeed = 42;
+  Operation annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.ops = {crop, annotate};
+  log.index = log.ops.size();
+  log.previewSize = capture.previewSize;
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  const auto preview = [&] {
+    const QRectF selection = editor.currentSelection();
+    const QSize size = selection.size().toSize();
+    return applyRedactionsScaled(
+        renderSelectionBase(editor.captureData(), selection, size),
+        editor.currentAnnotationsForTest(), selection, size);
+  };
+  const QImage displayBefore = preview();
+  const QImage before = editor.renderCurrentOutput();
+  if (!dragCut(application, editor, screenOf(editor, 135, 34),
+               screenOf(editor, 135, 55), error))
+    return false;
+  const QImage shorter = removeBand(before, Qt::Horizontal, 68, 110);
+  const auto &layers = editor.currentAnnotationsForTest();
+  if (layers.size() != 1 ||
+      layers.first().redactionStyle != RedactionStyle::Pixelate ||
+      layers.first().end != QPointF(108, 73)) {
+    error = QStringLiteral("Row cut changed the pixelate style or mask geometry");
+    return false;
+  }
+  if (!checkCut(editor, shorter, QStringLiteral("pixelated row cut"), error))
+    return false;
+  if (preview() != removeBand(displayBefore, Qt::Horizontal, 34, 55)) {
+    error = QStringLiteral("Row cut changed the scaled mosaic preview");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (!checkCut(editor, before, QStringLiteral("undo pixelated cut"), error))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  if (!checkCut(editor, shorter, QStringLiteral("redo pixelated cut"), error))
+    return false;
+
+  // Changing the style and switching back must keep the clipped pattern.
+  QTest::keyClick(&editor, Qt::Key_V);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier,
+                    screenOf(editor, 50, 30));
+  QTest::keyClick(&editor, Qt::Key_D);
+  if (layers.first().redactionStyle != RedactionStyle::Solid) {
+    error = QStringLiteral("Clipped mosaic was no longer editable");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_D);
+  editor.applyCutForTest({Qt::Vertical, 154, 212, 77, 106});
+  const QImage smaller = removeBand(shorter, Qt::Vertical, 58, 116);
+  if (!checkCut(editor, smaller, QStringLiteral("pixelated column cut"), error) ||
+      !editor.waitForSnapshot() ||
+      !loadOperationLog(editor.workingLogPath(), log, error))
+    return false;
+  CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  return checkCut(restored, smaller, QStringLiteral("reopened pixelated cuts"),
+                  error);
+}
+
+bool checkOverlappingPixelatedCut(QString &error) {
+  const CaptureData capture = fixtureCapture(rowBandImage(160, 16, 10));
+  Operation trim;
+  trim.type = Operation::Type::Cut;
+  trim.cut = {Qt::Horizontal, 8, 21, 8, 21};
+  Annotation back;
+  back.kind = Annotation::Kind::Redaction;
+  back.id = 1;
+  back.start = {8, 20};
+  back.end = {92, 120};
+  back.redactionSeed = 17;
+  Annotation front = back;
+  front.id = 2;
+  front.start = {118, 104};
+  front.end = {35, 12};
+  front.redactionSeed = 56;
+  Operation annotate;
+  annotate.annotations = {back, front};
+  OperationLog log;
+  log.ops = {trim, annotate};
+  log.index = log.ops.size();
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  const QImage before = editor.renderCurrentOutput();
+  // Remove the top of both masks, then the middle of both shortened grids.
+  editor.applyCutForTest({Qt::Horizontal, 6, 36, 6, 36});
+  const QImage shorter = removeBand(before, Qt::Horizontal, 6, 36);
+  if (!checkCut(editor, shorter, QStringLiteral("overlapping row cut"), error))
+    return false;
+  editor.applyCutForTest({Qt::Horizontal, 18, 37, 18, 37});
+  return checkCut(editor, removeBand(shorter, Qt::Horizontal, 18, 37),
+                  QStringLiteral("repeated overlapping row cut"), error);
+}
+
+bool checkSubpixelCut(QString &error) {
+  CaptureData capture = fixtureCapture(columnBandImage(160, 32, 10));
+  capture.previewSize = capture.source.size() / 2;
+  capture.monitor.scale = 2.0;
+  capture.preserveSourceResolution = true;
+  Annotation mask;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.id = 1;
+  mask.redactionStyle = RedactionStyle::Solid;
+  mask.start = {48, 12};
+  mask.end = {65, 36};
+  Operation annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.ops = {annotate};
+  log.index = 1;
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  const QImage before = editor.renderCurrentOutput();
+  // A drag from 48.5 to 64.5 rounds outward to the entire logical mask
+  // but leaves one protected native column on each side of the seam.
+  editor.applyCutForTest({Qt::Vertical, 97, 129, 48, 65});
+  return checkCut(editor, removeBand(before, Qt::Vertical, 97, 129),
+                  QStringLiteral("subpixel redaction cut"), error);
+}
+
 } // namespace
 
 bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
@@ -93,6 +343,11 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
   constexpr int kBands = 10;
   const QImage source = rowBandImage(kWidth, kBand, kBands);
   QDir().mkpath(QFileInfo(outputRoot).path());
+  if (!checkAnnotatedCut(application, outputRoot, error) ||
+      !checkPixelatedCut(application, error) ||
+      !checkOverlappingPixelatedCut(error) ||
+      !checkSubpixelCut(error))
+    return false;
   if (!saveBmp(source, outputRoot + QStringLiteral("-cut-source.bmp"), error))
     return false;
 

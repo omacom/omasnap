@@ -2978,6 +2978,7 @@ void CaptureEditor::commitOp(Operation op) {
 void CaptureEditor::commitAnnotate(Annotation annotation) {
   if (annotation.id == 0)
     annotation.id = nextAnnotationId_++;
+  annotation.cutMosaic = {};
   Operation op;
   op.type = Operation::Type::Annotate;
   op.annotations = {std::move(annotation)};
@@ -2993,6 +2994,7 @@ void CaptureEditor::commitPatch(const QVector<int> &indices) {
     Annotation annotation = annotations_.at(index);
     if (annotation.id == 0)
       annotation.id = nextAnnotationId_++;
+    annotation.cutMosaic = {};
     op.annotations.push_back(std::move(annotation));
   }
   if (op.annotations.isEmpty())
@@ -3172,6 +3174,8 @@ void CaptureEditor::replayLog() {
   const QSize startSize =
       pristineLogicalSize_.isEmpty() ? capture_.previewSize
                                      : pristineLogicalSize_;
+  QSize logicalSize = startSize;
+  QSize sourceSize = pristineSource_.size();
   QRectF selection{QPointF(), QSizeF(startSize)};
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
@@ -3216,6 +3220,11 @@ void CaptureEditor::replayLog() {
             });
         if (match != annotations.end()) {
           Annotation updated = annotation;
+          // Raising a layer or toggling its style keeps the clipped tiles.
+          // Moving or resizing it samples the newly covered area instead.
+          if (updated.start == match->start && updated.end == match->end &&
+              updated.redactionSeed == match->redactionSeed)
+            updated.cutMosaic = match->cutMosaic;
           annotations.erase(match);
           annotations.push_back(std::move(updated));
         }
@@ -3230,25 +3239,55 @@ void CaptureEditor::replayLog() {
       break;
     case Operation::Type::Cut: {
       const bool horizontal = op.cut.orientation == Qt::Horizontal;
-      // A band is in the capture's coordinates, a layer in the selection's.
-      const qreal corner = horizontal ? selection.top() : selection.left();
-      const qreal lo = op.cut.logicalStart - corner;
-      const qreal hi = op.cut.logicalEnd - corner;
-      const qreal band = hi - lo;
-      for (Annotation &annotation : annotations) {
-        auto shift = [&](QPointF &point) {
-          if (op.cut.insert) {
-            if (horizontal)
-              point.setY(shiftForInsert(point.y(), lo, band));
-            else
-              point.setX(shiftForInsert(point.x(), lo, band));
-            return;
+      int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
+      int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
+      const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
+      const int band = op.cut.logicalEnd - op.cut.logicalStart;
+      if (pixelBand <= 0 || band <= 0 ||
+          (!op.cut.insert && (pixelBand >= pixels || band >= logical)))
+        break;
+
+      cutRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
+                           selection, cuts, op.cut);
+      // The drag rounds outwards independently in native and logical pixels.
+      // Follow the exact source pixels so a fractional cut cannot discard a
+      // redaction that still covers a surviving column or row.
+      const qreal oldScale = static_cast<qreal>(pixels) / logical;
+      const int delta = op.cut.insert ? band : -band;
+      pixels += op.cut.insert ? pixelBand : -pixelBand;
+      logical += delta;
+      const qreal newScale = static_cast<qreal>(pixels) / logical;
+      const qreal origin = horizontal ? selection.top() : selection.left();
+      if (!op.cut.insert) {
+        // Cuts address the whole capture. Layers are relative to this crop.
+        const qreal lo = op.cut.sourceStart / oldScale - origin;
+        const qreal hi = op.cut.sourceEnd / oldScale - origin;
+        // Discard fully removed layers before clamping survivors to the seam.
+        // A label or counter follows its single anchor point.
+        annotations.removeIf([&](const Annotation &annotation) {
+          if (annotation.kind == Annotation::Kind::Text ||
+              annotation.kind == Annotation::Kind::Marker) {
+            const qreal anchor = horizontal ? annotation.start.y()
+                                            : annotation.start.x();
+            return anchor >= lo && anchor < hi;
           }
-          if (horizontal)
-            point.setY(shiftForCut(point.y(), lo, hi));
-          else
-            point.setX(shiftForCut(point.x(), lo, hi));
-        };
+          const QRectF bounds = annotationBounds(annotation);
+          const qreal first = horizontal ? bounds.top() : bounds.left();
+          const qreal last = horizontal ? bounds.bottom() : bounds.right();
+          return first >= lo && first < hi && last <= hi;
+        });
+      }
+      const auto shift = [&](QPointF &point) {
+        qreal &value = horizontal ? point.ry() : point.rx();
+        const qreal pixel = (value + origin) * oldScale;
+        const qreal shifted =
+            op.cut.insert
+                ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
+                : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
+        if (shifted != pixel || oldScale != newScale)
+          value = shifted / newScale - origin;
+      };
+      for (Annotation &annotation : annotations) {
         shift(annotation.start);
         shift(annotation.end);
         if (annotation.curveControl)
@@ -3258,17 +3297,10 @@ void CaptureEditor::replayLog() {
         for (QPointF &point : annotation.rawPoints)
           shift(point);
       }
-      if (band > 0.0) {
-        if (op.cut.insert) {
-          if (horizontal)
-            selection.setHeight(selection.height() + band);
-          else
-            selection.setWidth(selection.width() + band);
-        } else if (horizontal)
-          selection.setHeight(std::max<qreal>(1.0, selection.height() - band));
-        else
-          selection.setWidth(std::max<qreal>(1.0, selection.width() - band));
-      }
+      if (horizontal)
+        selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
+      else
+        selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
       cuts.push_back(op.cut);
       break;
     }
