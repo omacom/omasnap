@@ -655,6 +655,8 @@ private:
   void scheduleSnapshot();
   void startSnapshotRender();
   void pinSnapshot();
+  void applyOperation(OperationBase &state, const Operation &op,
+                      QSize &sourceSize, QSize &logicalSize) const;
   void commitOp(Operation op);
   void commitAnnotate(Annotation annotation);
   void commitPatch(const QVector<int> &indices);

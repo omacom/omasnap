@@ -8,14 +8,19 @@ log (`ops_` in `CaptureEditor`, an ordered `QVector<Operation>` with an
 background choice, adding/patching/deleting an annotation, a cut — appends
 one `Operation`. Undo moves `opIndex_` back; redo moves it forward.
 `CaptureEditor::replayLog()` rebuilds the entire visible state (selection,
-background, annotation list, cuts) by replaying the log from empty up to
+background, annotation list, cuts) by replaying the log from the folded base up to
 `opIndex_`, every time. There is no separate "current annotations" model
 that the log merely mirrors — the log **is** the model.
 
-This is why undo is exact and unlimited within a session, why the crash
-recovery snapshot (`snapshotWatcher_`) can save just the source image plus
+The last 100 operations are undoable. Earlier edits fold into the base.
+When a cut clips a pixelated mask, the base retains the cut and subsequent
+layer and geometry edits needed to reconstruct its tiles from the original
+source. These steps stay outside the undo window. Once no clipped grid
+remains in that prefix, it can fold back into ordinary layer state.
+
+The crash recovery snapshot (`snapshotWatcher_`) can save just the source image plus
 the JSON-serialized log and reconstruct everything on reopen (see
-`recent-snaps.hpp`), and why new annotation kinds or edit actions must be
+`recent-snaps.hpp`), and new annotation kinds or edit actions must be
 expressed as a new `Operation::Type` (or a field on `Annotation`) rather
 than a side channel of editor state — anything that bypasses the log breaks
 undo, crash recovery, and the recents shelf simultaneously.
@@ -95,8 +100,17 @@ still fully undoable because of how they're kept in the log:
   shifts everything after the seam out. The working image (`capture_.source`)
   after a cut is `composeCuts(pristineSource_, cuts_)` — recomputed from the
   untouched original plus the list of cut ops every time the list changes
-  (`CaptureEditor::refreshComposedCapture()`). Undo a cut and the composed
-  image is rebuilt without it; `pristineSource_` was never modified.
+  (`CaptureEditor::refreshComposedCapture()`). Replay maps each layer from
+  crop-relative coordinates to the source pixels at that step, then back
+  using the scale after the cut. The native edges matter because a cut can
+  leave part of a logical pixel protected by a redaction. The preview and
+  export share a mosaic derived from native pixels. Replay clips its tile
+  edges along the cut axis so removing a strip cannot change the palette
+  or shuffle surviving tiles. Later crops hide tiles outside the selection
+  while the grid stays anchored to the full mask. The grid is derived from
+  the log and stays out of the saved document.
+  Fully removed layers drop out of the replayed list. Undo restores them
+  from the log along with the original pixels from `pristineSource_`.
 - **Redaction** exists to permanently destroy sensitive content, so it is
   the one place where "non-destructive until export" would be a bug, not a
   feature: `renderCapture` applies redactions to the cropped pixels
