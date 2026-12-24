@@ -418,12 +418,14 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                                          const QRectF &selection,
                                          const QSize &targetSize);
 /** Prepare native tiles for preview and export. During cut replay, clip the
- *  cells before moving the layer bounds. */
+ *  cells before moving the layer bounds. `previous` and `subjects` are the
+ *  steps already made over `pristine`, as composeSource() takes them. */
 void prepareRedactionMosaics(QVector<Annotation> &annotations,
                              const QImage &pristine, QSize sourceSize,
                              QSize logicalSize, const QRectF &selection,
                              const QVector<CutOp> &previous,
-                             const CutOp *cut = nullptr);
+                             const CutOp *cut = nullptr,
+                             const QVector<SubjectOp> &subjects = {});
 /**
  * Paints redaction annotations over a display-resolution selection image. The
  * source image MUST be the exact selection region scaled to `targetSize`;

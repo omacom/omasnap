@@ -37,6 +37,7 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryFile>
+#include <QVarLengthArray>
 #include <QtTypes>
 
 #include <QUrl>
@@ -1157,20 +1158,39 @@ QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
 // Replay only needs the bounded palette samples, not another full-size
 // composition of the screenshot at every intermediate cut.
 QColor sampleBeforeCut(const QImage &pristine, QPoint point,
-                       const QVector<CutOp> &previous) {
-  for (auto it = previous.crbegin(); it != previous.crend(); ++it) {
-    int &coordinate = it->orientation == Qt::Horizontal ? point.ry() : point.rx();
-    if (coordinate < it->sourceStart)
+                       const QVector<CutOp> &previous,
+                       const QVector<SubjectOp> &subjects) {
+  // Back through the steps composeSource() replays, last one first.
+  QVarLengthArray<int, 4> kept;
+  auto subject = subjects.crbegin();
+  for (qsizetype applied = previous.size();; --applied) {
+    for (; subject != subjects.crend() && subject->afterCuts >= applied; ++subject) {
+      const QPoint inMask = point - subject->at;
+      // What a kept subject took away must not come back as a tile's color.
+      if (!subject->mask.rect().contains(inMask))
+        return Qt::transparent;
+      kept.push_back(qGray(subject->mask.pixel(inMask)));
+    }
+    if (applied == 0)
+      break;
+    const CutOp &cut = previous.at(applied - 1);
+    int &coordinate = cut.orientation == Qt::Horizontal ? point.ry() : point.rx();
+    if (coordinate < cut.sourceStart)
       continue;
-    if (it->insert && coordinate < it->sourceEnd)
+    if (cut.insert && coordinate < cut.sourceEnd)
       return Qt::transparent;
-    const int band = it->sourceEnd - it->sourceStart;
-    coordinate += it->insert ? -band : band;
+    const int band = cut.sourceEnd - cut.sourceStart;
+    coordinate += cut.insert ? -band : band;
   }
   // Match the premultiplied crop used for export. Straight-alpha PNGs can
   // store arbitrary RGB at alpha zero. Never turn it into an opaque tile.
-  const QRgb pixel = pristine.pixelColor(point).rgba();
-  return QColor::fromRgba(qUnpremultiply(qPremultiply(pixel)));
+  QRgb pixel = qUnpremultiply(qPremultiply(pristine.pixelColor(point).rgba()));
+  for (auto alpha = kept.crbegin(); alpha != kept.crend(); ++alpha) {
+    const int a = (qAlpha(pixel) * *alpha + 127) / 255;
+    pixel = qUnpremultiply(
+        qPremultiply(qRgba(qRed(pixel), qGreen(pixel), qBlue(pixel), a)));
+  }
+  return QColor::fromRgba(pixel);
 }
 
 int mosaicCell(const QVector<int> &ends, int position) {
@@ -1183,7 +1203,8 @@ int mosaicCell(const QVector<int> &ends, int position) {
 void prepareRedactionMosaics(QVector<Annotation> &annotations,
                              const QImage &pristine, QSize sourceSize,
                              QSize logicalSize, const QRectF &selection,
-                             const QVector<CutOp> &previous, const CutOp *cut) {
+                             const QVector<CutOp> &previous, const CutOp *cut,
+                             const QVector<SubjectOp> &subjects) {
   if (annotations.isEmpty() || sourceSize.isEmpty() || logicalSize.isEmpty())
     return;
   const QRect crop = pixelSelection(sourceSize, logicalSize, selection);
@@ -1209,7 +1230,7 @@ void prepareRedactionMosaics(QVector<Annotation> &annotations,
       const int y = mosaicCell(grid.rowEnds, p.y() - it->bounds.top());
       return QColor::fromRgb(grid.colors.at(y * grid.columnEnds.size() + x));
     }
-    return sampleBeforeCut(pristine, p + crop.topLeft(), previous);
+    return sampleBeforeCut(pristine, p + crop.topLeft(), previous, subjects);
   };
   for (Annotation &layer : annotations) {
     if (layer.kind != Annotation::Kind::Redaction)

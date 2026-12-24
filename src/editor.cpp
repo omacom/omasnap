@@ -3809,7 +3809,7 @@ void CaptureEditor::replayLog() {
         break;
 
       prepareRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
-                              selection, cuts, &op.cut);
+                              selection, cuts, &op.cut, subjects);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.

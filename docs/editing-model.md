@@ -113,7 +113,8 @@ still fully undoable because of how they're kept in the log:
   the order they were made (`SubjectOp::afterCuts`), from the untouched
   original. The oldest steps dropped from a long log are never subjects:
   without one, what it took away would be back. Nor are they the cuts before
-  one, whose picture its mask is placed in.
+  one, whose picture its mask is placed in. A mosaic rebuilt for a later cut
+  samples through the mask too, so no tile takes a color from what was removed.
 - **Redaction** exists to permanently destroy sensitive content, so it is
   the one place where "non-destructive until export" would be a bug, not a
   feature: `renderCapture` applies redactions to the cropped pixels
