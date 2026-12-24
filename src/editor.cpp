@@ -17,6 +17,7 @@
 #include "startup-timing.hpp"
 #include "state-marker.hpp"
 #include "text-band.hpp"
+#include "text-config.hpp"
 
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -827,6 +828,10 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   startupTimingMark("palette config loaded");
   customColor_ = paletteConfig_.custom;
   backgroundConfig_ = loadBackgroundConfig(defaultConfigPath());
+  const TextConfig textConfig = loadTextConfig(defaultConfigPath());
+  textFont_ = textConfig.defaultFont;
+  textEditFont_ = textConfig.defaultFont;
+  textBackground_ = textConfig.defaultStyle;
   connect(&backdropWatcher_, &QFutureWatcher<QImage>::finished, this,
           [this] { completeBackdropLoad(); });
   connect(&highlighterProbeWatcher_,
