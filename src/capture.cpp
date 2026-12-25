@@ -1881,6 +1881,19 @@ QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
   return {};
 }
 
+QString besideFileTargetPath(const QString &openedPath) {
+  const QFileInfo opened(openedPath);
+  const QDir root(opened.absolutePath());
+  const QString stem = opened.completeBaseName();
+  QString path = root.filePath(stem + QStringLiteral(".png"));
+  if (QFileInfo(path).absoluteFilePath() == opened.absoluteFilePath())
+    path = root.filePath(stem + QStringLiteral("-edited.png"));
+  for (int suffix = 2; QFile::exists(path); ++suffix)
+    path = root.filePath(
+        QStringLiteral("%1-edited-%2.png").arg(stem).arg(suffix));
+  return path;
+}
+
 QString moveSnapshotBesideFile(const QString &sourcePath,
                                const QString &openedPath, QString &error) {
   const QFileInfo opened(openedPath);
@@ -1889,13 +1902,7 @@ QString moveSnapshotBesideFile(const QString &sourcePath,
     error = QStringLiteral("Could not save beside %1").arg(openedPath);
     return {};
   }
-  const QString stem = opened.completeBaseName();
-  QString path = QDir(root).filePath(stem + QStringLiteral(".png"));
-  if (QFileInfo(path).absoluteFilePath() == opened.absoluteFilePath())
-    path = QDir(root).filePath(stem + QStringLiteral("-edited.png"));
-  for (int suffix = 2; QFile::exists(path); ++suffix)
-    path = QDir(root).filePath(
-        QStringLiteral("%1-edited-%2.png").arg(stem).arg(suffix));
+  const QString path = besideFileTargetPath(openedPath);
   if (QFile::rename(sourcePath, path))
     return path;
   if (QFile::copy(sourcePath, path)) {

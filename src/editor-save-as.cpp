@@ -87,11 +87,9 @@ void CaptureEditor::saveAs() {
         if (!directory.isEmpty())
           return QDir(directory).filePath(
               QFileInfo(suggestedScreenshotPath(appSlug)).fileName());
-        if (!opened.isEmpty()) {
-          const QFileInfo file(opened);
-          return QDir(file.absolutePath())
-              .filePath(file.completeBaseName() + QStringLiteral(".png"));
-        }
+        if (!opened.isEmpty() &&
+            QFileInfo(QFileInfo(opened).absolutePath()).isWritable())
+          return besideFileTargetPath(opened);
         return suggestedScreenshotPath(appSlug);
       }));
 }

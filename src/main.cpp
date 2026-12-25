@@ -442,8 +442,21 @@ int main(int argc, char **argv) {
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));
-  if (editingImage && !clipboardInput && QFileInfo::exists(inputName))
-    editor.setOpenedFilePath(inputName);
+  // Only a picture the user opened saves beside itself. Pins, recents and
+  // editor handoffs arrive as private copies; a handoff names the original.
+  const auto isPrivate = [&](const QString &path) {
+    const QString file = QFileInfo(path).absoluteFilePath();
+    return file.startsWith(QDir(runtime).absolutePath() + QLatin1Char('/')) ||
+           file.startsWith(QDir(recentSnapsDirectory()).absolutePath() +
+                           QLatin1Char('/'));
+  };
+  if (parser.isSet(QStringLiteral("opened-file")))
+    editor.setOpenedFilePath(parser.value(QStringLiteral("opened-file")));
+  else if (editingImage && !clipboardInput &&
+           !parser.isSet(QStringLiteral("recent")) &&
+           !parser.isSet(QStringLiteral("pin-document")) &&
+           QFileInfo::exists(inputName) && !isPrivate(inputName))
+    editor.setOpenedFilePath(QFileInfo(inputName).absoluteFilePath());
   startupTimingMark("CaptureEditor constructed");
   editor.setScreen(targetScreen);
   if (windowedEditorProcess && editingImage) {
