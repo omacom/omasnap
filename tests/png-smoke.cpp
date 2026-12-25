@@ -110,10 +110,14 @@ bool runPngSmoke(QString &error) {
     taggedBuffer.open(QIODevice::WriteOnly);
     const bool taggedOk = writePng(source, taggedBuffer);
     const QImage decodedTagged = QImage::fromData(tagged, "PNG");
-    const int expectedDpmX = static_cast<int>(
-        std::lround((72.0 / 0.0254) * (double(size.width()) / double(logical.width()))));
-    const int expectedDpmY = static_cast<int>(
-        std::lround((72.0 / 0.0254) * (double(size.height()) / double(logical.height()))));
+    const int expectedDpmX = logical == size
+        ? 3780
+        : static_cast<int>(
+            std::lround((72.0 / 0.0254) * (double(size.width()) / double(logical.width()))));
+    const int expectedDpmY = logical == size
+        ? 7560
+        : static_cast<int>(
+            std::lround((72.0 / 0.0254) * (double(size.height()) / double(logical.height()))));
     if (!taggedOk || !roundTrip(source, error) ||
         pngLogicalSize(decodedTagged) != logical ||
         decodedTagged.dotsPerMeterX() != expectedDpmX ||
@@ -248,5 +252,36 @@ bool runPngLogicalSizeBoundsSmoke(QString &error) {
                 .arg(scale.height());
     return false;
   }
+
+  // Opening an unedited 300 DPI PNG without an Omasnap logical size tag and
+  // saving it back out must preserve its original print DPI.
+  {
+    constexpr int k300Dpi = 11811; // 300 / 0.0254
+    QImage printPng(64, 48, QImage::Format_ARGB32);
+    printPng.fill(Qt::white);
+    printPng.setDotsPerMeterX(k300Dpi);
+    printPng.setDotsPerMeterY(k300Dpi);
+    CaptureData printCapture;
+    describeFileCapture(printCapture, printPng, {});
+    const QImage rendered = renderCapture(
+        printCapture, QRectF(QPointF(), printCapture.previewSize), {},
+        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
+    QByteArray encoded;
+    QBuffer buffer(&encoded);
+    buffer.open(QIODevice::WriteOnly);
+    if (!writePng(rendered, buffer)) {
+      error = QStringLiteral("Failed to write 300 DPI unedited PNG");
+      return false;
+    }
+    const QImage reloaded = QImage::fromData(encoded, "PNG");
+    if (reloaded.dotsPerMeterX() != k300Dpi ||
+        reloaded.dotsPerMeterY() != k300Dpi) {
+      error = QStringLiteral("Unedited 300 DPI PNG lost its print density: %1x%2")
+                  .arg(reloaded.dotsPerMeterX())
+                  .arg(reloaded.dotsPerMeterY());
+      return false;
+    }
+  }
+
   return true;
 }

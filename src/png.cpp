@@ -56,14 +56,19 @@ void setPngLogicalSize(QImage &image, const QSize &size) {
   if (image.text(kLogicalSizeKey) != text)
     image.setText(kLogicalSizeKey, text);
 
-  const int dpmX = static_cast<int>(
-      std::lround(kDotsPerMeterAt1x * (double(image.width()) / double(size.width()))));
-  const int dpmY = static_cast<int>(
-      std::lround(kDotsPerMeterAt1x * (double(image.height()) / double(size.height()))));
-  if (dpmX > 0 && image.dotsPerMeterX() != dpmX)
-    image.setDotsPerMeterX(dpmX);
-  if (dpmY > 0 && image.dotsPerMeterY() != dpmY)
-    image.setDotsPerMeterY(dpmY);
+  // Only derive pHYs DPI from the logical size when the image is actually
+  // scaled (HiDPI). At 1:1, preserve any existing print/document DPI metadata
+  // (such as a 300 DPI PNG opened via --file and saved without changes).
+  if (size != image.size()) {
+    const int dpmX = static_cast<int>(
+        std::lround(kDotsPerMeterAt1x * (double(image.width()) / double(size.width()))));
+    const int dpmY = static_cast<int>(
+        std::lround(kDotsPerMeterAt1x * (double(image.height()) / double(size.height()))));
+    if (dpmX > 0 && image.dotsPerMeterX() != dpmX)
+      image.setDotsPerMeterX(dpmX);
+    if (dpmY > 0 && image.dotsPerMeterY() != dpmY)
+      image.setDotsPerMeterY(dpmY);
+  }
 }
 
 bool logicalScaleAllowed(const QSize &pixels, const QSize &logical) {
