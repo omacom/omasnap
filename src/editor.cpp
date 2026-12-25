@@ -1642,7 +1642,8 @@ bool CaptureEditor::annotationContains(const Annotation &annotation,
         return band.createStroke(outline).contains(point) ||
                (!edgeOnly && annotation.filled && outline.contains(point));
       }
-      if (edgeOnly && annotation.kind == Annotation::Kind::Redaction) {
+      if (edgeOnly && (annotation.kind == Annotation::Kind::Redaction ||
+                       annotation.kind == Annotation::Kind::Blur)) {
         const QRectF outer =
             bounds.adjusted(kEdgeGrabTolerance, kEdgeGrabTolerance,
                             -kEdgeGrabTolerance, -kEdgeGrabTolerance);
@@ -5238,7 +5239,8 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
       // half pixel keeps a box dragged flat from reading as no frame at all.
       addFrame(widgetRect(body).adjusted(-0.5, -0.5, 0.5, 0.5),
                pen + 0.3 * annotation.cornerRadius * scale + 2.5);
-    } else if (annotation.kind == Annotation::Kind::Redaction) {
+    } else if (annotation.kind == Annotation::Kind::Redaction ||
+               annotation.kind == Annotation::Kind::Blur) {
       add(widgetRect(body.adjusted(-1, -1, 1, 1)));
     } else {
       // Glyphs overhang their metrics box, and an outline halo adds to that.

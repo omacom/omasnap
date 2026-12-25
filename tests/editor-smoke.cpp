@@ -1718,7 +1718,7 @@ bool runCosmeticBlurChecks(QString &error) {
   }
 
   // Interaction: Shift+D arms cosmetic Blur; plain D still arms secure Redact.
-  CaptureEditor editor(capture);
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
   editor.resize(400, 300);
   editor.show();
   QTest::keyClick(&editor, Qt::Key_D, Qt::ShiftModifier);

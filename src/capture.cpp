@@ -1100,6 +1100,22 @@ QRectF spotlightSample(const Annotation &annotation,
                             sourceRect.bottom() - sample.height()));
   return sample;
 }
+
+// The source pixels a cosmetic blur reads, in sourceRect coordinates.
+QRectF blurSample(const Annotation &annotation, const QRectF &targetBounds,
+                  const QRectF &sourceRect) {
+  const QRectF region = QRectF(annotation.start, annotation.end)
+                            .normalized()
+                            .intersected(targetBounds);
+  if (region.isEmpty())
+    return QRectF();
+  const qreal scaleX = sourceRect.width() / targetBounds.width();
+  const qreal scaleY = sourceRect.height() / targetBounds.height();
+  return QRectF(
+      sourceRect.left() + (region.left() - targetBounds.left()) * scaleX,
+      sourceRect.top() + (region.top() - targetBounds.top()) * scaleY,
+      region.width() * scaleX, region.height() * scaleY);
+}
 } // namespace
 
 QRectF spotlightSampleBounds(const QVector<Annotation> &annotations,
@@ -1112,6 +1128,9 @@ QRectF spotlightSampleBounds(const QVector<Annotation> &annotations,
     if (spotlightOpens(annotation, targetBounds))
       bounds = bounds.united(
           spotlightSample(annotation, targetBounds, sourceRect));
+    // Blurs read the same source patch, so it has to hold their pixels too.
+    else if (annotation.kind == Annotation::Kind::Blur)
+      bounds = bounds.united(blurSample(annotation, targetBounds, sourceRect));
   }
   return bounds;
 }
@@ -1176,8 +1195,6 @@ void paintBlurs(QPainter &painter, const QImage &source,
   if (source.isNull() || targetBounds.isEmpty() || sourceRect.isEmpty())
     return;
 
-  const qreal scaleX = sourceRect.width() / targetBounds.width();
-  const qreal scaleY = sourceRect.height() / targetBounds.height();
   for (const Annotation &annotation : annotations) {
     if (annotation.kind != Annotation::Kind::Blur)
       continue;
@@ -1185,20 +1202,19 @@ void paintBlurs(QPainter &painter, const QImage &source,
         QRectF(annotation.start, annotation.end).normalized().intersected(targetBounds);
     if (region.width() < 1.0 || region.height() < 1.0)
       continue;
-    const QRectF mapped(
-        sourceRect.left() + (region.left() - targetBounds.left()) * scaleX -
-            sourceOrigin.x(),
-        sourceRect.top() + (region.top() - targetBounds.top()) * scaleY -
-            sourceOrigin.y(),
-        region.width() * scaleX, region.height() * scaleY);
+    const QRectF mapped =
+        blurSample(annotation, targetBounds, sourceRect)
+            .translated(-sourceOrigin);
     const QRect sampleRect =
         mapped.toAlignedRect().intersected(source.rect());
     if (sampleRect.isEmpty())
       continue;
     const QImage patch = source.copy(sampleRect);
     const QImage blurred =
-        patch.scaled(qMax(1, sampleRect.width() / 14),
-                     qMax(1, sampleRect.height() / 14),
+        // Sized from the annotation, not the source pixels, so the preview
+        // and a native-resolution export soften by the same amount.
+        patch.scaled(qMax(1, qRound(region.width()) / 14),
+                     qMax(1, qRound(region.height()) / 14),
                      Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     painter.save();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
