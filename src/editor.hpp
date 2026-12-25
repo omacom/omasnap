@@ -383,6 +383,7 @@ public:
   bool waitForRecents();
   /// Whether the shelf is fanned out. Test accessor.
   [[nodiscard]] bool recentsOpenForTest() const { return recentsOpen_; }
+  [[nodiscard]] bool recentsHiddenForTest() const { return recentsHidden_; }
   /// Widget rect of shelf card `index` at its settled position (fanned when
   /// open, stacked when not), or null. Test accessor.
   [[nodiscard]] QRectF recentCardRectForTest(int index) const;
@@ -710,6 +711,7 @@ private:
   void refreshBackdropCache();
   void refreshComposedCapture();
   void runOcr(const QRectF &localSelection = {});
+  void startPendingClipboardCopy();
   void dismissOcrOverlay();
   void paintOcrOverlay(QPainter &painter, const QRectF &image, qreal scale);
   void setStatus(QString status);
@@ -809,6 +811,8 @@ private:
   QFutureWatcher<QVector<RecentSnap>> recentsWatcher_;
   bool recentsLoading_ = false;
   bool recentsOpen_ = false;
+  /// The shelf is opt-in: Space shows or hides it, remembered across captures.
+  bool recentsHidden_ = true;
   int hoveredRecent_ = -1;
   /// 0 = stacked, 1 = fanned; eased between the two by recentsAnimTimer_.
   qreal recentsFan_ = 0.0;
@@ -1033,6 +1037,9 @@ private:
   QString saveAsDirectory_;
   QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;
+  QFutureWatcher<void> clipboardCopyWatcher_;
+  bool clipboardCopyBusy_ = false;
+  QString pendingClipboardHex_;
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
   bool reopenPending_ = false;

@@ -67,6 +67,15 @@ enum class TextBackground { Plain, Pill, Outline };
 enum class TextFont { Neucha, JetBrainsMono, InterDisplay };
 enum class ArrowStyle { Standard, Pointy, Curved, Double };
 
+/** Rebuilt from the log in native pixels. Each cell holds one synthetic,
+ *  opaque color. Duplicate edges represent removed cells. */
+struct RedactionMosaic {
+  QVector<int> columnEnds;
+  QVector<int> rowEnds;
+  QVector<QRgb> colors;
+  bool operator==(const RedactionMosaic &) const = default;
+};
+
 struct Annotation {
   enum class Kind {
     Arrow,
@@ -109,6 +118,7 @@ struct Annotation {
   QVector<QPointF> rawPoints{};
   /// Pen post-stroke smoothing level (0--6); unused by other layer kinds.
   int smoothingLevel = 0;
+  RedactionMosaic redactionMosaic{};
 
   bool operator==(const Annotation &) const = default;
 };
@@ -171,8 +181,10 @@ enum class AnnotationLayer { Redaction, Default };
  * Discovers the focused monitor (name, geometry, scale). Fast: only one
  * `hyprctl monitors` call. Safe to call on the main thread to position the
  * overlay after the pixel capture has already produced a frozen frame.
+ * `timeoutMs` bounds a stalled hyprctl.
  */
-[[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error);
+[[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
+                                       int timeoutMs = 10000);
 /**
  * Discovers every active monitor in one `hyprctl monitors` call, focused or
  * not. Empty with `error` set when Hyprland cannot be asked. Spawns a
@@ -393,6 +405,13 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
 [[nodiscard]] QImage renderSelectionBase(const CaptureData &capture,
                                          const QRectF &selection,
                                          const QSize &targetSize);
+/** Prepare native tiles for preview and export. During cut replay, clip the
+ *  cells before moving the layer bounds. */
+void prepareRedactionMosaics(QVector<Annotation> &annotations,
+                             const QImage &pristine, QSize sourceSize,
+                             QSize logicalSize, const QRectF &selection,
+                             const QVector<CutOp> &previous,
+                             const CutOp *cut = nullptr);
 /**
  * Paints redaction annotations over a display-resolution selection image. The
  * source image MUST be the exact selection region scaled to `targetSize`;

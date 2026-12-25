@@ -17,6 +17,7 @@
 #include "selection-repaint-smoke.hpp"
 #include "overlay-chrome.hpp"
 #include "recent-snaps.hpp"
+#include "state-marker.hpp"
 #include "recent-persistence-smoke.hpp"
 #include "instance-lock-smoke.hpp"
 #include "palette-config-smoke.hpp"
@@ -347,7 +348,7 @@ bool runSelectUndimHoleCheck(QString &error) {
     const QRect windowRect(160, 120, 400, 320);
     CaptureData capture = selectHoleCapture(
         preview, sourceSize, 1.0, QRectF(windowRect),
-        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("one")}});
+        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("one"), {}}});
     CaptureEditor editor(capture, CaptureEditor::CaptureMode::Window);
     prepareSelectEditor(editor, widget);
     QTest::mouseMove(&editor, QPoint(100, 90), 20);
@@ -367,7 +368,7 @@ bool runSelectUndimHoleCheck(QString &error) {
     const QRect windowRect(80, 200, 200, 280);
     CaptureData capture = selectHoleCapture(
         preview, sourceSize, 1.0, QRectF(windowRect),
-        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("rotated")}});
+        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("rotated"), {}}});
     CaptureEditor editor(capture, CaptureEditor::CaptureMode::Window);
     prepareSelectEditor(editor, widget);
     QTest::mouseMove(&editor, QPoint(320, 180), 20);
@@ -423,7 +424,7 @@ bool runSelectUndimHoleCheck(QString &error) {
     const QRect windowRect(160, 120, 400, 320);
     CaptureData capture = selectHoleCapture(
         preview, sourceSize, 2.0, QRectF(windowRect),
-        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("hidpi")}});
+        {{{windowRect}, QStringLiteral("w1"), QStringLiteral("hidpi"), {}}});
     CaptureEditor editor(capture, CaptureEditor::CaptureMode::Window);
     prepareSelectEditor(editor, widget);
     QTest::mouseMove(&editor, QPoint(100, 90), 20);
@@ -453,7 +454,7 @@ bool runMeasurementReadoutCheck(QString &error) {
   capture.source.fill(QColor(QStringLiteral("#6480a0")));
   capture.previewSize = QSize(800, 600);
   capture.windows = {
-      {{80, 80, 300, 220}, QStringLiteral("1"), QStringLiteral("first")}};
+      {{80, 80, 300, 220}, QStringLiteral("1"), QStringLiteral("first"), {}}};
 
   CaptureEditor editor(capture);
   // The readout is overlay-only, so this check never needs the working
@@ -1564,9 +1565,34 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       return false;
     }
     auto *guide = editor.findChild<ShortcutGuide *>();
-    if (!guide || !guide->isVisible() || !guide->expanded()) {
-      error = QStringLiteral("Shortcut guide did not open by default");
+    if (!guide || guide->isVisible() || guide->expanded()) {
+      error = QStringLiteral("Shortcut guide opened without being asked for");
       return false;
+    }
+    const QString shownMarker =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("shortcuts-shown"));
+    QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
+    if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
+      error = QStringLiteral("Question mark did not open the shortcut card");
+      return false;
+    }
+    {
+      CaptureEditor next(capture, mode);
+      next.setSuppressSnapshots(true);
+      next.resize(1200, 800);
+      next.show();
+      if (!QTest::qWaitForWindowExposed(&next)) {
+        error = QStringLiteral("Second shortcut guide window was not exposed");
+        return false;
+      }
+      auto *nextGuide = next.findChild<ShortcutGuide *>();
+      if (!nextGuide || !nextGuide->expanded() || !nextGuide->isVisible()) {
+        error = QStringLiteral("An opened shortcut card was not remembered");
+        return false;
+      }
+      next.close();
     }
     const QPoint local(5, 18);
     const QImage card = guide->grab().toImage();
@@ -1598,32 +1624,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Hiding the shortcut card changed the toolbar");
       return false;
     }
-    const QString hiddenMarker =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
-            .filePath(QStringLiteral("shortcuts-hidden"));
-    if (!QTest::qWaitFor([&] { return QFile::exists(hiddenMarker); })) {
+    if (!QTest::qWaitFor([&] { return !QFile::exists(shownMarker); })) {
       error = QStringLiteral("Closing the shortcut card was not remembered");
       return false;
     }
-    {
-      CaptureEditor next(capture, mode);
-      next.setSuppressSnapshots(true);
-      next.resize(1200, 800);
-      next.show();
-      if (!QTest::qWaitForWindowExposed(&next)) {
-        error = QStringLiteral("Second shortcut guide window was not exposed");
-        return false;
-      }
-      auto *nextGuide = next.findChild<ShortcutGuide *>();
-      if (!nextGuide || nextGuide->expanded() || nextGuide->isVisible()) {
-        error = QStringLiteral("A closed shortcut card reopened on the next capture");
-        return false;
-      }
-      next.close();
-    }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not bring the shortcut card back");
       return false;
     }
@@ -1635,7 +1642,7 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
     }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not reopen a card closed from its header");
       return false;
     }
@@ -1674,22 +1681,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
         return false;
       }
     }
+    // Leave the card closed, as it starts, for the next mode and later tests.
+    guide->setExpanded(false);
     editor.close();
+    finishSavingStateMarkers();
   }
   return true;
 }
-
-// Canvas tests keep the reference card collapsed, as a user can, so its
-// deliberate overlap does not conceal the annotation pixels being tested.
-class CollapseShortcutGuides final : public QObject {
-  bool eventFilter(QObject *watched, QEvent *event) override {
-    if (event->type() == QEvent::Show) {
-      if (auto *guide = qobject_cast<ShortcutGuide *>(watched))
-        guide->setExpanded(false);
-    }
-    return QObject::eventFilter(watched, event);
-  }
-};
 
 bool runTextBandDetectionCheck(QString &error) {
   for (const qreal scale : {1.0, 2.0}) {
@@ -4253,17 +4251,22 @@ bool runEditorWindowConfigCheck(QString &error) {
     error = QStringLiteral("Editor float rule script is wrong");
     return false;
   }
-  const auto writeConf = [&path](const QString &body) {
+  const auto writeConf = [&path, &error](const QString &body) {
     QFile file(path);
-    file.open(QIODevice::WriteOnly | QIODevice::Truncate);
-    file.write(body.toUtf8());
-    file.close();
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+        file.write(body.toUtf8()) == body.toUtf8().size())
+      return true;
+    error = QStringLiteral("Could not write %1").arg(path);
+    return false;
   };
-  writeConf(QStringLiteral("[editor]\nmode = window\n"));
+  if (!writeConf(QStringLiteral("[editor]\nmode = window\n")))
+    return false;
   const bool window = loadEditorWindowMode(path);
-  writeConf(QStringLiteral("[editor]\nmode = overlay\n"));
+  if (!writeConf(QStringLiteral("[editor]\nmode = overlay\n")))
+    return false;
   const bool overlay = loadEditorWindowMode(path);
-  writeConf(QStringLiteral("[output]\ndirectory = /tmp\n"));
+  if (!writeConf(QStringLiteral("[output]\ndirectory = /tmp\n")))
+    return false;
   const bool absent = loadEditorWindowMode(path);
   QFile::remove(path);
   const bool missing =
@@ -4273,9 +4276,11 @@ bool runEditorWindowConfigCheck(QString &error) {
     return false;
   }
 
-  writeConf(QStringLiteral("[editor]\nwindow = tiled\n"));
+  if (!writeConf(QStringLiteral("[editor]\nwindow = tiled\n")))
+    return false;
   const bool tiled = loadEditorWindowFloating(path);
-  writeConf(QStringLiteral("[editor]\nwindow = floating\n"));
+  if (!writeConf(QStringLiteral("[editor]\nwindow = floating\n")))
+    return false;
   const bool floating = loadEditorWindowFloating(path);
   QFile::remove(path);
   const bool floatDefault =
@@ -4285,7 +4290,8 @@ bool runEditorWindowConfigCheck(QString &error) {
     return false;
   }
 
-  writeConf(QStringLiteral("[editor]\nbackdrop = translucent\n"));
+  if (!writeConf(QStringLiteral("[editor]\nbackdrop = translucent\n")))
+    return false;
   const bool translucent = loadEditorWindowBackdropOpaque(path);
   QFile::remove(path);
   const bool opaqueDefault =
@@ -6657,7 +6663,7 @@ bool runOpLogSmoke(QApplication &application, QString &error) {
   }
   capture.previewSize = capture.source.size();
   capture.windows = {
-      {{80, 80, 300, 220}, QStringLiteral("w1"), QStringLiteral("first")}};
+      {{80, 80, 300, 220}, QStringLiteral("w1"), QStringLiteral("first"), {}}};
 
   {
     const QImage original = capture.source.copy();
@@ -7008,7 +7014,41 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Shelf stayed open after the pointer left");
       return false;
     }
+    // Space hides the shelf, and the next overlay remembers it.
+    const QPoint shelfPoint =
+        again.recentCardRectForTest(0).center().toPoint();
+    QTest::keyClick(&again, Qt::Key_Space);
+    application.processEvents();
+    QTest::mouseMove(&again, shelfPoint, 20);
+    application.processEvents();
+    if (!again.recentsHiddenForTest() || again.recentsOpenForTest() ||
+        !again.recentCardRectForTest(0).isNull()) {
+      error = QStringLiteral("Space did not hide the recents shelf");
+      return false;
+    }
     again.close();
+    finishSavingStateMarkers();
+    {
+      CaptureEditor hidden(capture, CaptureEditor::CaptureMode::Region);
+      hidden.resize(800, 600);
+      hidden.show();
+      application.processEvents();
+      hidden.waitForRecents();
+      if (!hidden.recentsHiddenForTest() ||
+          !hidden.recentCardRectForTest(0).isNull()) {
+        error = QStringLiteral("A hidden recents shelf came back next capture");
+        return false;
+      }
+      QTest::keyClick(&hidden, Qt::Key_Space);
+      application.processEvents();
+      if (hidden.recentsHiddenForTest() ||
+          hidden.recentCardRectForTest(0).isNull()) {
+        error = QStringLiteral("Space did not bring the recents shelf back");
+        return false;
+      }
+      hidden.close();
+      finishSavingStateMarkers();
+    }
   }
   shelved = listRecentSnaps(false);
   if (shelved.size() != 1 || shelved.constFirst().sourcePath == firstSource ||
@@ -13134,6 +13174,7 @@ int main(int argc, char **argv) {
   if (!heldLockPath.isEmpty())
     return runInstanceLockHolder(heldLockPath);
 
+  qputenv("QT_QPA_PLATFORMTHEME", "generic"); // as main() does
   QApplication application(argc, argv);
   QCommandLineParser parser;
   parser.setApplicationDescription(QStringLiteral("Omasnap headless smoke checks"));
@@ -13181,6 +13222,9 @@ int main(int argc, char **argv) {
   if (!smokeState.isValid())
     return 18;
   qputenv("XDG_STATE_HOME", smokeState.path().toUtf8());
+  // The recents shelf is opt-in; the shelf tests run with it opted into.
+  setStateMarker(QStringLiteral("recents-shown"), true);
+  finishSavingStateMarkers();
   // Outputs notify through omarchy-notification-send. Answer those with a
   // no-op so a run on a desktop does not post notifications for temporary
   // PNGs that are gone before the daemon loads them.
@@ -13250,8 +13294,6 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 216;
   }
-  CollapseShortcutGuides collapseGuides;
-  application.installEventFilter(&collapseGuides);
   if (parser.isSet(monitorChecksOption)) {
     bool ok = true;
     if (!runMonitorMoveSmoke(application, snapshotError)) {
@@ -13883,8 +13925,8 @@ int main(int argc, char **argv) {
   }
   capture.previewSize = capture.source.size();
   capture.windows = {
-      {{80, 80, 300, 220}, QStringLiteral("1"), QStringLiteral("first")},
-      {{420, 120, 300, 320}, QStringLiteral("2"), QStringLiteral("second")}};
+      {{80, 80, 300, 220}, QStringLiteral("1"), QStringLiteral("first"), {}},
+      {{420, 120, 300, 320}, QStringLiteral("2"), QStringLiteral("second"), {}}};
 
   if (!runCrashSnapshotChecks(capture, snapshotError)) {
     qWarning().noquote() << snapshotError;

@@ -61,13 +61,14 @@ detached. None run inline on the UI thread.
 
 ## Not a dependency: external Qt platform themes
 
-Omarchy exports `QT_QPA_PLATFORMTHEME=gtk3` for the whole session so Qt apps
-match GTK apps. Omasnap overrides it to `generic` (Qt's built-in theme) for
-its own process in `main()` before `QApplication` is constructed: honouring
-the session value loads the `qgtk3` plugin,
-which initialises GTK3, GLib/GIO and dconf inside the process — measured at
-81–112 ms of `QApplication` construction and ~20–24 MiB of RSS on an Omarchy
-laptop — for hand-painted chrome and Qt's built-in file chooser. The only
+Omarchy exports `QT_QPA_PLATFORMTHEME=qtengine` for the whole session so
+third-party Qt apps follow the theme. Omasnap overrides it to `generic` (Qt's
+built-in theme) for its own process in `main()` before `QApplication` is
+constructed, by name, since an empty value would let Qt pick a theme from
+`XDG_CURRENT_DESKTOP`: honouring the session value loads the qtengine plugin
+and its style, which bring in Qt Quick, KF6, the xdgdesktopportal theme and
+libproxy's network stack — 47 more libraries and ~12 MiB of RSS, measured in the editor on an Omarchy
+worker — for hand-painted chrome and Qt's built-in file chooser. The only
 relevant values the external theme supplied were its general and fixed fonts;
 their chrome and application-default replacements
 are pinned by `chromeFont()`, `chromeMonoFont()`, and `chromeDefaultFont()`
@@ -132,7 +133,7 @@ adapted to the existing `QPainterPath` renderer. Its ISC notice is in
 SVG renderer, or theme lookup is needed.
 
 Single, statically-linked-where-practical binary, installed to
-`~/.local/bin/omasnap` (see the repository's `install-omarchy`). Every
+`/usr/bin/omasnap` by its package (`pkgbuilds/omasnap` in omacom/omarchy-pkgs). Every
 dependency added here is weight every user carries on every install and
 every update. If a feature can be built with what's already linked, that's
 the implementation to ship.
