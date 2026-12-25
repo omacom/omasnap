@@ -19,6 +19,8 @@
 #include <QtEndian>
 #include <QtMinMax>
 
+#include <cmath>
+
 namespace {
 QByteArray imageData(const QByteArray &png) {
   QByteArray data;
@@ -106,8 +108,16 @@ bool runPngSmoke(QString &error) {
     QByteArray tagged;
     QBuffer taggedBuffer(&tagged);
     taggedBuffer.open(QIODevice::WriteOnly);
-    if (!writePng(source, taggedBuffer) || !roundTrip(source, error) ||
-        pngLogicalSize(QImage::fromData(tagged, "PNG")) != logical ||
+    const bool taggedOk = writePng(source, taggedBuffer);
+    const QImage decodedTagged = QImage::fromData(tagged, "PNG");
+    const int expectedDpmX = static_cast<int>(
+        std::lround((72.0 / 0.0254) * (double(size.width()) / double(logical.width()))));
+    const int expectedDpmY = static_cast<int>(
+        std::lround((72.0 / 0.0254) * (double(size.height()) / double(logical.height()))));
+    if (!taggedOk || !roundTrip(source, error) ||
+        pngLogicalSize(decodedTagged) != logical ||
+        decodedTagged.dotsPerMeterX() != expectedDpmX ||
+        decodedTagged.dotsPerMeterY() != expectedDpmY ||
         imageData(ordinary).isEmpty() || imageData(ordinary) != imageData(tagged)) {
       error = QStringLiteral("Logical size metadata changed PNG pixels, scale, or fast compression");
       return false;
