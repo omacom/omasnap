@@ -3189,6 +3189,10 @@ void CaptureEditor::replayLog() {
     const Operation &op = ops_.at(index);
     switch (op.type) {
     case Operation::Type::Crop: {
+      // Sample the mask before the crop hides part of it. Rebuilding from
+      // the smaller visible area would recolor the surviving tiles.
+      prepareRedactionMosaics(annotations, pristineSource_, sourceSize,
+                              logicalSize, selection, cuts);
       // Annotation coordinates are relative to the source frame. Preserve
       // their absolute capture position when a later crop moves that frame,
       // matching the live crop-handle preview and making undo/reload stable.
