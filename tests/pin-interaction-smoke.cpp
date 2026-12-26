@@ -156,13 +156,49 @@ bool runPinRevealSmoke(QString &error) {
       error = QStringLiteral("Reference lost the original size or bottom pixels");
       return false;
     }
-    const auto wheel = [&](int delta, Qt::KeyboardModifiers modifiers) {
+    const auto wheel = [&](int delta, Qt::KeyboardModifiers modifiers,
+                           Qt::ScrollPhase phase = Qt::NoScrollPhase) {
       QWheelEvent event(point, pin.mapToGlobal(point), {}, QPoint(0, delta),
-                        Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+                        Qt::NoButton, modifiers, phase, false);
       QApplication::sendEvent(&pin, &event);
     };
+    for (int i = 0; i < 2; ++i) {
+      wheel(-60, Qt::ControlModifier);
+      wheel(-60, Qt::NoModifier);
+    }
+    if (pin.size() != QSize(200, 500) || pin.reference_.opacity() != 100) {
+      error = QStringLiteral("Partial wheel input crossed reference controls");
+      return false;
+    }
+    wheel(-60, Qt::NoModifier, Qt::ScrollBegin);
+    wheel(0, Qt::NoModifier, Qt::ScrollEnd);
+    wheel(-60, Qt::NoModifier, Qt::ScrollUpdate);
+    if (pin.reference_.opacity() != 100) {
+      error = QStringLiteral("A finished swipe changed the next swipe");
+      return false;
+    }
+    wheel(-60, Qt::NoModifier);
+    if (pin.reference_.opacity() != 95) {
+      error = QStringLiteral("Reference lost a continuous partial scroll");
+      return false;
+    }
     wheel(60, Qt::ControlModifier);
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(&pin, &leave);
+    QApplication::sendEvent(&pin, &enter);
     wheel(60, Qt::ControlModifier);
+    if (pin.size() != QSize(200, 500)) {
+      error = QStringLiteral("Leaving a reference retained a partial zoom");
+      return false;
+    }
+    wheel(60, Qt::ControlModifier);
+    if (pin.size() != QSize(220, 550)) {
+      error = QStringLiteral("Reference lost partial unphased wheel input");
+      return false;
+    }
+    QTest::keyClick(&pin, Qt::Key_0);
+    wheel(60, Qt::ControlModifier, Qt::ScrollBegin);
+    wheel(60, Qt::ControlModifier, Qt::ScrollEnd);
     if (pin.size() != QSize(220, 550)) {
       error = QStringLiteral("Reference zoom lost fractional wheel input");
       return false;

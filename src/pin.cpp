@@ -675,6 +675,7 @@ public:
         path_ = pinDocument_->previewPath();
         sharedPath_.clear();
         if (reference_.active()) {
+          wheelRemainder_ = 0;
           reference_.open(image_, referenceArea());
           resizeReference();
         }
@@ -1030,6 +1031,7 @@ protected:
     spreadActive_ = false;
     snapSpot_ = {};
     openButtonWatch();
+    wheelRemainder_ = 0;
     dragWatchTimer_.start();
     updateExpiryPause();
   }
@@ -1491,7 +1493,7 @@ protected:
       referenceRequested_ = !referenceRequested_;
       return;
     }
-    zoomDelta_ = fadeDelta_ = 0;
+    wheelRemainder_ = 0;
     if (reference_.active()) {
       reference_ = {};
       resizeReference();
@@ -1533,12 +1535,20 @@ protected:
     if (!reference_.active() || dragWatchTimer_.isActive())
       return;
     const bool zoom = event->modifiers() == Qt::ControlModifier;
-    if (!zoom && event->modifiers() != Qt::NoModifier)
+    if (!zoom && event->modifiers() != Qt::NoModifier) {
+      wheelRemainder_ = 0;
       return;
-    int &remainder = zoom ? zoomDelta_ : fadeDelta_;
-    remainder += event->angleDelta().y();
-    const int steps = remainder / 120;
-    remainder %= 120;
+    }
+    // Only combine partial steps within the same gesture and control.
+    const int delta = event->angleDelta().y();
+    if (event->phase() == Qt::ScrollBegin || zoom != wheelZoom_ ||
+        (delta != 0 && (delta > 0) != (wheelRemainder_ > 0)))
+      wheelRemainder_ = 0;
+    wheelZoom_ = zoom;
+    const qint64 travel = qint64(wheelRemainder_) + delta;
+    const int steps = static_cast<int>(travel / 120);
+    wheelRemainder_ =
+        event->phase() == Qt::ScrollEnd ? 0 : static_cast<int>(travel % 120);
     if (steps == 0)
       return;
     if (zoom) {
@@ -1588,7 +1598,7 @@ protected:
           return;
         case Qt::Key_0:
           if (reference_.active()) {
-            zoomDelta_ = fadeDelta_ = 0;
+            wheelRemainder_ = 0;
             reference_.reset(referenceArea());
             resizeReference();
             showToast(QStringLiteral("Reset · %1%").arg(reference_.percent()));
@@ -1683,6 +1693,7 @@ protected:
   }
 
   void leaveEvent(QEvent *) override {
+    wheelRemainder_ = 0;
     hovered_ = false;
     updateExpiryPause();
     hoveredControl_ = -1;
@@ -1809,8 +1820,8 @@ private:
   QSize cardSize_;
   bool referenceRequested_ = false;
   bool referenceResizePending_ = false;
-  int zoomDelta_ = 0;
-  int fadeDelta_ = 0;
+  int wheelRemainder_ = 0;
+  bool wheelZoom_ = false;
   QImage image_;
   bool painted_ = false;
   PinExpiry expiry_;
