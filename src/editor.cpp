@@ -307,9 +307,18 @@ qreal toolbarScale(qreal availableWidth) {
       1.0,
       std::max<qreal>(0.1, (availableWidth - sideMargins) / kToolbarWidth));
 }
-// A spotlight at 1x is not a failed zoom, it is a plain highlight: the dimming
-// still isolates the region. Name that state so it reads as somewhere to stop
-// rather than the bottom of a range.
+
+// Wheel steps are 0.25×. Keep the existing 2.0× and 2.5× labels, but
+// don't round 2.25× or 2.75× to a value the user cannot select.
+QString spotlightZoomLabel(qreal magnification) {
+  if (magnification <= 1.0)
+    return QStringLiteral("1× (no zoom)");
+  QString value = QString::number(magnification, 'f', 2);
+  if (value.endsWith(QLatin1Char('0')))
+    value.chop(1);
+  return value + QStringLiteral("×");
+}
+
 /// The whole state of a spotlight in one line. Adjusting one of the three
 /// settings still reports all three: they interact (a ring reads differently
 /// at 3× than at 1×), and the two you are not touching should not have to be
@@ -321,16 +330,14 @@ QString spotlightStatus(SpotlightShape shape, qreal magnification,
                             : shape == SpotlightShape::Rectangle
                                 ? QStringLiteral("rectangle")
                                 : QStringLiteral("rounded");
-  const QString zoom =
-      magnification <= 1.0
-          ? QStringLiteral("no zoom")
-          : QStringLiteral("%1×").arg(magnification, 0, 'f', 1);
+  const QString wheel = magnification <= 1.0
+                            ? QStringLiteral("wheel to zoom")
+                            : QStringLiteral("wheel to 1× for no zoom");
   const QString ring = border <= 0.0
                            ? QStringLiteral("no border")
                            : QStringLiteral("border %1").arg(qRound(border));
-  return QStringLiteral("Spotlight · %1 · %2 · %3 · S cycles shape · wheel "
-                        "zooms · Alt+wheel border")
-      .arg(shapeName, zoom, ring);
+  return QStringLiteral("Spotlight · %1 · %2 · %3 · S shape · %4 · Alt+wheel border")
+      .arg(shapeName, spotlightZoomLabel(magnification), ring, wheel);
 }
 
 } // namespace
@@ -2730,13 +2737,13 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
       fillHint,
       QStringLiteral("Shapes · R rectangle · E ellipse · hover for fill"));
   add(36, QStringLiteral("tool-spotlight"), {},
-      QStringLiteral("Spotlight · S · %1 · %2× · S cycles shape")
+      QStringLiteral("Spotlight · S · %1 · %2 · S cycles shape")
           .arg(spotlightShape_ == SpotlightShape::Ellipse
                    ? QStringLiteral("ellipse")
                    : spotlightShape_ == SpotlightShape::Rectangle
                          ? QStringLiteral("rectangle")
                          : QStringLiteral("rounded"))
-          .arg(spotlightMagnification_, 0, 'f', 1));
+          .arg(spotlightZoomLabel(spotlightMagnification_)));
   add(36, QStringLiteral("tool-redact"), {},
       QStringLiteral("Redact · D · %1 · D again toggles")
           .arg(redactionStyleName(redactionStyle_)));

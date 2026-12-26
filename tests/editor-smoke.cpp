@@ -13161,7 +13161,7 @@ int main(int argc, char **argv) {
         spotlightStatusForTest(SpotlightShape::Ellipse, 1.0, 4.0);
     const QString magnified =
         spotlightStatusForTest(SpotlightShape::Rectangle, 2.0, 0.0);
-    if (!plain.contains(QStringLiteral("no zoom")) ||
+    if (!plain.contains(QStringLiteral("1× (no zoom)")) ||
         !plain.contains(QStringLiteral("ellipse")) ||
         !plain.contains(QStringLiteral("border 4")) ||
         !magnified.contains(QStringLiteral("2.0×")) ||
@@ -13193,6 +13193,7 @@ int main(int argc, char **argv) {
     if (!armed.contains(QStringLiteral("Spotlight")) ||
         !armed.contains(QStringLiteral("ellipse")) ||
         !armed.contains(QStringLiteral("2.0×")) ||
+        !armed.contains(QStringLiteral("1× for no zoom")) ||
         !armed.contains(QStringLiteral("border"))) {
       qWarning().noquote()
           << QStringLiteral("Arming the spotlight did not report it: ") + armed;
@@ -13208,22 +13209,26 @@ int main(int argc, char **argv) {
         QApplication::sendEvent(&editor, &event);
         application.processEvents();
       };
+      const auto checkStatus = [&](const QString &zoom, const QString &ring) {
+        const QString status = editor.statusForTest();
+        if (status.contains(QStringLiteral("ellipse")) &&
+            status.contains(zoom) && status.contains(ring))
+          return true;
+        qWarning().noquote() << "Unexpected spotlight status:" << status;
+        return false;
+      };
       spotlightWheel(Qt::NoModifier);
-      if (editor.statusForTest() !=
-          spotlightStatusForTest(SpotlightShape::Ellipse, 2.25, 4.0)) {
-        qWarning().noquote()
-            << QStringLiteral("Wheel reported only the zoom: ") +
-                   editor.statusForTest();
+      if (!checkStatus(QStringLiteral("2.25×"), QStringLiteral("border 4")))
         return 115;
-      }
       spotlightWheel(Qt::AltModifier);
-      if (editor.statusForTest() !=
-          spotlightStatusForTest(SpotlightShape::Ellipse, 2.25, 6.0)) {
-        qWarning().noquote()
-            << QStringLiteral("Alt+wheel reported only the ring: ") +
-                   editor.statusForTest();
+      if (!checkStatus(QStringLiteral("2.25×"), QStringLiteral("border 6")))
         return 115;
-      }
+      spotlightWheel(Qt::NoModifier);
+      if (!checkStatus(QStringLiteral("2.5×"), QStringLiteral("border 6")))
+        return 115;
+      spotlightWheel(Qt::NoModifier);
+      if (!checkStatus(QStringLiteral("2.75×"), QStringLiteral("border 6")))
+        return 115;
     }
     // S again cycles the shape and says so.
     QTest::keyClick(&editor, Qt::Key_S);
