@@ -3,4 +3,5 @@
 #include <QString>
 
 class QApplication;
-bool runOutputImageSmoke(QApplication &application, QString &error);
+bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
+                         QString &error);

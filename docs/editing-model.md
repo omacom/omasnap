@@ -33,23 +33,27 @@ image as you draw.** Add a rectangle, change your mind, delete it — the
 source pixels underneath were never touched.
 
 Completing a fresh capture copies it and shows a timed preview by default. The
-preview fades after 10 seconds of idle time; its pin button, Ctrl+P, or moving the
+preview fades after 7 seconds of idle time; its pin button, Ctrl+P, or moving the
 preview keeps it, including a drag that only reorders the stack.
 `--editor overlay` or `--editor window` opens annotation before output; `E` or
 `A` in the capture picker toggles the same behavior for that capture, including
 scrolling captures. A pin's Edit button also opens the editor on demand.
-During editing, output happens on **Copy**,
-**Save**, or both together (`CaptureEditor::finish()`), plus pinning a
-snapshot or returning edits to an existing pin. Each render runs off the UI thread (see
+During editing, output happens on **Copy**, **Save**, **Save As**, or both Copy
+and Save together (`CaptureEditor::finish()` / `saveAsToPath()`), plus pinning a snapshot or
+returning edits to an existing pin. Each render runs off the UI thread (see
 [threading.md](threading.md)), and writes the result. Until one of those
-happens, everything remains a log entry you can undo.
+happens, everything remains a log entry you can undo. Successful Save, Save As,
+and Copy + Save actions close the editor and return a fresh timed preview to the
+stack. Its private metadata points to the saved PNG for Reveal and Copy path;
+expiry removes only the runtime copy. An originating preview or pin closes once
+its replacement is ready. Cancelling the chooser or failing to save keeps editing open.
 
-Copy/Save can optionally downscale this completed raster to logical size
-(`output/logical_size`). Resizing runs after rendering, including redaction,
-on the output worker. It never changes the working source, operation log,
-OCR input, or pinned image; native-resolution exports remain the default.
-Working documents retain the original export scale in the log, so rounding
-their logical presentation size does not change output size after reopening.
+With `[output] logical_size = true`, the output worker downsamples the
+completed raster after redaction and annotation. Copy, Save and Save As
+share the flattened image's existing logical dimensions.
+The PNG then opens at 1×, so exporting it again leaves the pixels alone.
+The editable source, OCR input, previews and pins retain
+native resolution. Native output remains the default.
 
 Every completed capture also keeps a private source, operation log, and rendered
 thumbnail in the five-entry recents shelf, including untouched timed previews,
@@ -65,7 +69,7 @@ Opening a pin for annotation leaves its compositor window in place. A private
 copy retains the pristine source and operation log; `Esc` commits any text draft,
 dismisses the annotator, and updates the pin's rendered preview. Reopening reads
 the source and log, so undo still works. Copying, dragging, or revealing the pin
-shares only the rendered preview. The original user file is never overwritten,
+shares only the rendered preview. The pin handoff never overwrites the original user file,
 and the last pin/editor owner removes the private source, log, and preview together.
 
 Scrolling captures retain the monitor's scale when they become editable
@@ -75,6 +79,18 @@ even when the logical size was rounded for a scaled display.
 Flattened pins and previews record the logical size of the entire rendered
 image, including its backdrop and expanded canvas, so reopening them preserves
 their proportions. The editable source's log still uses its original coordinates.
+Flattened PNG exports carry their complete logical dimensions in an
+`Omasnap logical size` text field, including crops, mats, and canvas growth.
+File and clipboard imports read it without needing the private sidecar;
+an editable document's operation log takes precedence. A same-name `.json`
+beside an opened image that is not shaped like an omasnap operation log (an
+object with a numeric `version` and an `ops` array) is another program's file:
+it is ignored, and the image opens without layers. One that does not parse as
+JSON, or is a log of another version, still fails, since it may be omasnap's
+own, cut short or newer. Untagged images retain
+their pixel dimensions: print DPI does not establish screenshot display scale.
+A tag or log whose logical size would mean a scale outside 1 to 4 on either
+axis is ignored, so a hand-made value cannot blow up the frame or the view.
 
 ## The two exceptions, and why they're still safe
 
@@ -82,11 +98,21 @@ Two operations *do* need to touch real pixels before export, and both are
 still fully undoable because of how they're kept in the log:
 
 - **Cut** (`Operation::Type::Cut`) removes a band of the image and shifts
-  everything after it. The working image (`capture_.source`) after a cut is
-  `composeCuts(pristineSource_, cuts_)` — recomputed from the untouched
-  original plus the list of cut ops every time the list changes
-  (`CaptureEditor::refreshComposedCapture()`). Undo a cut and the composed
-  image is rebuilt without it; `pristineSource_` was never modified.
+  everything after it, or **inserts** a transparent band (`cut.insert`) and
+  shifts everything after the seam out. The working image (`capture_.source`)
+  after a cut is `composeCuts(pristineSource_, cuts_)` — recomputed from the
+  untouched original plus the list of cut ops every time the list changes
+  (`CaptureEditor::refreshComposedCapture()`). Replay maps each layer from
+  crop-relative coordinates to the source pixels at that step, then back
+  using the scale after the cut. The native edges matter because a cut can
+  leave part of a logical pixel protected by a redaction. The preview and
+  export share a mosaic derived from native pixels. Replay clips its tile
+  edges along the cut axis so removing a strip cannot change the palette
+  or shuffle surviving tiles. Later crops hide tiles outside the selection
+  while the grid stays anchored to the full mask. The grid is derived from
+  the log and stays out of the saved document.
+  Fully removed layers drop out of the replayed list. Undo restores them
+  from the log along with the original pixels from `pristineSource_`.
 - **Redaction** exists to permanently destroy sensitive content, so it is
   the one place where "non-destructive until export" would be a bug, not a
   feature: `renderCapture` applies redactions to the cropped pixels

@@ -89,16 +89,95 @@ bool runCutSmoke(QString &error) {
     return false;
   }
 
-  // Vertical band removal must preserve alpha: create ARGB32 image with
-  // semi-transparent pixel, remove a vertical band, verify alpha is unchanged.
+  if (shiftForInsert(3.0, 5.0, 4.0) != 3.0 ||
+      shiftForInsert(5.0, 5.0, 4.0) != 9.0 ||
+      shiftForInsert(12.0, 5.0, 4.0) != 16.0) {
+    error = QStringLiteral("shiftForInsert wrong");
+    return false;
+  }
+
+  // Horizontal insert at row 2 of width 2: 10,20, gap, gap, 30,40.
+  const QImage inserted = insertBand(source, Qt::Horizontal, 2, 4);
+  if (inserted.size() != QSize(4, 6) || redAt(inserted, 0, 0) != 10 ||
+      redAt(inserted, 0, 1) != 20 || inserted.pixelColor(0, 2).alpha() != 0 ||
+      inserted.pixelColor(0, 3).alpha() != 0 || redAt(inserted, 0, 4) != 30 ||
+      redAt(inserted, 0, 5) != 40) {
+    error = QStringLiteral("horizontal insertBand produced wrong image");
+    return false;
+  }
+  if (insertBand(source, Qt::Horizontal, 2, 2) != source) {
+    error = QStringLiteral("empty insertBand changed the image");
+    return false;
+  }
+
+  // Derive insertion size after clamping both bounds. Mapping round-off may
+  // put an endpoint just outside the source; it must not create extra space.
+  const QImage clampedRows = insertBand(source, Qt::Horizontal, -5, 1);
+  const QImage columnSource = indexedImage({{1, 2, 3, 4}, {1, 2, 3, 4}});
+  const QImage clampedCols = insertBand(columnSource, Qt::Vertical, 3, 99);
+  if (clampedRows.size() != QSize(4, 5) ||
+      clampedRows.pixelColor(0, 0).alpha() != 0 ||
+      redAt(clampedRows, 0, 1) != 10 || redAt(clampedRows, 0, 4) != 40 ||
+      clampedCols.size() != QSize(5, 2) || redAt(clampedCols, 2, 0) != 3 ||
+      clampedCols.pixelColor(3, 0).alpha() != 0 ||
+      redAt(clampedCols, 4, 0) != 4) {
+    error = QStringLiteral("insertBand bounds handling wrong");
+    return false;
+  }
+
+  const CutOp insertOp{Qt::Vertical, 1, 3, 1, 3, true};
+  const QImage viaOp = applyCutOp(
+      indexedImage({{1, 2, 3, 4}, {1, 2, 3, 4}}), insertOp);
+  if (viaOp.size() != QSize(6, 2) || redAt(viaOp, 0, 0) != 1 ||
+      viaOp.pixelColor(1, 0).alpha() != 0 || redAt(viaOp, 3, 0) != 2) {
+    error = QStringLiteral("applyCutOp insert was not a vertical gap");
+    return false;
+  }
+  if (composedLogicalSize(QSize(100, 80), {insertOp}) != QSize(102, 80)) {
+    error = QStringLiteral("composedLogicalSize did not grow on insert");
+    return false;
+  }
+
+  // Native columns and alpha must survive insertion on scaled images.
+  QImage scaledSource = columnSource;
+  scaledSource.setDevicePixelRatio(2.0);
+  const QImage scaledInsert = insertBand(scaledSource, Qt::Vertical, 1, 3);
+  if (scaledInsert.devicePixelRatio() != 2.0 ||
+      scaledInsert.size() != QSize(6, 2) ||
+      scaledInsert.pixelColor(1, 1).alpha() != 0 ||
+      scaledInsert.pixelColor(2, 1).alpha() != 0 ||
+      scaledInsert.pixelColor(3, 1) != columnSource.pixelColor(1, 1) ||
+      scaledInsert.pixelColor(5, 1) != columnSource.pixelColor(3, 1)) {
+    error = QStringLiteral("scaled insertBand changed native pixels");
+    return false;
+  }
+
+  // Vertical band removal must preserve alpha and native pixel coordinates
+  // on HiDPI images (DPR > 1) when the removed band starts past column 0.
   QImage alphaSource(4, 2, QImage::Format_ARGB32);
+  alphaSource.setDevicePixelRatio(2.0);
   alphaSource.fill(QColor(0, 0, 0, 255)); // Opaque black
-  alphaSource.setPixelColor(2, 0, QColor(255, 0, 0, 128)); // Semi-transparent red
-  const QImage alphaCut = removeBand(alphaSource, Qt::Vertical, 0, 2);
-  if (alphaCut.size() != QSize(2, 2) ||
-      alphaCut.pixelColor(0, 0) != QColor(255, 0, 0, 128) ||
-      alphaCut.pixelColor(0, 1) != QColor(0, 0, 0, 255)) {
-    error = QStringLiteral("vertical removeBand alpha preservation failed");
+  alphaSource.setPixelColor(0, 0, QColor(10, 20, 30, 255));
+  alphaSource.setPixelColor(3, 0, QColor(255, 0, 0, 128)); // Semi-transparent red
+  const QImage alphaCut = removeBand(alphaSource, Qt::Vertical, 1, 3);
+  if (alphaCut.devicePixelRatio() != 2.0 || alphaCut.size() != QSize(2, 2) ||
+      alphaCut.pixelColor(0, 0) != QColor(10, 20, 30, 255) ||
+      alphaCut.pixelColor(1, 0) != QColor(255, 0, 0, 128) ||
+      alphaCut.pixelColor(1, 1) != QColor(0, 0, 0, 255)) {
+    error = QStringLiteral("vertical removeBand HiDPI/alpha preservation failed");
+    return false;
+  }
+
+  // Sub-byte formats (1-bit mono) convert cleanly through the unified path.
+  QImage monoSource(4, 2, QImage::Format_Mono);
+  monoSource.setDevicePixelRatio(2.0);
+  monoSource.fill(0);
+  monoSource.setPixel(3, 0, 1);
+  const QImage monoCut = removeBand(monoSource, Qt::Vertical, 1, 3);
+  if (monoCut.devicePixelRatio() != 2.0 || monoCut.size() != QSize(2, 2) ||
+      monoCut.pixelColor(0, 0) != monoSource.pixelColor(0, 0) ||
+      monoCut.pixelColor(1, 0) != monoSource.pixelColor(3, 0)) {
+    error = QStringLiteral("vertical removeBand mono conversion failed");
     return false;
   }
 

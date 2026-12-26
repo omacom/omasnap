@@ -14,6 +14,7 @@
 #include "icons.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
+#include "startup-timing.hpp"
 
 #include <QApplication>
 #include <QBuffer>
@@ -28,6 +29,7 @@
 #include <QGuiApplication>
 #include <QHash>
 #include <QImage>
+#include <QImageReader>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -35,6 +37,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QProcess>
+#include <QScreen>
 #include <QSocketNotifier>
 #include <QShowEvent>
 #include <QCloseEvent>
@@ -53,6 +56,7 @@
 #include <QWindow>
 #include <Qt>
 
+#include <cerrno>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <unistd.h>
@@ -113,6 +117,15 @@ QString sharedPinPath(const QString &path, const QString &shared,
                       QString &error) {
   if (!shared.isEmpty() && QFileInfo::exists(shared))
     return shared;
+  OperationLog metadata;
+  if (!loadSidecarOperationLog(path, metadata, error))
+    return {};
+  if (!metadata.savedPath.isEmpty()) {
+    if (QFileInfo(metadata.savedPath).isFile())
+      return metadata.savedPath;
+    error = QStringLiteral("Saved screenshot is no longer available");
+    return {};
+  }
   const QFileInfo source(path);
   if (!source.isFile()) {
     error = QStringLiteral("Screenshot file is no longer available");
@@ -569,9 +582,11 @@ struct PinPreview {
   QImage image;
   QByteArray png;
   QImage drag;
+  bool replaced = false;
 };
 
 class PinWindow final : public QWidget {
+  friend bool runPinRevealSmoke(QString &error);
 public:
   explicit PinWindow(QImage image, QString path, const QSize &frame,
                       PinLifetime lifetime = PinLifetime::Persistent)
@@ -648,6 +663,10 @@ public:
     connect(&documentWatcher_, &QFutureWatcher<PinPreview>::finished, this, [this] {
       documentLoading_ = false;
       const auto preview = documentWatcher_.result();
+      if (preview.replaced) {
+        close();
+        return;
+      }
       if (!closing_ && !preview.image.isNull()) {
         image_ = preview.image;
         dragPng_ = preview.png;
@@ -658,6 +677,11 @@ public:
       }
       if (std::exchange(documentReloadPending_, false))
         reloadPinDocument();
+    });
+    toastTimer_.setSingleShot(true);
+    connect(&toastTimer_, &QTimer::timeout, this, [this] {
+      toast_.clear();
+      update();
     });
     using DragPayload = QPair<QByteArray, QImage>;
     auto *payload = new QFutureWatcher<DragPayload>(this);
@@ -825,6 +849,10 @@ protected:
   }
 
   void paintEvent(QPaintEvent *) override {
+    if (!painted_) {
+      startupTimingMark("pin first paint");
+      painted_ = true;
+    }
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -1048,8 +1076,22 @@ protected:
     struct input_event events[16];
     for (;;) {
       const ssize_t bytes = ::read(fd, events, sizeof events);
-      if (bytes <= 0)
+      if (bytes <= 0) {
+        if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+          return;
+        // Device disconnected (e.g. ENODEV) or EOF: drop this broken watch so
+        // QSocketNotifier does not spin at 100% CPU.
+        for (auto it = buttonWatches_.begin(); it != buttonWatches_.end(); ++it) {
+          if (it->first != fd)
+            continue;
+          it->second->setEnabled(false);
+          it->second->deleteLater();
+          ::close(it->first);
+          buttonWatches_.erase(it);
+          break;
+        }
         return;
+      }
       const int count = static_cast<int>(bytes / sizeof(input_event));
       for (int index = 0; index < count; ++index) {
         if (events[index].type != EV_KEY || events[index].code != BTN_LEFT ||
@@ -1256,9 +1298,16 @@ protected:
   }
 
   void copyImage() {
-    runAction([image = image_] {
+    runAction([path = path_, image = image_] {
       QString error;
-      static_cast<void>(copyImageToClipboard(image, error));
+      // Internal thumbnails are display-only. Public --pin files may use
+      // another format, in which case image still holds their full pixels.
+      // A missing internal PNG must fail rather than copy its thumbnail.
+      if (PinSnapshotFile::isOwnedPath(path) ||
+          QImageReader::imageFormat(path) == "png")
+        static_cast<void>(copyPngFileToClipboard(path, error));
+      else
+        static_cast<void>(copyImageToClipboard(image, error));
       return ActionResult{error, {}, {}};
     }, QStringLiteral("Copied to clipboard"));
   }
@@ -1284,15 +1333,17 @@ protected:
   }
 
   void reopenInEditor() {
+    const QString monitor = screen() ? screen()->name() : QString();
     runAction([program = QCoreApplication::applicationFilePath(), path = path_,
-               document = pinDocument_]() mutable -> ActionResult {
+               document = pinDocument_, monitor]() mutable -> ActionResult {
       QString error;
       if (!document)
         document = copyPinDocument(path, error);
       if (!document)
         return {error, {}, {}};
       const QStringList arguments{QStringLiteral("--file"), document->path(),
-                                   QStringLiteral("--pin-document"), document->path()};
+                                   QStringLiteral("--pin-document"), document->path(),
+                                   QStringLiteral("--handoff-monitor"), monitor};
       if (!QProcess::startDetached(program, arguments))
         return {QStringLiteral("Could not start omasnap"), {}, document};
       return {{}, {}, document};
@@ -1309,6 +1360,13 @@ protected:
     documentLoading_ = true;
     documentWatcher_.setFuture(QtConcurrent::run([document = pinDocument_] {
       PinPreview result;
+      OperationLog log;
+      QString error;
+      if (loadOperationLog(operationLogPath(document->path()), log, error) &&
+          !log.savedPath.isEmpty()) {
+        result.replaced = true;
+        return result;
+      }
       QFile file(document->previewPath());
       if (file.open(QIODevice::ReadOnly)) {
         result.png = file.readAll();
@@ -1529,7 +1587,7 @@ private:
     expiry_.setKept(!expiry_.kept());
     QToolTip::hideText();
     showToast(expiry_.kept() ? QStringLiteral("Pinned")
-                             : QStringLiteral("Fades after 10 seconds"));
+                             : QStringLiteral("Fades after 7 seconds"));
   }
 
   QPainterPath cardPath() const {
@@ -1588,10 +1646,7 @@ private:
   void showToast(QString message) {
     toast_ = std::move(message);
     update();
-    QTimer::singleShot(kToastMs, this, [this] {
-      toast_.clear();
-      update();
-    });
+    toastTimer_.start(kToastMs);
   }
 
   // Painting, hover feedback, and clicks all use the same control geometry.
@@ -1622,6 +1677,7 @@ private:
   }
 
   QImage image_;
+  bool painted_ = false;
   PinExpiry expiry_;
   qreal opacity_ = 1.0;
   bool expired_ = false;
@@ -1675,6 +1731,7 @@ private:
   int dragPolls_ = 0;
   int dragStablePolls_ = 0;
   QString toast_;
+  QTimer toastTimer_;
   bool hovered_ = false;
   int hoveredControl_ = -1;
 };
@@ -1682,7 +1739,14 @@ private:
 } // namespace
 
 int runPinnedCapture(const QString &path, PinLifetime lifetime) {
-  QImage image(path);
+  QImage image;
+  {
+    StartupTimingScope timing("load pin display image");
+    if (PinSnapshotFile::isOwnedPath(path))
+      image.load(PinSnapshotFile::thumbnailPath(path));
+    if (image.isNull())
+      image.load(path);
+  }
   if (image.isNull()) {
     qWarning("omasnap: could not load pinned image %s", qUtf8Printable(path));
     return 1;
@@ -1703,6 +1767,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
     const auto result = watcher->result();
     if (!result.first.isEmpty()) {
       window.setPlacementSnapshot(result.first, result.second);
+      startupTimingMark("pin placement complete");
       watcher->deleteLater();
       settle->deleteLater();
     } else if (++attempts < 10) {
@@ -1800,5 +1865,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
     }));
   });
   rules->setFuture(QtConcurrent::run(&pinPool(), applyRules));
-  return QApplication::exec();
+  const int code = QApplication::exec();
+  pinPool().waitForDone();
+  return code;
 }

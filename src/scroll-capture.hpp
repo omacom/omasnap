@@ -16,6 +16,7 @@
 #include "capture.hpp"
 #include "overlay-chrome.hpp"
 #include "stitch.hpp"
+#include "scroll-inject.hpp"
 
 #include <QFuture>
 #include <QImage>
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <functional>
 #include <utility>
 #include <optional>
 
@@ -133,9 +135,14 @@ private:
   /// the worker has stopped.
   struct Worker;
 
+  friend bool runScrollStartupSmoke(QString &error);
   void startCapture(Mode mode, stitch::Axis axis);
+  void startManualCapture();
+  void startInjector(bool continuing);
   void stopWorker();
   void finishCapture();
+  /// Back on the UI thread with the stitched page, or a null image and why.
+  void finishStitched(const QImage &result, const QString &error);
   void cancel();
   /// Region chosen (dragged or restored): remember it, expose the page, hand
   /// the keyboard over by zone, and offer the modes.
@@ -220,9 +227,14 @@ private:
 
   std::unique_ptr<Worker> worker_;
   QFuture<void> workerFuture_;
+  // Changed only after the capture worker stops, so that worker can safely
+  // copy it when queueing a notice. Deferred starts share the same identity.
+  quint64 captureGeneration_ = 0;
   std::atomic<bool> stopRequested_{false};
   /// Auto mode: the injection worker's shared stop flag (it also sets this
   /// itself on any exit) and the capture handshake.
+  // Copied into each setup job; no panel state is accessed on that worker.
+  std::function<decltype(spawnScrollInjector)> injectorStarter_ = spawnScrollInjector;
   std::shared_ptr<std::atomic<bool>> injectorStop_;
   std::shared_ptr<stitch::CaptureHandshake> handshake_;
 };

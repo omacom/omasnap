@@ -6,6 +6,8 @@
 #include <QString>
 
 struct OutputConfig {
+  /** Save fresh captures while retaining clipboard copy and timed preview. */
+  bool autosave = true;
   /** Screenshot directory; empty means `~/Pictures/Screenshots`. */
   QString directory;
   /** Filename pattern without extension. Tokens: `{date}` (yyyy-MM-dd),
@@ -15,7 +17,7 @@ struct OutputConfig {
   bool logicalSize = false;
 };
 
-/** Reads [output] directory, filename, and logical_size. A missing file or key
+/** Reads [output] settings. A missing file or key
  *  leaves the default untouched; `~` in directory expands to $HOME. */
 [[nodiscard]] OutputConfig loadOutputConfig(const QString &filePath);
 
