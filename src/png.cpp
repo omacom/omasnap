@@ -55,20 +55,21 @@ void setPngLogicalSize(QImage &image, const QSize &size) {
   // Avoid detaching an already-tagged full-resolution render at output.
   if (image.text(kLogicalSizeKey) != text)
     image.setText(kLogicalSizeKey, text);
+}
 
-  // Only derive pHYs DPI from the logical size when the image is actually
-  // scaled (HiDPI). At 1:1, preserve any existing print/document DPI metadata
-  // (such as a 300 DPI PNG opened via --file and saved without changes).
-  if (size != image.size()) {
-    const int dpmX = static_cast<int>(
-        std::lround(kDotsPerMeterAt1x * (double(image.width()) / double(size.width()))));
-    const int dpmY = static_cast<int>(
-        std::lround(kDotsPerMeterAt1x * (double(image.height()) / double(size.height()))));
-    if (dpmX > 0 && image.dotsPerMeterX() != dpmX)
-      image.setDotsPerMeterX(dpmX);
-    if (dpmY > 0 && image.dotsPerMeterY() != dpmY)
-      image.setDotsPerMeterY(dpmY);
-  }
+void setPngCaptureDensity(QImage &image, const QSize &logicalSize) {
+  if (image.isNull() || logicalSize.isEmpty() ||
+      logicalSize.width() > image.width() ||
+      logicalSize.height() > image.height())
+    return;
+  const int dpmX = static_cast<int>(std::lround(
+      kDotsPerMeterAt1x * (double(image.width()) / double(logicalSize.width()))));
+  const int dpmY = static_cast<int>(std::lround(
+      kDotsPerMeterAt1x * (double(image.height()) / double(logicalSize.height()))));
+  if (dpmX > 0 && image.dotsPerMeterX() != dpmX)
+    image.setDotsPerMeterX(dpmX);
+  if (dpmY > 0 && image.dotsPerMeterY() != dpmY)
+    image.setDotsPerMeterY(dpmY);
 }
 
 bool logicalScaleAllowed(const QSize &pixels, const QSize &logical) {
@@ -107,8 +108,6 @@ bool writePng(const QImage &image, QIODevice &device) {
   const bool captureSizeOnly = textKeys.size() == 1 &&
                                textKeys.first() == kLogicalSizeKey &&
                                !pngLogicalSize(image).isEmpty();
-  const QColorSpace cs = image.colorSpace();
-  const bool standardSrgb = cs.isValid() && cs == QColorSpace(QColorSpace::SRgb);
   // libdeflate compresses a whole buffer. Keep its extra working memory
   // bounded for long scroll captures, and let Qt preserve uncommon formats
   // and metadata without maintaining a second general-purpose PNG codec.
@@ -116,7 +115,7 @@ bool writePng(const QImage &image, QIODevice &device) {
   if (image.height() > maxFilteredBytes / stride || image.depth() > 32 ||
       format.redSize() > 8 || format.greenSize() > 8 ||
       format.blueSize() > 8 || format.alphaSize() > 8 ||
-      (cs.isValid() && !standardSrgb) || (!textKeys.isEmpty() && !captureSizeOnly) ||
+      image.colorSpace().isValid() || (!textKeys.isEmpty() && !captureSizeOnly) ||
       !image.offset().isNull()) {
     QImageWriter writer(&device, "PNG");
     writer.setCompression(11); // Qt's 0..100 scale maps this to zlib level 1.
@@ -169,14 +168,6 @@ bool writePng(const QImage &image, QIODevice &device) {
   if (device.write("\x89PNG\r\n\x1a\n", 8) != 8 ||
       !writeChunk(device, "IHDR", header))
     return false;
-  if (standardSrgb) {
-    // PNG 1.2 sRGB (perceptual) + recommended gAMA (1/2.2 = 45455).
-    const QByteArray srgb(1, '\0');
-    QByteArray gamma(4, '\0');
-    qToBigEndian(quint32(45455), gamma.data());
-    if (!writeChunk(device, "sRGB", srgb) || !writeChunk(device, "gAMA", gamma))
-      return false;
-  }
   if (image.dotsPerMeterX() > 0 && image.dotsPerMeterY() > 0) {
     QByteArray resolution(9, '\0');
     qToBigEndian(static_cast<quint32>(image.dotsPerMeterX()), resolution.data());
