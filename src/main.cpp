@@ -3,6 +3,7 @@
 #include "capture.hpp"
 #include "chrome-theme.hpp"
 #include "cli-path.hpp"
+#include "clipboard.hpp"
 #include "editor.hpp"
 #include "instance-lock.hpp"
 #include "output-config.hpp"
@@ -40,6 +41,7 @@
 #include <QWindow>
 
 #include <csignal>
+#include <cstring>
 #include <optional>
 #include <cerrno>
 #include <sys/socket.h>
@@ -127,6 +129,12 @@ QByteArray hyprctlOutput(const QStringList &arguments) {
 } // namespace
 
 int main(int argc, char **argv) {
+  // Handle the internal background clipboard helper before constructing
+  // QApplication so it stays single-threaded (safe to fork after set_selection)
+  // and avoids GUI/font/theme startup overhead.
+  if (argc == 2 && std::strcmp(argv[1], "--serve-clipboard") == 0)
+    return runWaylandClipboardServer();
+
   startupTimingMark("entered main");
   QCoreApplication::setApplicationName(QStringLiteral("omasnap"));
   QCoreApplication::setApplicationVersion(QString::fromLatin1(OMASNAP_VERSION));
