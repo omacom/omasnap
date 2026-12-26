@@ -59,7 +59,9 @@ change that touches the principle, not just this summary.
 - **Lean, learned dependencies.** The dependency set is Qt6 + LayerShellQt +
   wayland-client + libdeflate, plus shelling out to a few existing Omarchy tools
   (`hyprctl`, `wl-copy`/`wl-paste`, `tesseract`, `omarchy-notification-send`)
-  instead of linking their equivalents in-process. Know this list before
+  instead of linking their equivalents in-process, and one optional tool,
+  `omalift`, which is not part of a standard install and whose absence leaves
+  Omasnap unchanged. Know this list before
   proposing an addition to it. See [docs/dependencies.md](docs/dependencies.md).
 - **Single small binary.** Everything (capture, editor, pin mode, scroll
   capture) runs from the one `omasnap` executable. Every new dependency or

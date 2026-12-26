@@ -21,6 +21,7 @@
 
 #include <optional>
 #include <memory>
+#include <vector>
 
 class QFileDialog;
 class QKeyEvent;
@@ -53,6 +54,51 @@ class Window;
 /// The edit-phase key guide entries, shared by painting and by the
 /// windowed layout that reserves room for the guide.
 [[nodiscard]] QVector<QPair<QString, QString>> editorHotkeyEntries();
+
+/** The light a lift draws with, worked out on the worker from the cutout's
+ *  alpha: a grid over the cutout, padded on every side, at no more than
+ *  1024 pixels across. */
+struct LiftLight {
+  QSize size;
+  /// Grid pixels per cutout pixel, and the padding in grid pixels.
+  qreal scale = 1.0;
+  qreal pad = 0.0;
+  /// Per grid pixel, what the run's band reads: how far it is from the
+  /// press along the run's lumpy front, in `step`s (the high 16 bits); how
+  /// much of it is subject and the edge the band lights, 0 to 255 (a byte
+  /// each). Zero where the run lights nothing.
+  std::vector<quint32> run;
+  float step = 1.0F;
+  /// The first and last step each grid row holds, so a row the band is
+  /// nowhere near is cleared without being read.
+  std::vector<std::pair<quint16, quint16>> rows;
+  /// Farthest subject pixel from the press, in the same measure as step.
+  float reach = 0.0F;
+  /// The soft light on the edge at rest, on the same grid.
+  QImage edge;
+  /// The raised subject's shadow, small and blurred; it spans the cutout
+  /// and `shadowPad` cutout pixels past it on every side.
+  QImage shadow;
+  qreal shadowPad = 0.0;
+};
+
+/** Where a landed cutout, its light's grid and its shadow sit in the
+ *  editor, in its logical pixels. */
+struct LiftFrame {
+  QRectF cutout;
+  QRectF grid;
+  QRectF shadow;
+};
+
+/** The cutout and its edge's light as they rest, scaled once on the worker
+ *  to the screen's own pixels, so a frame draws them unscaled, with the
+ *  shadow (small, a blur, drawn stretched). */
+struct LiftRest {
+  LiftFrame frame;
+  QImage cutout;
+  QImage shadow;
+  QImage edge;
+};
 
 class CaptureEditor final : public QWidget {
   Q_OBJECT
@@ -260,6 +306,7 @@ private:
     QVector<int> selectedAnnotations;
     int nextMarker = 1;
     QVector<CutOp> cuts;
+    QVector<SubjectOp> subjects;
   };
 
   [[nodiscard]] QRectF annotationBounds(const Annotation &annotation) const;
@@ -381,6 +428,26 @@ public:
   }
   /// Current status line. Test accessor.
   [[nodiscard]] QString statusForTest() const { return status_; }
+  /// Whether omalift is running for a held press, or its cutout is landing.
+  [[nodiscard]] bool liftingForTest() const {
+    return liftState_ == LiftState::Working || liftState_ == LiftState::Landed;
+  }
+  /// The lifted subject up in the editor, its pill, and what is on it.
+  [[nodiscard]] bool editLiftUpForTest() const { return editLiftUp(); }
+  [[nodiscard]] QPoint liftRemoveBackgroundCenterForTest() const {
+    return liftPillRect(LiftAction::RemoveBackground).center().toPoint();
+  }
+  [[nodiscard]] OperationLog operationLogForTest() const { return currentOperationLog(); }
+  [[nodiscard]] QImage liftedCutoutForTest() const { return liftJob_.lift.cutout; }
+  [[nodiscard]] bool marqueeForTest() const { return marqueeSelecting_; }
+  /// Whether the editor's reading ahead has been started, and is running.
+  [[nodiscard]] bool liftReadingForTest() const { return readAhead_ != nullptr; }
+  [[nodiscard]] bool liftReadingRunningForTest() const {
+    return readAhead_ && !readAheadWatcher_.isFinished();
+  }
+  /// Whether omalift was found, so a held press lifts.
+  [[nodiscard]] bool liftAvailableForTest() const { return liftAvailable_; }
+  [[nodiscard]] bool liftLookedUpForTest() const { return liftLookedUp_; }
   /// Text-height I-beam in annotation coordinates, or an empty rect when the
   /// Snap highlighter has no text row near the pointer. Test accessor.
   [[nodiscard]] QRectF highlighterPreviewRectForTest() const;
@@ -681,6 +748,49 @@ private:
   void dismissOcrOverlay();
   void paintOcrOverlay(QPainter &painter, const QRectF &image, qreal scale);
   void setStatus(QString status);
+  /** Subject lifting: omalift runs on a worker for the point pressed and
+   *  held on the edited picture; its cutout rises over the dimmed picture
+   *  and stays up until something is done with it. */
+  void startLift(const QPointF &point);
+  /** Runs omalift for the lift at liftPoint_ on a worker. */
+  void runLift();
+  void cancelLift();
+  /** A lifted subject stays up, with Copy and Remove background beside the
+   *  hand, until one of them, Esc or a press elsewhere puts it back. */
+  enum class LiftAction { None, Copy, RemoveBackground };
+  [[nodiscard]] bool editLiftUp() const;
+  /** The editor's key guide, with Hold when a hold lifts. */
+  [[nodiscard]] QVector<QPair<QString, QString>> editGuideEntries() const;
+  /** Arms a lift for a press on the picture itself in the editor. */
+  void armEditLift();
+  /** Calls off a press that has not lifted yet. */
+  void disarmLift();
+  /** Puts it on the clipboard by itself. */
+  void copyLift();
+  /** Takes away everything round it and crops to it, as one undo step. */
+  void removeLiftBackground();
+  [[nodiscard]] QRectF liftPillRect(LiftAction action = LiftAction::None) const;
+  [[nodiscard]] LiftAction liftActionAt(const QPointF &point) const;
+  void paintLiftPill(QPainter &painter) const;
+  /** Dims the edited picture behind the lift and draws it there. */
+  void paintEditLift(QPainter &painter);
+  /** Reads the edited picture ahead of its lift, unless that reading is
+   *  there already: a second lift of it takes only the quick half. */
+  void readEditAhead();
+  void landLift();
+  void paintLift(QPainter &painter);
+  [[nodiscard]] QRect liftSignRect() const;
+  /** The patch of light that breathes at the press while omalift reads. */
+  [[nodiscard]] QRect liftPatchRect() const;
+  void paintLiftPatch(QPainter &painter, qreal opacity) const;
+  /** Everything the landing paints, from the run to rest. */
+  [[nodiscard]] QRectF liftPaintedRect() const;
+  /** Where the landed cutout, its light's grid and its shadow sit, raised
+   *  by `rise` (1 is not raised; liftRaiseTo() at rest). */
+  [[nodiscard]] LiftFrame liftFrame(qreal rise) const;
+  [[nodiscard]] qreal liftRaiseTo() const;
+  /** The run's band of light at `progress` (0 to 1) into liftRun_. */
+  void renderLiftRun(qreal progress);
   /** Default-layer annotations as the edit view shows them right now. */
   struct LiveLayers {
     /// Committed layers, minus the one being typed into, plus `preview`.
@@ -747,6 +857,8 @@ private:
   QImage pristineSource_;
   QSize pristineLogicalSize_;
   QVector<CutOp> cuts_;
+  /// Kept subjects, replayed among the cuts (composeSource).
+  QVector<SubjectOp> subjects_;
   bool windowedPresentation_ = false;
   ShortcutGuide *shortcutGuide_ = nullptr;
   std::function<bool(const QString &, const QStringList &)> processLauncher_;
@@ -997,9 +1109,80 @@ private:
   QFuture<QString> dismissFuture_;
   QFutureWatcher<void> clipboardCopyWatcher_;
   bool clipboardCopyBusy_ = false;
+  /// A lifted subject waiting to be copied, as pendingClipboardHex_ is; the
+  /// last of the two asked for is the one copied.
+  QImage pendingClipboardSubject_;
+  /// Why the subject being copied was not, filled in on the worker; null
+  /// while something else is copied.
+  std::shared_ptr<QString> subjectCopyError_;
   QString pendingClipboardHex_;
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
+  struct LiftJob {
+    SubjectLift lift;
+    /// Its light and shadow, built on the worker, and how it rests.
+    LiftLight light;
+    LiftRest rest;
+  };
+  enum class LiftState { Idle, Holding, Working, Landed, Nothing };
+  LiftState liftState_ = LiftState::Idle;
+  QTimer liftHoldTimer_;
+  QTimer liftAnimTimer_;
+  /// Steps the patch of light while omalift reads.
+  QTimer liftBreathTimer_;
+  QTimer liftNoticeTimer_;
+  QElapsedTimer liftClock_;
+  /// Where the press was, in widget coordinates.
+  QPointF liftPoint_;
+  /// The picture omalift reads: where it is shown, in widget coordinates,
+  /// its size, and the native pixels of the source it is.
+  QRectF liftView_;
+  QSize liftPictureSize_;
+  QRect liftPixels_;
+  /// The press that started a lift is spent: its release picks nothing.
+  bool liftPressSpent_ = false;
+  std::shared_ptr<std::atomic_bool> liftCancel_;
+  QFutureWatcher<LiftJob> liftWatcher_;
+  LiftJob liftJob_;
+  /// The run's band of light this frame, on the light's grid.
+  QImage liftRun_;
+  QString liftNotice_;
+  /// Whether omalift can lift here (`omalift --check`), asked once off the
+  /// UI thread, and false again after a lift it could not run.
+  bool liftAvailable_ = false;
+  bool liftLookedUp_ = false;
+  /// Why it can't, from subjectLiftUnavailable(); empty when it can.
+  QFutureWatcher<QString> liftLookup_;
+  /** A lift reads the edited picture first (`omalift --save-reading`), into
+   *  a directory of its own under the runtime directory, and lifts from that
+   *  reading; a later lift of the same picture, crop and redactions takes
+   *  only the quick half, a fraction of a second. */
+  struct LiftReadAhead {
+    std::atomic_bool cancel{false};
+    /// Set by the first of the worker and the editor to let go of it; the
+    /// second takes `directory`, which the worker writes before, away.
+    std::atomic_bool released{false};
+    QString directory;
+  };
+  struct LiftReadAheadResult {
+    EncodedFrame frame;
+    LiftReading reading;
+    QString path;
+  };
+  std::shared_ptr<LiftReadAhead> readAhead_;
+  QFutureWatcher<LiftReadAheadResult> readAheadWatcher_;
+  /// What the editor's reading is of, so an edit since makes it stale.
+  struct EditReading {
+    qint64 source = 0;
+    QRectF selection;
+    QVector<Annotation> redactions;
+    bool operator==(const EditReading &) const = default;
+  };
+  std::optional<EditReading> editReading_;
+  /// A lift came before the reading was done: it runs once it is.
+  bool liftWaitsForReading_ = false;
+  /** Stops the reading ahead, if running, and takes its file away. */
+  void dropReadAhead();
   bool reopenPending_ = false;
   /// The region being read (annotation coordinates). While tesseract runs a
   /// scan band sweeps it; once done the recognized text sits over it for a

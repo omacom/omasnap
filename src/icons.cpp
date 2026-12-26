@@ -85,6 +85,16 @@ void drawToolbarIcon(QPainter &painter, const QRectF &bounds,
     pointer.lineTo(9, 21);
     pointer.closeSubpath();
     painter.drawPath(pointer);
+  } else if (action == QStringLiteral("remove-background")) {
+    // What is in the frame stays.
+    for (const QPointF corner : {QPointF(4, 4), QPointF(20, 4), QPointF(20, 20),
+                                 QPointF(4, 20)}) {
+      const qreal in = 4.5;
+      painter.drawLine(corner, corner + QPointF(corner.x() < 12 ? in : -in, 0));
+      painter.drawLine(corner, corner + QPointF(0, corner.y() < 12 ? in : -in));
+    }
+    painter.setBrush(color);
+    painter.drawRoundedRect(QRectF(9.5, 9.5, 5, 5), 1, 1);
   } else if (action == QStringLiteral("tool-line")) {
     painter.drawLine(QPointF(5, 19), QPointF(19, 5));
   } else if (action == QStringLiteral("tool-freehand")) {
