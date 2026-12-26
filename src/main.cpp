@@ -439,6 +439,7 @@ int main(int argc, char **argv) {
   const QSize editingPreview = capture.previewSize;
   CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
                        restoredLog, nullptr, editorWindowMode && !editingImage);
+  editor.rememberToolChoicesAcrossCaptures();
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));

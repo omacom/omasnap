@@ -2373,30 +2373,6 @@ bool annotationKindFromName(const QString &name, Annotation::Kind &kind) {
   return true;
 }
 
-QString arrowStyleName(ArrowStyle style) {
-  switch (style) {
-  case ArrowStyle::Standard:
-    return QStringLiteral("standard");
-  case ArrowStyle::Pointy:
-    return QStringLiteral("pointy");
-  case ArrowStyle::Curved:
-    return QStringLiteral("curved");
-  case ArrowStyle::Double:
-    return QStringLiteral("double");
-  }
-  return QStringLiteral("standard");
-}
-
-ArrowStyle arrowStyleFromName(const QString &name) {
-  if (name == QStringLiteral("pointy"))
-    return ArrowStyle::Pointy;
-  if (name == QStringLiteral("curved"))
-    return ArrowStyle::Curved;
-  if (name == QStringLiteral("double"))
-    return ArrowStyle::Double;
-  return ArrowStyle::Standard;
-}
-
 } // namespace
 
 QString backgroundStyleName(BackgroundStyle style) {
@@ -2443,8 +2419,6 @@ bool backgroundStyleFromName(const QString &name, BackgroundStyle &style) {
   return true;
 }
 
-namespace {
-
 QString textFontStyleName(TextFont textFont) {
   switch (textFont) {
   case TextFont::Neucha:
@@ -2464,6 +2438,82 @@ TextFont textFontFromStyleName(const QString &name) {
     return TextFont::InterDisplay;
   return TextFont::Neucha;
 }
+
+QString arrowStyleSerialName(ArrowStyle style) {
+  switch (style) {
+  case ArrowStyle::Standard:
+    return QStringLiteral("standard");
+  case ArrowStyle::Pointy:
+    return QStringLiteral("pointy");
+  case ArrowStyle::Curved:
+    return QStringLiteral("curved");
+  case ArrowStyle::Double:
+    return QStringLiteral("double");
+  }
+  return QStringLiteral("standard");
+}
+
+ArrowStyle arrowStyleFromSerialName(const QString &name) {
+  if (name == QStringLiteral("pointy"))
+    return ArrowStyle::Pointy;
+  if (name == QStringLiteral("curved"))
+    return ArrowStyle::Curved;
+  if (name == QStringLiteral("double"))
+    return ArrowStyle::Double;
+  return ArrowStyle::Standard;
+}
+
+QString redactionStyleSerialName(RedactionStyle style) {
+  return style == RedactionStyle::Solid ? QStringLiteral("solid")
+                                        : QStringLiteral("pixelate");
+}
+
+RedactionStyle redactionStyleFromSerialName(const QString &name) {
+  return name == QStringLiteral("solid") ? RedactionStyle::Solid
+                                         : RedactionStyle::Pixelate;
+}
+
+QString spotlightShapeSerialName(SpotlightShape shape) {
+  switch (shape) {
+  case SpotlightShape::Ellipse:
+    return QStringLiteral("ellipse");
+  case SpotlightShape::Rectangle:
+    return QStringLiteral("rectangle");
+  case SpotlightShape::RoundedRectangle:
+    return QStringLiteral("rounded");
+  }
+  return QStringLiteral("ellipse");
+}
+
+SpotlightShape spotlightShapeFromSerialName(const QString &name) {
+  if (name == QStringLiteral("rectangle"))
+    return SpotlightShape::Rectangle;
+  if (name == QStringLiteral("rounded"))
+    return SpotlightShape::RoundedRectangle;
+  return SpotlightShape::Ellipse;
+}
+
+QString textBackgroundStyleName(TextBackground background) {
+  switch (background) {
+  case TextBackground::Pill:
+    return QStringLiteral("pill");
+  case TextBackground::Plain:
+    return QStringLiteral("plain");
+  case TextBackground::Outline:
+    return QStringLiteral("outline");
+  }
+  return QStringLiteral("pill");
+}
+
+TextBackground textBackgroundFromStyleName(const QString &name) {
+  if (name == QStringLiteral("plain"))
+    return TextBackground::Plain;
+  if (name == QStringLiteral("outline"))
+    return TextBackground::Outline;
+  return TextBackground::Pill;
+}
+
+namespace {
 
 QString canvasBoundaryModeName(CanvasBoundaryMode mode) {
   switch (mode) {
@@ -2501,7 +2551,7 @@ QJsonObject annotationToJson(const Annotation &annotation) {
   object.insert(QStringLiteral("size"), annotation.size);
   if (annotation.kind == Annotation::Kind::Arrow) {
     object.insert(QStringLiteral("arrowStyle"),
-                  arrowStyleName(annotation.arrowStyle));
+                  arrowStyleSerialName(annotation.arrowStyle));
     if (annotation.curveControl)
       object.insert(QStringLiteral("curveControl"),
                     pointArray(*annotation.curveControl));
@@ -2531,9 +2581,7 @@ QJsonObject annotationToJson(const Annotation &annotation) {
   }
   if (annotation.kind == Annotation::Kind::Redaction) {
     object.insert(QStringLiteral("redactionStyle"),
-                  annotation.redactionStyle == RedactionStyle::Solid
-                      ? QStringLiteral("solid")
-                      : QStringLiteral("pixelate"));
+                  redactionStyleSerialName(annotation.redactionStyle));
     object.insert(QStringLiteral("seed"),
                   QString::number(annotation.redactionSeed));
   }
@@ -2541,19 +2589,13 @@ QJsonObject annotationToJson(const Annotation &annotation) {
     object.insert(QStringLiteral("filled"), true);
   if (annotation.cornerRadius > 0.0)
     object.insert(QStringLiteral("cornerRadius"), annotation.cornerRadius);
-  if (annotation.textBackground == TextBackground::Plain)
-    object.insert(QStringLiteral("textBackground"), QStringLiteral("plain"));
-  else if (annotation.textBackground == TextBackground::Outline)
-    object.insert(QStringLiteral("textBackground"), QStringLiteral("outline"));
+  if (annotation.textBackground != TextBackground::Pill)
+    object.insert(QStringLiteral("textBackground"),
+                  textBackgroundStyleName(annotation.textBackground));
   if (annotation.kind == Annotation::Kind::Spotlight) {
     object.insert(QStringLiteral("magnification"), annotation.magnification);
     object.insert(QStringLiteral("spotlightShape"),
-                  annotation.spotlightShape == SpotlightShape::Rectangle
-                      ? QStringLiteral("rectangle")
-                      : annotation.spotlightShape ==
-                                SpotlightShape::RoundedRectangle
-                            ? QStringLiteral("rounded")
-                            : QStringLiteral("ellipse"));
+                  spotlightShapeSerialName(annotation.spotlightShape));
   }
   return object;
 }
@@ -2572,7 +2614,7 @@ bool annotationFromJson(const QJsonObject &object, Annotation &annotation,
   annotation.color = QColor(object.value(QStringLiteral("color")).toString());
   annotation.size = object.value(QStringLiteral("size")).toDouble(4.0);
   annotation.arrowStyle =
-      arrowStyleFromName(object.value(QStringLiteral("arrowStyle")).toString());
+      arrowStyleFromSerialName(object.value(QStringLiteral("arrowStyle")).toString());
   annotation.curveControl.reset();
   if (annotation.kind == Annotation::Kind::Arrow &&
       object.value(QStringLiteral("curveControl")).isArray())
@@ -2593,32 +2635,19 @@ bool annotationFromJson(const QJsonObject &object, Annotation &annotation,
   annotation.smoothingLevel = std::clamp(
       object.value(QStringLiteral("smoothingLevel")).toInt(0),
       stroke::minimumSmoothingLevel, stroke::maximumSmoothingLevel);
-  const QString redactionStyle =
-      object.value(QStringLiteral("redactionStyle")).toString();
-  annotation.redactionStyle = redactionStyle == QStringLiteral("solid")
-                                  ? RedactionStyle::Solid
-                                  : RedactionStyle::Pixelate;
+  annotation.redactionStyle = redactionStyleFromSerialName(
+      object.value(QStringLiteral("redactionStyle")).toString());
   annotation.redactionSeed =
       object.value(QStringLiteral("seed")).toString().toUInt();
   annotation.filled = object.value(QStringLiteral("filled")).toBool(false);
   annotation.cornerRadius =
       object.value(QStringLiteral("cornerRadius")).toDouble(0.0);
-  const QString textBackground =
-      object.value(QStringLiteral("textBackground")).toString();
-  annotation.textBackground =
-      textBackground == QStringLiteral("plain")    ? TextBackground::Plain
-      : textBackground == QStringLiteral("outline") ? TextBackground::Outline
-                                                    : TextBackground::Pill;
+  annotation.textBackground = textBackgroundFromStyleName(
+      object.value(QStringLiteral("textBackground")).toString());
   annotation.magnification =
       object.value(QStringLiteral("magnification")).toDouble(2.0);
-  const QString spotlightShape =
-      object.value(QStringLiteral("spotlightShape")).toString();
-  annotation.spotlightShape =
-      spotlightShape == QStringLiteral("rectangle")
-          ? SpotlightShape::Rectangle
-          : spotlightShape == QStringLiteral("rounded")
-                ? SpotlightShape::RoundedRectangle
-                : SpotlightShape::Ellipse;
+  annotation.spotlightShape = spotlightShapeFromSerialName(
+      object.value(QStringLiteral("spotlightShape")).toString());
   return true;
 }
 

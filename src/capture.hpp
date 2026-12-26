@@ -320,6 +320,25 @@ void describeFileCapture(CaptureData &capture, QImage image,
  *  doesn't match one. */
 [[nodiscard]] bool backgroundStyleFromName(const QString &name,
                                            BackgroundStyle &style);
+/** Lowercase serialization name ("neucha", "inter-display", ...) for a text
+ *  typeface, used in the operation log and the remembered text font. */
+[[nodiscard]] QString textFontStyleName(TextFont textFont);
+/** Parses a typeface from its serialization name; anything else is Neucha. */
+[[nodiscard]] TextFont textFontFromStyleName(const QString &name);
+/** Lowercase serialization names for an arrow style, a redaction style and
+ *  a spotlight shape, used in the operation log and the remembered tool
+ *  choices. Parsing anything else gives the tool's default. */
+[[nodiscard]] QString arrowStyleSerialName(ArrowStyle style);
+[[nodiscard]] ArrowStyle arrowStyleFromSerialName(const QString &name);
+[[nodiscard]] QString redactionStyleSerialName(RedactionStyle style);
+[[nodiscard]] RedactionStyle redactionStyleFromSerialName(const QString &name);
+[[nodiscard]] QString spotlightShapeSerialName(SpotlightShape shape);
+[[nodiscard]] SpotlightShape spotlightShapeFromSerialName(const QString &name);
+/** Lowercase serialization name ("pill", "plain", "outline") for a text
+ *  style, used in the operation log and the remembered text style. */
+[[nodiscard]] QString textBackgroundStyleName(TextBackground background);
+/** Parses a text style from its serialization name; anything else is Pill. */
+[[nodiscard]] TextBackground textBackgroundFromStyleName(const QString &name);
 /** Largest encoded clipboard image `--clipboard` reads: 256 MiB, well above
  *  any real screenshot PNG. */
 inline constexpr qint64 kMaxClipboardImageBytes = qint64(256) * 1024 * 1024;
