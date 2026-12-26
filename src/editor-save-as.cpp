@@ -80,14 +80,18 @@ void CaptureEditor::saveAs() {
       showSaveAsDialog(suggested);
   });
   const bool wayland = QGuiApplication::platformName() == QStringLiteral("wayland");
-  watcher->setFuture(QtConcurrent::run([appSlug, directory = saveAsDirectory_, wayland] {
-    if (wayland)
-      prepareSaveAsWindow();
-    const QString suggested = suggestedScreenshotPath(appSlug);
-    return directory.isEmpty()
-               ? suggested
-               : QDir(directory).filePath(QFileInfo(suggested).fileName());
-  }));
+  watcher->setFuture(QtConcurrent::run(
+      [appSlug, directory = saveAsDirectory_, opened = openedFilePath_, wayland] {
+        if (wayland)
+          prepareSaveAsWindow();
+        if (!directory.isEmpty())
+          return QDir(directory).filePath(
+              QFileInfo(suggestedScreenshotPath(appSlug)).fileName());
+        if (!opened.isEmpty() &&
+            QFileInfo(QFileInfo(opened).absolutePath()).isWritable())
+          return besideFileTargetPath(opened);
+        return suggestedScreenshotPath(appSlug);
+      }));
 }
 
 void CaptureEditor::showSaveAsDialog(const QString &suggested) {
