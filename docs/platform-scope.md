@@ -31,7 +31,7 @@ abstractions.
   maps and do not need an exclusion rule.
 - Notifications prefer `omarchy-notification-send` and fall back to
   `OMARCHY_OCR_LANGS`/`OMASNAP_OCR_LANGS` conventions that assume an Omarchy
-  install (see `src/capture.cpp`, README's OCR section).
+  install (see `src/capture.cpp`, [the feature guide](features.md)).
 
 ## What's actually generic, and why it can work elsewhere by accident
 
