@@ -1735,25 +1735,45 @@ int CaptureEditor::hoveredSpotlightAt(const QPointF &position) const {
   return index;
 }
 void CaptureEditor::duplicateSelectedAnnotation() {
-  if (dragging_ || textEditing() || selectedAnnotation_ < 0 ||
-      selectedAnnotation_ >= annotations_.size())
+  if (dragging_ || textEditing())
     return;
   endNudgeRun();
-  Annotation copy = annotations_.at(selectedAnnotation_);
-  copy.id = 0;
-  translateAnnotation(
-      copy, duplicateOffset(annotationBounds(copy), canvasRect_));
-  if (copy.kind == Annotation::Kind::Marker)
-    copy.number = nextMarker_;
-  if (copy.kind == Annotation::Kind::Redaction) {
-    // A copy must not share the original's mosaic; give it its own seed.
-    copy.redactionSeed = freshRedactionSeed();
+  if (selectedAnnotation_ < 0 || selectedAnnotation_ >= annotations_.size())
+    return;
+  // Ctrl-click order can differ from stacking order. Move the copies by one
+  // common offset so flipping away from an edge keeps the group together.
+  QVector<int> layers = selectedAnnotations_;
+  if (!layers.contains(selectedAnnotation_))
+    layers = {selectedAnnotation_};
+  std::ranges::sort(layers);
+  QRectF bounds;
+  for (int index : std::as_const(layers))
+    bounds = bounds.united(annotationBounds(annotations_.at(index)));
+
+  const QPointF offset = duplicateOffset(bounds, canvasRect_);
+  int number = nextMarker_;
+  Operation op;
+  op.type = Operation::Type::Annotate;
+  for (int index : std::as_const(layers)) {
+    Annotation copy = annotations_.at(index);
+    copy.id = nextAnnotationId_++;
+    translateAnnotation(copy, offset);
+    if (copy.kind == Annotation::Kind::Marker)
+      copy.number = number++;
+    if (copy.kind == Annotation::Kind::Redaction) {
+      copy.redactionMosaic = {};
+      copy.redactionSeed = freshRedactionSeed();
+    }
+    op.annotations.push_back(std::move(copy));
   }
-  commitAnnotate(std::move(copy));
-  if (!annotations_.isEmpty()) {
-    selectedAnnotation_ = annotations_.size() - 1;
-    selectedAnnotations_ = {selectedAnnotation_};
-  }
+  const int primary = layers.indexOf(selectedAnnotation_);
+  commitOp(std::move(op));
+
+  const int first = annotations_.size() - layers.size();
+  selectedAnnotations_.clear();
+  for (int index = first; index < annotations_.size(); ++index)
+    selectedAnnotations_.push_back(index);
+  selectedAnnotation_ = first + primary;
   setStatus(QStringLiteral("Duplicated · Alt+D again offsets further"));
 }
 
