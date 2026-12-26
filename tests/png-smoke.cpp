@@ -8,16 +8,20 @@
 #include <QByteArray>
 #include <QColor>
 #include <QColorSpace>
+#include <QFile>
 #include <QImage>
 #include <QIODevice>
 #include <QPoint>
 #include <QRandomGenerator>
 #include <QSize>
 #include <QString>
+#include <QTemporaryDir>
 #include <Qt>
 #include <QtTypes>
 #include <QtEndian>
 #include <QtMinMax>
+
+#include <cstring>
 
 namespace {
 QByteArray imageData(const QByteArray &png) {
@@ -57,6 +61,74 @@ bool roundTrip(const QImage &source, QString &error) {
       decoded.colorSpace() != expected.colorSpace() ||
       decoded.text() != expected.text()) {
     error = QStringLiteral("PNG pixels or metadata changed for format %1").arg(source.format());
+    return false;
+  }
+  return true;
+}
+
+QByteArray jpegWithMismatchedIcc() {
+  QImage source(8, 6, QImage::Format_RGB32);
+  source.fill(QColor(12, 34, 56));
+  source.setPixel(3, 2, qRgb(200, 10, 10));
+  QByteArray jpeg;
+  QBuffer jpegBuffer(&jpeg);
+  if (!jpegBuffer.open(QIODevice::WriteOnly) || !source.save(&jpegBuffer, "JPEG"))
+    return {};
+  QByteArray icc = QColorSpace(QColorSpace::SRgb).iccProfile();
+  if (icc.size() < 4)
+    return {};
+  const quint32 claimed = qToBigEndian(quint32(icc.size() + 16));
+  memcpy(icc.data(), &claimed, 4);
+  const QByteArray markerId = QByteArrayLiteral("ICC_PROFILE");
+  const quint16 appLen = quint16(2 + markerId.size() + 1 + 2 + icc.size());
+  QByteArray app2;
+  app2.append(char(0xFF));
+  app2.append(char(0xE2));
+  app2.append(char(appLen >> 8));
+  app2.append(char(appLen & 0xFF));
+  app2.append(markerId);
+  app2.append('\0');
+  app2.append(char(1));
+  app2.append(char(1));
+  app2.append(icc);
+  jpeg.insert(2, app2);
+  return jpeg;
+}
+
+bool writeDroppedBadProfile(const QImage &loaded, const QByteArray &sourceBytes,
+                            const QString &sourcePath, QString &error) {
+  const QByteArray before = [&] {
+    QFile file(sourcePath);
+    if (!file.open(QIODevice::ReadOnly))
+      return QByteArray();
+    return file.readAll();
+  }();
+  if (before != sourceBytes) {
+    error = QStringLiteral("The JPEG fixture changed before PNG output");
+    return false;
+  }
+  QByteArray png;
+  QBuffer buffer(&png);
+  if (!buffer.open(QIODevice::WriteOnly) || !writePng(loaded, buffer)) {
+    error = QStringLiteral("PNG output failed for a JPEG with a mismatched ICC length");
+    return false;
+  }
+  const QImage decoded = QImage::fromData(png, "PNG");
+  QImage decodedPixels = decoded.convertToFormat(QImage::Format_RGB32);
+  QImage loadedPixels = loaded.convertToFormat(QImage::Format_RGB32);
+  decodedPixels.setColorSpace(QColorSpace());
+  loadedPixels.setColorSpace(QColorSpace());
+  if (decoded.isNull() || decodedPixels != loadedPixels) {
+    error = QStringLiteral("Dropping a bad ICC profile changed JPEG pixels");
+    return false;
+  }
+  if (!decoded.colorSpace().iccProfile().isEmpty()) {
+    error = QStringLiteral("PNG output kept a mismatched ICC profile");
+    return false;
+  }
+  QFile file(sourcePath);
+  if (!file.open(QIODevice::ReadOnly) || file.readAll() != sourceBytes) {
+    error = QStringLiteral("PNG output changed the source JPEG");
     return false;
   }
   return true;
@@ -169,6 +241,27 @@ bool runPngSmoke(QString &error) {
     error = QStringLiteral("A long scrolling capture lost pixels in PNG output");
     return false;
   }
+
+  const QByteArray jpeg = jpegWithMismatchedIcc();
+  QTemporaryDir dir;
+  const QString jpegPath = dir.filePath(QStringLiteral("bad-icc.jpg"));
+  QFile jpegFile(jpegPath);
+  if (jpeg.isEmpty() || !dir.isValid() || !jpegFile.open(QIODevice::WriteOnly) ||
+      jpegFile.write(jpeg) != jpeg.size()) {
+    error = QStringLiteral("Could not write a JPEG fixture with a mismatched ICC length");
+    return false;
+  }
+  jpegFile.close();
+  QImage loaded(jpegPath);
+  if (loaded.isNull()) {
+    error = QStringLiteral("Could not load the mismatched-ICC JPEG fixture");
+    return false;
+  }
+  if (!writeDroppedBadProfile(loaded, jpeg, jpegPath, error))
+    return false;
+  loaded.setText(QStringLiteral("Description"), QStringLiteral("force Qt PNG writer"));
+  if (!writeDroppedBadProfile(loaded, jpeg, jpegPath, error))
+    return false;
   return true;
 }
 
