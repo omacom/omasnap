@@ -512,3 +512,9 @@ void sendCaptureNotification(
     const QString &message, const QString &imagePath = {},
     const QString &recentId = {},
     const std::function<bool(const QString &, const QStringList &)> &launcher = {});
+/** Runs `omarchy-hook screenshot-saved <savedPath>` detached when
+ *  `omarchy-hook` is on PATH; silently does nothing if it is not installed.
+ *  Call on a worker (or before a window exists) after a durable PNG write. */
+void runScreenshotSavedHook(
+    const QString &savedPath,
+    const std::function<bool(const QString &, const QStringList &)> &launcher = {});

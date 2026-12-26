@@ -26,6 +26,7 @@
 #include "stitch-smoke.hpp"
 #include "scroll-startup-smoke.hpp"
 #include "save-as-smoke.hpp"
+#include "screenshot-hook-smoke.hpp"
 #include "stitch.hpp"
 #include "stroke-smoothing-smoke.hpp"
 #include "pin-lifecycle-smoke.hpp"
@@ -12689,18 +12690,20 @@ int main(int argc, char **argv) {
   // The recents shelf is opt-in; the shelf tests run with it opted into.
   setStateMarker(QStringLiteral("recents-shown"), true);
   finishSavingStateMarkers();
-  // Outputs notify through omarchy-notification-send. Answer those with a
-  // no-op so a run on a desktop does not post notifications for temporary
-  // PNGs that are gone before the daemon loads them.
+  // Outputs notify through omarchy-notification-send and run omarchy-hook.
+  // Answer both with no-ops so a run on a desktop does not post notifications
+  // or invoke the user's hooks for temporary test PNGs.
   QTemporaryDir quietCommands;
-  QFile notifier(QDir(quietCommands.path())
-                     .filePath(QStringLiteral("omarchy-notification-send")));
-  if (!quietCommands.isValid() || !notifier.open(QIODevice::WriteOnly) ||
-      notifier.write("#!/bin/sh\n") < 0 ||
-      !notifier.setPermissions(QFileDevice::ReadOwner |
-                               QFileDevice::ExeOwner))
+  if (!quietCommands.isValid())
     return 226;
-  notifier.close();
+  for (const QString &name : {QStringLiteral("omarchy-notification-send"),
+                              QStringLiteral("omarchy-hook")}) {
+    QFile stub(QDir(quietCommands.path()).filePath(name));
+    if (!stub.open(QIODevice::WriteOnly) || stub.write("#!/bin/sh\n") < 0 ||
+        !stub.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner))
+      return 226;
+    stub.close();
+  }
   qputenv("PATH", quietCommands.path().toUtf8() + ':' + qgetenv("PATH"));
 
   // Live output capture against a real compositor (the smoke's own Wayland
@@ -12748,7 +12751,8 @@ int main(int argc, char **argv) {
     if (!runQuickOutputChecks(snapshotError) ||
         !runPostCaptureChecks(snapshotError, false) ||
         !runPostCaptureChecks(snapshotError, true) ||
-        !runScreenshotFilenameChecks(snapshotError)) {
+        !runScreenshotFilenameChecks(snapshotError) ||
+        !runScreenshotHookSmoke(snapshotError)) {
       qWarning().noquote() << snapshotError;
       return 1;
     }
@@ -12976,6 +12980,10 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   if (!runSaveAsSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runScreenshotHookSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return EXIT_FAILURE;
   }
