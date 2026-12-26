@@ -882,8 +882,8 @@ private:
   QTimer adjustSettleTimer_;
   int textSizeIndex_ = 1;
   TextBackground textBackground_ = TextBackground::Pill;
-  /// Typeface for the next label; Shift+T cycles it without changing Neucha's
-  /// role as the session default.
+  /// Typeface for the next label; Shift+T cycles it from the configured
+  /// session default.
   TextFont textFont_ = TextFont::Neucha;
   qreal spotlightMagnification_ = 2.0;
   /// Ring drawn around a spotlight's opening; 0 draws none.

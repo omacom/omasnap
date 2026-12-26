@@ -373,6 +373,14 @@ image = ~/Pictures/backdrops/desk.jpg
 # automatic window-gray mat; `off` stays transparent. `custom` only takes
 # effect once `image` above loads successfully.
 default = custom
+
+[text]
+# Default typeface for new text annotations: neucha (default),
+# jetbrains-mono, or inter. Shift+T cycles from this default.
+font = inter
+# Default style for new text annotations: pill (default), plain, or
+# outlined. T cycles from this default.
+style = plain
 ```
 
 Filename tokens:
