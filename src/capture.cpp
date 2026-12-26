@@ -2641,13 +2641,15 @@ QJsonObject operationToJson(const Operation &operation) {
                   canvasBoundaryModeName(operation.canvasBoundary));
     break;
   case Operation::Type::Annotate:
-    object.insert(QStringLiteral("type"), QStringLiteral("annotate"));
-    if (!operation.annotations.isEmpty())
+  case Operation::Type::Patch: {
+    const bool adding = operation.type == Operation::Type::Annotate;
+    object.insert(QStringLiteral("type"), adding ? QStringLiteral("annotate")
+                                                : QStringLiteral("patch"));
+    if (adding && operation.annotations.size() == 1) {
       object.insert(QStringLiteral("annotation"),
                     annotationToJson(operation.annotations.constFirst()));
-    break;
-  case Operation::Type::Patch: {
-    object.insert(QStringLiteral("type"), QStringLiteral("patch"));
+      break;
+    }
     QJsonArray annotations;
     for (const Annotation &annotation : operation.annotations)
       annotations.push_back(annotationToJson(annotation));
@@ -2707,19 +2709,18 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
     }
     return true;
   }
-  if (type == QStringLiteral("annotate")) {
-    operation.type = Operation::Type::Annotate;
-    Annotation annotation;
-    if (!annotationFromJson(object.value(QStringLiteral("annotation")).toObject(),
-                            annotation, error))
+  if (type == QStringLiteral("annotate") || type == QStringLiteral("patch")) {
+    const bool adding = type == QStringLiteral("annotate");
+    operation.type = adding ? Operation::Type::Annotate : Operation::Type::Patch;
+    const auto layers = object.value(QStringLiteral("annotations"));
+    const QJsonArray annotations = adding && layers.isUndefined()
+        ? QJsonArray{object.value(QStringLiteral("annotation"))}
+        : layers.toArray();
+    if (adding && annotations.isEmpty()) {
+      error = QStringLiteral("Operation log has an empty annotation group");
       return false;
-    operation.annotations = {annotation};
-    return true;
-  }
-  if (type == QStringLiteral("patch")) {
-    operation.type = Operation::Type::Patch;
-    for (const QJsonValue value :
-         object.value(QStringLiteral("annotations")).toArray()) {
+    }
+    for (const QJsonValue value : annotations) {
       Annotation annotation;
       if (!annotationFromJson(value.toObject(), annotation, error))
         return false;
