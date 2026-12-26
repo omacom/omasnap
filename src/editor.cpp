@@ -316,6 +316,8 @@ qreal toolbarScale(qreal availableWidth) {
 /// remembered or re-discovered by pressing keys to find out.
 QString spotlightStatus(SpotlightShape shape, qreal magnification,
                         qreal border, bool dim = true) {
+  if (!dim && magnification <= 1.0 && border <= 0.0)
+    border = 2.0; // The minimum visible outline.
   const QString shapeName = shape == SpotlightShape::Ellipse
                                 ? QStringLiteral("ellipse")
                             : shape == SpotlightShape::Rectangle
@@ -325,8 +327,6 @@ QString spotlightStatus(SpotlightShape shape, qreal magnification,
       magnification <= 1.0
           ? QStringLiteral("no zoom")
           : QStringLiteral("%1×").arg(magnification, 0, 'f', 1);
-  if (!dim && magnification <= 1.0 && border <= 0.0)
-    border = 2.0; // The minimum visible outline.
   const QString ring = border <= 0.0
                            ? QStringLiteral("no border")
                            : QStringLiteral("border %1").arg(qRound(border));
