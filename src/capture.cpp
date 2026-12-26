@@ -1638,14 +1638,20 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                       renderedCaptureLogicalSize(capture, cropped.size()));
     return cropped;
   }
-  const QSizeF outputScale = captureOutputScale(capture);
+  // Pixel-aligned drags already have exact native bounds. Rounding their
+  // logical size at the nominal monitor scale can add or lose a column
+  // after annotation when the monitor's logical dimensions were rounded.
+  const bool alignedNative =
+      nativeDensity && selection == alignedCaptureRegion(capture, selection);
+  const QSizeF outputScale = alignedNative ? QSizeF(sourceScaleX, sourceScaleY)
+                                          : captureOutputScale(capture);
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
   const QPointF sourceOriginOffset(
       selection.left() * sourceScaleX - pixels.left(),
       selection.top() * sourceScaleY - pixels.top());
   bool resized = false;
-  if (highDpi) {
+  if (highDpi && !alignedNative) {
     const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
                             std::max(1, qRound(selection.height() * scaleY)));
     if (cropped.size() != impliedSize) {

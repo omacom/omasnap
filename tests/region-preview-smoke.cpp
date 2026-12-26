@@ -107,6 +107,28 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
     error = QStringLiteral("Redaction edges differ from exported pixels");
     return false;
   }
+  // Rounding 3840 / 2.25 to 1707 logical pixels makes the monitor's
+  // nominal scale differ from the actual horizontal pixel density.
+  CaptureData rounded;
+  rounded.previewSize = {1707, 120};
+  rounded.monitor.scale = 2.25;
+  rounded.source = QImage(3840, 270, QImage::Format_RGB32);
+  rounded.source.fill(Qt::white);
+  QPainter stripes(&rounded.source);
+  for (int x = 0; x < rounded.source.width(); x += 2)
+    stripes.drawLine(x, 0, x, rounded.source.height());
+  stripes.end();
+  const QRectF region = alignedCaptureRegion(
+      rounded, QRectF(QPointF(50.125, 0), QPointF(1550.375, 120)));
+  const QImage plain = renderCapture(rounded, region, {}, BackgroundStyle::None);
+  const QImage edited =
+      renderCapture(rounded, region, {mask}, BackgroundStyle::None);
+  if (plain.size() != QSize(3376, 270) || edited == plain ||
+      edited != applyRedactionsScaled(plain, {mask}, region, rounded)) {
+    error = QStringLiteral("Annotation resampled a native crop from %1 to %2 columns")
+                .arg(plain.width()).arg(edited.width());
+    return false;
+  }
   // Fitting the same crop into a shorter viewport must keep its outer
   // edges visible. Otherwise the editor hides the corresponding handles.
   editor.resize(900, 300);
