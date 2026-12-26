@@ -2774,6 +2774,8 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
     root.insert(QStringLiteral("recentId"), log.recentId);
   if (!log.savedPath.isEmpty())
     root.insert(QStringLiteral("savedPath"), log.savedPath);
+  if (log.previewReplaced)
+    root.insert(QStringLiteral("previewReplaced"), true);
   if (log.previewSize.isValid()) {
     root.insert(QStringLiteral("previewWidth"), log.previewSize.width());
     root.insert(QStringLiteral("previewHeight"), log.previewSize.height());
@@ -2840,6 +2842,8 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
   loaded.nextMarker = root.value(QStringLiteral("nextMarker")).toInt(1);
   loaded.recentId = root.value(QStringLiteral("recentId")).toString();
   loaded.savedPath = root.value(QStringLiteral("savedPath")).toString();
+  loaded.previewReplaced =
+      root.value(QStringLiteral("previewReplaced")).toBool(false);
   loaded.previewSize =
       QSize(root.value(QStringLiteral("previewWidth")).toInt(),
             root.value(QStringLiteral("previewHeight")).toInt());

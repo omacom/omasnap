@@ -253,6 +253,30 @@ bool runPinRevealSmoke(QString &error) {
     error = QStringLiteral("Closing the saved preview damaged its durable PNG");
     return false;
   }
+  // A copy-only replacement preview (autosave = false) also retires its
+  // originating pin without setting a saved PNG path.
+  const QString copyPreview = pinnedSnapshotPath(4);
+  if (!savePinnedSnapshot(image, copyPreview, image.size(), error))
+    return false;
+  {
+    PinWindow pin(pinDisplayImage(image), copyPreview, QSize(200, 113), PinLifetime::Timed);
+    pin.show();
+    auto document = copyPinDocument(copyPreview, error);
+    OperationLog working;
+    if (!document || !loadOperationLog(operationLogPath(document->path()), working, error) ||
+        working.previewReplaced) {
+      error = QStringLiteral("Could not prepare copy-only replacement pin document");
+      return false;
+    }
+    pin.pinDocument_ = document;
+    pin.documentFiles_.addPath(operationLogPath(document->path()));
+    document->finishSavedPreview(working, {});
+    if (!QTest::qWaitFor([&] { return !pin.isVisible(); }, 3000)) {
+      error = QStringLiteral("Copy-only replacement left its originating pin visible");
+      return false;
+    }
+    drain();
+  }
   // Public --pin files need not already be PNGs. Copy still offers a PNG
   // containing the full image, without changing or deleting the user file.
   const QString bitmap = files.filePath(QStringLiteral("user.bmp"));

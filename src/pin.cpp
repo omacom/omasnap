@@ -1363,7 +1363,7 @@ protected:
       OperationLog log;
       QString error;
       if (loadOperationLog(operationLogPath(document->path()), log, error) &&
-          !log.savedPath.isEmpty()) {
+          (!log.savedPath.isEmpty() || log.previewReplaced)) {
         result.replaced = true;
         return result;
       }
