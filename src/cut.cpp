@@ -110,6 +110,10 @@ QImage composeCuts(const QImage &pristine, const QVector<CutOp> &cuts) {
   QImage image = pristine;
   for (const CutOp &cut : cuts)
     image = applyCutOp(image, cut);
+  if (image.dotsPerMeterX() != pristine.dotsPerMeterX())
+    image.setDotsPerMeterX(pristine.dotsPerMeterX());
+  if (image.dotsPerMeterY() != pristine.dotsPerMeterY())
+    image.setDotsPerMeterY(pristine.dotsPerMeterY());
   return image;
 }
 

@@ -1,6 +1,7 @@
 /** @fileoverview Manual scroll capture overlay (see scroll-capture.hpp). */
 #include "scroll-capture.hpp"
 #include "chrome-theme.hpp"
+#include "png.hpp"
 
 #include "scroll-inject.hpp"
 
@@ -97,6 +98,13 @@ const char *eventName(stitch::ManualCapture::Event event) {
   return "?";
 }
 } // namespace
+
+QImage prepareStitchedCapture(const QImage &assembled, qreal scale) {
+  QImage result = assembled.convertToFormat(QImage::Format_ARGB32);
+  // Set density before the editor shares the buffer as an imported document.
+  setPngCaptureDensity(result, stitchedLogicalSize(result.size(), scale));
+  return result;
+}
 
 struct ScrollCapturePanel::Worker {
   explicit Worker(stitch::Axis axis) : session(axis), autoSession(axis) {}
@@ -743,11 +751,9 @@ void ScrollCapturePanel::finishCapture() {
   const quint64 generation = captureGeneration_;
   workerFuture_ = QtConcurrent::run([this, &w, autoMode, generation] {
     QString error;
-    QImage assembled =
+    const QImage assembled =
         autoMode ? w.autoSession.finish(error) : w.session.finish(error);
-    QImage result;
-    if (!assembled.isNull())
-      result = assembled.convertToFormat(QImage::Format_ARGB32);
+    const QImage result = prepareStitchedCapture(assembled, monitor_.scale);
     if (!result.isNull() && !w.debugDir.isEmpty()) {
       result.save(w.debugDir + QStringLiteral("/scroll-stitched.png"), "PNG");
       if (!w.firstCrop.isNull())

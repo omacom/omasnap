@@ -1581,6 +1581,7 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   startupTimingMark("output pixels available");
 
   capture.previewSize = geometry.size();
+  setPngCaptureDensity(capture.source, capture.previewSize);
 
   if (includeWindows) {
     if (!clients.waitForFinished(10000)) {
@@ -1602,6 +1603,25 @@ bool captureFocusedMonitor(CaptureData &capture, bool includeWindows,
     return false;
   return captureMonitorPixels(capture.monitor, capture, includeWindows, error);
 }
+
+namespace {
+void applyCaptureMetadata(QImage &image, const CaptureData &capture) {
+  const QSize logical = renderedCaptureLogicalSize(capture, image.size());
+  setPngLogicalSize(image, logical);
+  if (capture.preserveSourceResolution) {
+    // Keep the imported document's physical density on both unedited and
+    // edited exports instead of falling back to Qt's 96 DPI default.
+    if (capture.source.dotsPerMeterX() > 0 &&
+        image.dotsPerMeterX() != capture.source.dotsPerMeterX())
+      image.setDotsPerMeterX(capture.source.dotsPerMeterX());
+    if (capture.source.dotsPerMeterY() > 0 &&
+        image.dotsPerMeterY() != capture.source.dotsPerMeterY())
+      image.setDotsPerMeterY(capture.source.dotsPerMeterY());
+  } else {
+    setPngCaptureDensity(image, logical);
+  }
+}
+} // namespace
 
 QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      const QVector<Annotation> &annotations,
@@ -1634,8 +1654,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   if (nativeDensity && annotations.isEmpty() &&
       (backgroundStyle == BackgroundStyle::None ||
        backgroundStyle == BackgroundStyle::Off)) {
-    setPngLogicalSize(cropped,
-                      renderedCaptureLogicalSize(capture, cropped.size()));
+    applyCaptureMetadata(cropped, capture);
     return cropped;
   }
   const QSizeF outputScale = captureOutputScale(capture);
@@ -1733,7 +1752,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
     layerPainter.setClipRect(canvas);
     paintDefaultLayer(layerPainter, layerSource, layerBounds, annotations);
     layerPainter.end();
-    setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
+    applyCaptureMetadata(output, capture);
     return output;
   }
 
@@ -1787,7 +1806,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                     annotations);
   painter.restore();
   painter.end();
-  setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
+  applyCaptureMetadata(output, capture);
   return output;
 }
 
@@ -1944,6 +1963,7 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   log.previewSize = logicalSize.isEmpty() ? image.size() : logicalSize;
   log.recentId = QUuid::createUuid().toString(QUuid::Id128);
   setPngLogicalSize(image, log.previewSize);
+  setPngCaptureDensity(image, log.previewSize);
   QString recentError;
   if (!recordRecentSnap(image, log, image, recentError))
     qWarning().noquote() << recentError;

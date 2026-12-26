@@ -6929,7 +6929,7 @@ void CaptureEditor::adoptStitched(const QImage &image) {
   // Stitching produces native pixels; retain the monitor's logical size
   // through the same document metadata used when reopening a pinned capture.
   OperationLog log;
-  log.previewSize = (QSizeF(image.size()) / std::max<qreal>(1.0, liveMonitor_.scale)).toSize();
+  log.previewSize = stitchedLogicalSize(image.size(), liveMonitor_.scale);
   adoptImage(image, std::move(log), CaptureMode::Scroll,
              veryLong
                  ? QStringLiteral("Very long capture (%1 × %2) · edits and "

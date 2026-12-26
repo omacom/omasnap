@@ -4,6 +4,7 @@
  */
 #include "capture.hpp"
 #include "scroll-focus-smoke.hpp"
+#include "scroll-capture.hpp"
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "cli-path.hpp"
@@ -2499,9 +2500,10 @@ bool runScrollScaleChecks(QString &error) {
       CaptureEditor editor(capture, CaptureEditor::CaptureMode::Scroll);
       editor.setSuppressSnapshots(true);
       editor.resize(1200, 1200);
-      editor.adoptStitchedForTest(stitched);
+      editor.adoptStitchedForTest(prepareStitchedCapture(stitched, scale));
       if (editor.captureData().previewSize != expectedLogical ||
-          editor.captureData().source != stitched || editor.renderCurrentOutput() != stitched) {
+          editor.captureData().source.convertToFormat(stitched.format()) != stitched ||
+          editor.renderCurrentOutput() != stitched) {
         error = QStringLiteral("Stitched capture lost its logical size or native pixels at scale %1")
                     .arg(scale);
         return false;
@@ -2521,6 +2523,12 @@ bool runScrollScaleChecks(QString &error) {
         return false;
       CaptureData fromPng;
       describeFileCapture(fromPng, QImage(exported), {});
+      if (scale == 2.0 && extra.isNull() &&
+          (fromPng.source.dotsPerMeterX() != 5669 ||
+           fromPng.source.dotsPerMeterY() != 5669)) {
+        error = QStringLiteral("Stitched 2x capture lost its 144 DPI print density");
+        return false;
+      }
       CaptureEditor fromFile(fromPng, CaptureEditor::CaptureMode::File);
       fromFile.setSuppressSnapshots(true);
       fromFile.resize(1200, 1200);
@@ -3229,6 +3237,8 @@ bool runQuickOutputChecks(QString &error) {
   OperationLog log;
   if (recents.isEmpty() ||
       reopened.previewSize != QSize(16, 12) ||
+      reopened.source.dotsPerMeterX() != 5669 ||
+      reopened.source.dotsPerMeterY() != 5669 ||
       reopened.source.convertToFormat(image.format()) != image ||
       !loadOperationLog(recents.constFirst().logPath, log, error) ||
       log.previewSize != QSize(16, 12) ||
