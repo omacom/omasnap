@@ -5,6 +5,7 @@
 #include "capture.hpp"
 #include "chrome-theme.hpp"
 #include "pin-file.hpp"
+#include "png.hpp"
 #include "pin-layout.hpp"
 #include "pin-interaction-smoke.hpp"
 
@@ -129,6 +130,71 @@ bool runPinRevealSmoke(QString &error) {
       QCoreApplication::sendPostedEvents();
     }
   };
+  // The thumbnail omits the bottom of this tall 2× screenshot. Opening it
+  // before placement completes must still show the full native pin later.
+  {
+    QImage source(400, 1000, QImage::Format_RGB32);
+    source.fill(Qt::cyan);
+    QPainter painter(&source);
+    painter.fillRect(0, 900, 400, 100, Qt::red);
+    painter.end();
+    setPngLogicalSize(source, {200, 500});
+    const QString original = pinnedSnapshotPath(7);
+    if (!saveTemporarySnapshot(source, original, error))
+      return false;
+    const QSize card(200, 113);
+    PinWindow pin(pinDisplayImage(source), original, card, PinLifetime::Timed);
+    pin.show();
+    const QPoint point(100, 90);
+    QEnterEvent enter(point, point, pin.mapToGlobal(point));
+    QApplication::sendEvent(&pin, &enter);
+    QTest::keyClick(&pin, Qt::Key_O);
+    pin.setPlacementSnapshot({0, 0, 800, 600}, {});
+    drain();
+    if (!pin.expiry_.kept() || pin.size() != QSize(200, 500) ||
+        pin.grab().toImage().pixelColor(3, 490) != Qt::red) {
+      error = QStringLiteral("Reference lost the original size or bottom pixels");
+      return false;
+    }
+    const auto wheel = [&](int delta, Qt::KeyboardModifiers modifiers) {
+      QWheelEvent event(point, pin.mapToGlobal(point), {}, QPoint(0, delta),
+                        Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+      QApplication::sendEvent(&pin, &event);
+    };
+    wheel(60, Qt::ControlModifier);
+    wheel(60, Qt::ControlModifier);
+    if (pin.size() != QSize(220, 550)) {
+      error = QStringLiteral("Reference zoom lost fractional wheel input");
+      return false;
+    }
+    wheel(1200, Qt::ControlModifier);
+    wheel(-2400, Qt::NoModifier);
+    if (pin.size() != QSize(240, 600) ||
+        qAbs(pin.grab().toImage().pixelColor(3, 590).alpha() - 38) > 1) {
+      error = QStringLiteral("Reference zoom or opacity exceeded its limits");
+      return false;
+    }
+    QTest::keyClick(&pin, Qt::Key_C);
+    drain();
+    if (QImage::fromData(read(QStringLiteral("clipboard")), "PNG")
+            .convertToFormat(source.format()) != source) {
+      error = QStringLiteral("Reference adjustments leaked into clipboard pixels");
+      return false;
+    }
+    QTest::keyClick(&pin, Qt::Key_0);
+    if (pin.size() != QSize(200, 500) ||
+        pin.grab().toImage().pixelColor(3, 490) != Qt::red) {
+      error = QStringLiteral("Reference reset lost size or opacity");
+      return false;
+    }
+    QTest::keyClick(&pin, Qt::Key_O);
+    if (pin.size() != card || !pin.expiry_.kept()) {
+      error = QStringLiteral("Closing reference mode lost the kept card");
+      return false;
+    }
+    pin.close();
+    drain();
+  }
   QImage image(1600, 904, QImage::Format_RGB32);
   image.fill(Qt::cyan);
   image.setPixelColor(71, 41, Qt::red);

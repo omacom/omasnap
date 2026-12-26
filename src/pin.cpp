@@ -11,6 +11,7 @@
 #include "pin-file.hpp"
 #include "pin-expiry.hpp"
 #include "pin-layout.hpp"
+#include "pin-reference.hpp"
 #include "icons.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
@@ -673,6 +674,10 @@ public:
         dragPreview_ = preview.drag;
         path_ = pinDocument_->previewPath();
         sharedPath_.clear();
+        if (reference_.active()) {
+          reference_.open(image_, referenceArea());
+          resizeReference();
+        }
         update();
       }
       if (std::exchange(documentReloadPending_, false))
@@ -706,6 +711,8 @@ public:
   void setPlacementSnapshot(const QRect &screen, const QVector<CompositorPin> &pins) {
     dragScreen_ = screen;
     cachedPins_ = pins;
+    if (std::exchange(referenceRequested_, false))
+      toggleReference();
     if (hovered_)
       openStack();
     reloadStackState();
@@ -757,6 +764,11 @@ public:
 
   void endStackDrag() {
     snapPending_ = false;
+    if (std::exchange(referenceResizePending_, false)) {
+      resizeReference();
+      if (snapPending_)
+        return;
+    }
     updateExpiryPause();
     static_cast<void>(QtConcurrent::run(&pinPool(),
         [title = windowTitle(), screen = dragScreen_, origin = dragOriginScreen_,
@@ -867,24 +879,30 @@ protected:
     painter.save();
     painter.setTransform(pinCardTransform(size(), tilt_));
     const QPainterPath card = cardPath();
-    painter.save();
-    painter.setClipPath(card);
-    painter.fillRect(rect(), chromeTheme().surface);
-    if (!image_.isNull()) {
-      const qreal scale =
-          std::max(static_cast<qreal>(width()) / image_.width(),
-                   static_cast<qreal>(height()) / image_.height());
-      const QRectF source((image_.width() - width() / scale) / 2.0, 0.0,
-                          width() / scale, height() / scale);
-      painter.drawImage(QRectF(rect()), image_, source);
+    if (reference_.active()) {
+      reference_.paint(painter, rect());
+    } else {
+      painter.save();
+      painter.setClipPath(card);
+      painter.fillRect(rect(), chromeTheme().surface);
+      if (!image_.isNull()) {
+        const qreal scale =
+            std::max(static_cast<qreal>(width()) / image_.width(),
+                     static_cast<qreal>(height()) / image_.height());
+        const QRectF source((image_.width() - width() / scale) / 2.0, 0.0,
+                            width() / scale, height() / scale);
+        painter.drawImage(QRectF(rect()), image_, source);
+      }
+      painter.restore();
+      painter.setBrush(Qt::NoBrush);
+      painter.setPen(QPen(
+          (hovered_ ? chromeTheme().activeBorder : chromeTheme().inactiveBorder)
+              .brush(rect()),
+          1.5));
+      painter.drawPath(card);
+      if (expiry_.kept() && !hovered_)
+        drawControlButton(painter, pinButtonRect(), QStringLiteral("pin"));
     }
-    painter.restore();
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen((hovered_ ? chromeTheme().activeBorder
-                                  : chromeTheme().inactiveBorder).brush(rect()), 1.5));
-    painter.drawPath(card);
-    if (expiry_.kept() && !hovered_)
-      drawControlButton(painter, pinButtonRect(), QStringLiteral("pin"));
     painter.restore();
     if (!toast_.isEmpty())
       paintToast(painter);
@@ -1217,6 +1235,8 @@ protected:
   // While the drag hovers the column, the others step aside around a hole
   // where this pin would land, live; leaving the column packs them back.
   void previewInsertion(const QRect &rect) {
+    if (reference_.active())
+      return;
     if (dragScreen_.isEmpty())
       return;
     QVector<QPair<QString, QRect>> column;
@@ -1437,10 +1457,102 @@ protected:
     endStackDrag();
   }
 
+  QSize referenceArea() const {
+    return dragScreen_.isEmpty() ? screen()->availableGeometry().size()
+                                 : dragScreen_.size();
+  }
+
+  void resizeReference() {
+    const QSize frame = reference_.active() ? reference_.frame() : cardSize_;
+    if (dragWatchTimer_.isActive() || snapPending_) {
+      referenceResizePending_ = true;
+      return;
+    }
+    const QRect current = ownCompositorRect();
+    setFixedSize(frame);
+    updateCardMask();
+    update();
+    if (current.isEmpty() || dragScreen_.isEmpty())
+      return;
+    // A reference is free-standing. Reuse the drag placement path so its
+    // new footprint stays on screen and the rest of the stack can fold.
+    QRect target(QPoint(), frame);
+    target.moveCenter(current.center());
+    dragFree_ = true;
+    requestSnap(pinVisibleRect(target, dragScreen_, qRound(kCornerMargin)),
+                ++snapGeneration_);
+  }
+
+  void toggleReference() {
+    if (actionPending_ || dragWatchTimer_.isActive() || documentLoading_)
+      return;
+    if (dragScreen_.isEmpty()) {
+      // Initial placement must finish packing the small card first.
+      referenceRequested_ = !referenceRequested_;
+      return;
+    }
+    zoomDelta_ = fadeDelta_ = 0;
+    if (reference_.active()) {
+      reference_ = {};
+      resizeReference();
+      return;
+    }
+    // Internal cards may only hold a cropped thumbnail. Decode the original
+    // on demand, never during ordinary preview startup.
+    actionPending_ = true;
+    updateExpiryPause();
+    auto *watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this,
+            [this, watcher, path = path_, imageKey = image_.cacheKey()] {
+      const QImage full = watcher->result();
+      watcher->deleteLater();
+      actionPending_ = false;
+      updateExpiryPause();
+      if (closing_ || path != path_ || dragWatchTimer_.isActive() ||
+          imageKey != image_.cacheKey())
+        return;
+      if (full.isNull()) {
+        showToast(QStringLiteral("Could not open original"));
+        return;
+      }
+      if (cardSize_.isEmpty())
+        cardSize_ = size();
+      expiry_.setKept(true);
+      setTilt(0, false);
+      reference_.open(full, referenceArea());
+      resizeReference();
+      showToast(QStringLiteral("Reference · %1%").arg(reference_.percent()));
+    });
+    watcher->setFuture(QtConcurrent::run([path = path_, image = image_] {
+      return PinSnapshotFile::isOwnedPath(path) ? QImage(path) : image;
+    }));
+  }
+
   void wheelEvent(QWheelEvent *event) override {
-    // Pinned captures deliberately keep a stable display-shaped frame so the
-    // controls remain usable and the image area never reflows.
     event->accept();
+    if (!reference_.active() || dragWatchTimer_.isActive())
+      return;
+    const bool zoom = event->modifiers() == Qt::ControlModifier;
+    if (!zoom && event->modifiers() != Qt::NoModifier)
+      return;
+    int &remainder = zoom ? zoomDelta_ : fadeDelta_;
+    remainder += event->angleDelta().y();
+    const int steps = remainder / 120;
+    remainder %= 120;
+    if (steps == 0)
+      return;
+    if (zoom) {
+      const QSize previous = reference_.frame();
+      reference_.zoom(steps, referenceArea());
+      if (previous != reference_.frame())
+        resizeReference();
+      else
+        update();
+      showToast(QStringLiteral("Size · %1%").arg(reference_.percent()));
+    } else {
+      reference_.fade(steps);
+      showToast(QStringLiteral("Opacity · %1%").arg(reference_.opacity()));
+    }
   }
 
   void keyPressEvent(QKeyEvent *event) override {
@@ -1471,6 +1583,18 @@ protected:
     if (hovered_) {
       if (event->modifiers() == Qt::NoModifier) {
         switch (event->key()) {
+        case Qt::Key_O:
+          toggleReference();
+          return;
+        case Qt::Key_0:
+          if (reference_.active()) {
+            zoomDelta_ = fadeDelta_ = 0;
+            reference_.reset(referenceArea());
+            resizeReference();
+            showToast(QStringLiteral("Reset · %1%").arg(reference_.percent()));
+            return;
+          }
+          break;
         case Qt::Key_T:
           toggleKept();
           return;
@@ -1592,7 +1716,10 @@ private:
 
   QPainterPath cardPath() const {
     QPainterPath path;
-    path.addRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 7, 7);
+    if (reference_.active())
+      path.addRect(rect());
+    else
+      path.addRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 7, 7);
     return path;
   }
 
@@ -1604,6 +1731,8 @@ private:
   }
 
   void setTilt(qreal degrees, bool animate = true) {
+    if (reference_.active())
+      degrees = 0;
     if (animate && qFuzzyCompare(tiltTarget_ + 1.0, degrees + 1.0))
       return;
     tiltTarget_ = degrees;
@@ -1676,6 +1805,12 @@ private:
     return -1;
   }
 
+  PinReference reference_;
+  QSize cardSize_;
+  bool referenceRequested_ = false;
+  bool referenceResizePending_ = false;
+  int zoomDelta_ = 0;
+  int fadeDelta_ = 0;
   QImage image_;
   bool painted_ = false;
   PinExpiry expiry_;

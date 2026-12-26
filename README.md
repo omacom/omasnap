@@ -577,8 +577,18 @@ Automatic expiry compacts the stack without transferring keyboard focus.
 | Folder button, `R` while hovered | Save the capture if needed and show it in the default file browser |
 | Copy button, `C` while hovered, `Ctrl+C` | Copy the full-resolution PNG |
 | Top-left six-dot drag handle | Drag the PNG into a file-capable drop target |
-| Wheel | Keep the fixed preview size |
+| `O` while hovered | Keep and expand the whole image as a floating reference. Press again to return to a compact card |
+| `Ctrl`+wheel on a reference | Resize proportionally within the monitor's work area |
+| Wheel on a reference | Adjust opacity from 15% to 100% |
+| `0` on a reference | Reset size and opacity |
 | Close button, `X` / `Super+W` while focused, `Esc`, middle-click | Close and focus the next pin |
+
+A reference opens at the capture’s original logical size, shrinking to fit
+when necessary. Untagged files use their pixel dimensions. Small images have
+transparent space for the hover controls. References stay outside the stack.
+Returning to a compact card keeps it pinned and free to drag back into the
+stack. Zoom and opacity affect only the view. The wheel leaves ordinary cards
+unchanged.
 
 Image and path copying use `wl-copy` rather than `QClipboard`, so clipboard data remains
 available after the pin is closed. Copying a temporary capture's path or showing
