@@ -488,7 +488,7 @@ region after changing the display layout.
 | `Ctrl+Shift+S` | Save As: choose a PNG destination (`.png` is added when omitted; other formats are rejected) |
 | `Enter` | Copy and save (with a text layer selected: edit it) |
 | `Ctrl+P` / `P` | Keep the capture pinned on screen and close the editor |
-| `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
+| `Esc` / `Super+W` | Dismiss the annotator and keep the originating pin with its edits and undo history. With Crop active, `Esc` cancels the crop and `Super+W` closes the editor |
 | Right-click | Return to Select; cancel active drawing |
 
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
@@ -566,7 +566,7 @@ and updates that same pin, including any text being typed. Reopening it restores
 the editable layers and undo history. `P` / `Ctrl+P` in that editor returns to
 the existing pin too.
 While the overlay is open, a compositor close aimed at a pin (including stock
-`Super+W`) dismisses the overlay as `Esc` would, leaving the pins in place.
+`Super+W`) dismisses the overlay even during a crop, leaving the pins in place.
 Automatic expiry compacts the stack without transferring keyboard focus.
 
 | Input on a pin | Action |

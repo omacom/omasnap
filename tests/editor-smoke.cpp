@@ -4530,6 +4530,23 @@ bool runPinEditorReturnChecks(QApplication &application, QString &error) {
         return false;
       }
       expected = editor.renderCurrentOutput();
+      const bool closeWithCrop = dismissal == Dismissal::Compositor ||
+                                 dismissal == Dismissal::Forwarded;
+      const auto releaseDrag = qScopeGuard([&] {
+        if (closeWithCrop && !windowed)
+          QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, end);
+      });
+      if (closeWithCrop) {
+        QTest::keyClick(&editor, Qt::Key_K);
+        if (editor.armedToolForTest() != CaptureEditor::Tool::Crop) {
+          error = QStringLiteral("Pin return fixture did not arm Crop");
+          return false;
+        }
+        if (!windowed) {
+          QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, start);
+          QTest::mouseMove(&editor, end, 10);
+        }
+      }
       if (!dismiss(editor) || !settled([&] { return !editor.isVisible(); }) ||
           !samePixels(QImage(previewPath), expected) ||
           !samePixels(QImage(documentPath), source)) {

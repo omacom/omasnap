@@ -83,7 +83,7 @@ void OverlayDismissal::listen() {
   notifier_ = new QSocketNotifier(fd_, QSocketNotifier::Read, this);
   connect(notifier_, &QSocketNotifier::activated, this, [this] {
     // Coalesce requests already queued, so one key cannot cancel a selection
-    // drag and then dismiss the overlay as a second Escape would.
+    // drag and then dismiss the overlay as a second close would.
     bool requested = false;
     for (;;) {
       const int client =
@@ -94,8 +94,8 @@ void OverlayDismissal::listen() {
       requested = true;
     }
     if (requested && overlay_.isVisible()) {
-      QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-      QCoreApplication::sendEvent(&overlay_, &escape);
+      QKeyEvent dismiss(QEvent::KeyPress, Qt::Key_W, Qt::MetaModifier);
+      QCoreApplication::sendEvent(&overlay_, &dismiss);
     }
   });
 }

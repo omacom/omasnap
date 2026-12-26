@@ -4529,12 +4529,12 @@ void CaptureEditor::closeEvent(QCloseEvent *event) {
     return;
   }
   // A compositor close of the normal editor window must return its edits to
-  // the pin too. Wait until Qt has left its close handler before Escape can
-  // call close() again; programmatic completion and handoff still close normally.
+  // the pin too. Dispatch Super+W once Qt has left its close handler.
+  // Escape alone cancels a pending crop and leaves the editor open.
   event->ignore();
   QTimer::singleShot(0, this, [this] {
-    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-    keyPressEvent(&escape);
+    QKeyEvent dismiss(QEvent::KeyPress, Qt::Key_W, Qt::MetaModifier);
+    keyPressEvent(&dismiss);
   });
 }
 
