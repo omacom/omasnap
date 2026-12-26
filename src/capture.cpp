@@ -1222,16 +1222,31 @@ void prepareRedactionMosaics(QVector<Annotation> &annotations,
     const int origin = rows ? crop.top() + mask.bounds.top()
                             : crop.left() + mask.bounds.left();
     const int extent = rows ? mask.bounds.height() : mask.bounds.width();
-    const int lo = std::clamp(cut->sourceStart - origin, 0, extent);
-    const int hi = std::clamp(cut->sourceEnd - origin, 0, extent);
+    auto &ends = rows ? grid.rowEnds : grid.columnEnds;
+    const int seam = cut->sourceStart - origin;
     if (cut->insert) {
-      if (lo > 0 && lo < extent)
-        grid = {};
+      // Match shiftForInsert before rounding. A mask ending just short
+      // of the seam can share its last pixel without spanning the gap.
+      const auto position = [&](QPointF p) {
+        return rows ? (selection.top() + p.y()) * sy
+                    : (selection.left() + p.x()) * sx;
+      };
+      const qreal start = position(mask.layer->start);
+      const qreal end = position(mask.layer->end);
+      if (std::min(start, end) >= cut->sourceStart ||
+          std::max(start, end) < cut->sourceStart)
+        continue;
+      // Extend the preceding tile across the inserted band.
+      for (int &edge : ends) {
+        if (edge >= seam)
+          edge += cut->sourceEnd - cut->sourceStart;
+      }
       continue;
     }
+    const int lo = std::clamp(seam, 0, extent);
+    const int hi = std::clamp(cut->sourceEnd - origin, 0, extent);
     if (hi <= lo || hi - lo == extent)
       continue;
-    auto &ends = rows ? grid.rowEnds : grid.columnEnds;
     for (int &edge : ends)
       edge -= std::clamp(edge - lo, 0, hi - lo);
   }

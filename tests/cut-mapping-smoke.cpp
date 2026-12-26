@@ -253,6 +253,50 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
                                : QStringLiteral("column cut through hidden mosaic");
     if (!checkCut(restored, expected, label, error))
       return false;
+
+    // Reveal just the grey top of the mask after inserting a band. That
+    // sliver must not become the palette for the rest of the mosaic.
+    cut.cut.insert = true;
+    Operation reveal = crop;
+    reveal.crop.setHeight(24);
+    expand.crop.setSize(rows ? QSizeF(160, 165) : QSizeF(189, 144));
+    hidden = log;
+    hidden.ops << hide << cut << reveal << expand;
+    hidden.index = hidden.ops.size();
+    CaptureEditor inserted(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, hidden);
+    const QImage result = inserted.renderCurrentOutput();
+    const QImage retained = rows ? removeBand(result, Qt::Horizontal, 68, 110)
+                                 : removeBand(result, Qt::Vertical, 58, 116);
+    if (!sameRaster(retained, before, error)) {
+      error.prepend(rows ? QStringLiteral("hidden row insertion: ")
+                         : QStringLiteral("hidden column insertion: "));
+      return false;
+    }
+  }
+
+  // Both right edges round to pixel 312. Only the exact endpoint moves
+  // when inserting there. A fractional endpoint leaves the gap transparent.
+  for (const qreal right : {107.75, 108.0}) {
+    OperationLog edge = log;
+    edge.ops[1].annotations[0].end.setX(right);
+    CaptureEditor original(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, edge);
+    const QImage masked = original.renderCurrentOutput();
+    Operation insert;
+    insert.type = Operation::Type::Cut;
+    insert.cut = {Qt::Vertical, 312, 336, 156, 168, true};
+    edge.ops << insert;
+    edge.index = edge.ops.size();
+    CaptureEditor widened(capture, CaptureEditor::CaptureMode::File,
+                          QuickOutputMode::None, edge);
+    const QImage output = widened.renderCurrentOutput();
+    const QRgb gap = right == 108.0 ? masked.pixel(215, 50) : qRgba(0, 0, 0, 0);
+    if (output.pixel(224, 50) != gap ||
+        !sameRaster(removeBand(output, Qt::Vertical, 216, 240), masked, error)) {
+      error.prepend(QStringLiteral("insert at mask edge %1: ").arg(right));
+      return false;
+    }
   }
 
   // Crop away the stripes before any cut has prepared the mosaic. Replay
