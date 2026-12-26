@@ -177,6 +177,7 @@ public:
     Rectangle,
     Ellipse,
     Redact,
+    Crop,
     Cut,
     Text,
     Ocr,
@@ -495,6 +496,7 @@ private:
   [[nodiscard]] QRectF customColorPanelRect() const;
   [[nodiscard]] QRectF shapeMenuRect() const;
   [[nodiscard]] QRectF textSizePanelRect() const;
+  [[nodiscard]] QRectF dragCropRect(const QPointF &position) const;
   [[nodiscard]] QVector<QRectF> cropHandleRects() const;
   [[nodiscard]] int cropHandleAt(const QPointF &point) const;
   /// Fit-to-window rect for the selection (unaffected by the view zoom/pan).

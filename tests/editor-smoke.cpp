@@ -7056,7 +7056,77 @@ bool runCropKeepsAnnotationsAnchored(QApplication &application,
     error = QStringLiteral("Reloaded op log lost the crop anchoring");
     return false;
   }
+
+  // Draw a second crop in reverse over the existing frame. Release can
+  // arrive without a final move, and the log needs absolute source bounds.
+  const auto point = [&](int x, int y) {
+    return replayed.toScreenPointForTest(QPointF(x, y)).toPoint();
+  };
+  const int before = replayed.operationIndex();
+  QTest::keyClick(&replayed, Qt::Key_K);
+  QTest::mouseClick(&replayed, Qt::LeftButton, Qt::NoModifier, point(80, 50));
+  QTest::mousePress(&replayed, Qt::LeftButton, Qt::NoModifier, point(100, 57));
+  QTest::mouseMove(&replayed, point(280, 180));
+  QTest::keyClick(&replayed, Qt::Key_Escape);
+  QTest::mouseRelease(&replayed, Qt::LeftButton, Qt::NoModifier, point(280, 180));
+  if (!replayed.isVisible() || replayed.operationIndex() != before ||
+      replayed.renderCurrentOutput() != restored) {
+    error = QStringLiteral("Click or cancelled crop changed the document");
+    return false;
+  }
+  QTest::keyClick(&replayed, Qt::Key_K);
+  QTest::mousePress(&replayed, Qt::LeftButton, Qt::NoModifier, point(300, 190));
+  QTest::mouseMove(&replayed, point(100, 80));
+  QTest::mouseRelease(&replayed, Qt::LeftButton, Qt::NoModifier, point(24, 22));
+  const QImage result = replayed.renderCurrentOutput();
+  if (replayed.operationIndex() != before + 1 ||
+      replayed.currentSelection() != QRectF(67, 65, 276, 168) ||
+      replayed.armedToolForTest() != CaptureEditor::Tool::Select ||
+      result != restored.copy(24, 22, 276, 168)) {
+    error = QStringLiteral("Drag crop lost its bounds or moved a layer");
+    return false;
+  }
+  QTest::keyClick(&replayed, Qt::Key_Z, Qt::ControlModifier);
+  if (replayed.renderCurrentOutput() != restored) {
+    error = QStringLiteral("Undoing a drag crop lost the previous frame");
+    return false;
+  }
+  QTest::keyClick(&replayed, Qt::Key_Y, Qt::ControlModifier);
+  if (replayed.renderCurrentOutput() != result) {
+    error = QStringLiteral("Redoing a drag crop changed the image");
+    return false;
+  }
   replayed.close();
+
+  // At 1.25× the same logical drag can span an extra boundary pixel in an
+  // imported document. The badge must follow the renderer in both cases.
+  capture.monitor.scale = 1.25;
+  capture.monitor.pixelSize = {500, 375};
+  capture.source = capture.source.scaled(capture.monitor.pixelSize);
+  for (bool file : {false, true}) {
+    capture.preserveSourceResolution = file;
+    CaptureEditor scaled(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, reloaded);
+    scaled.setSuppressSnapshots(true);
+    scaled.resize(800, 600);
+    scaled.show();
+    application.processEvents();
+    QTest::keyClick(&scaled, Qt::Key_K);
+    const QPoint origin = scaled.sourceFrameWidgetRectForTest().topLeft().toPoint();
+    const QPoint from = origin + QPoint(22, 22);
+    const QPoint to = from + QPoint(280, 168);
+    QTest::mousePress(&scaled, Qt::LeftButton, Qt::NoModifier, from);
+    QTest::mouseMove(&scaled, to);
+    const QString badge = scaled.measurementText();
+    QTest::mouseRelease(&scaled, Qt::LeftButton, Qt::NoModifier, to);
+    const QSize expected = file ? QSize(351, 211) : QSize(350, 210);
+    if (scaled.renderCurrentOutput().size() != expected ||
+        badge != QStringLiteral("%1 × %2").arg(expected.width()).arg(expected.height())) {
+      error = QStringLiteral("Fractional crop badge differed from output");
+      return false;
+    }
+    scaled.close();
+  }
   return true;
 }
 

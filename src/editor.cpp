@@ -274,6 +274,7 @@ QRect parseStoredRegion(const QString &line, const QString &monitor,
 }
 constexpr qreal kNudgeStep = 1.0;
 constexpr qreal kNudgeStepShift = 10.0;
+constexpr qreal kMinimumCrop = 16;
 
 /** Keeps a downward submenu alive while the pointer travels toward it. */
 bool inDownwardSubmenuTriangle(const QPointF &origin, const QRectF &submenu,
@@ -485,6 +486,7 @@ bool supportsOffCanvasCreation(CaptureEditor::Tool tool) {
     return true;
   case CaptureEditor::Tool::Select:
   case CaptureEditor::Tool::Redact:
+  case CaptureEditor::Tool::Crop:
   case CaptureEditor::Tool::Cut:
   case CaptureEditor::Tool::Ocr:
   case CaptureEditor::Tool::Eyedropper:
@@ -495,6 +497,7 @@ bool supportsOffCanvasCreation(CaptureEditor::Tool tool) {
 
 bool requiresSourcePixels(CaptureEditor::Tool tool) {
   return tool == CaptureEditor::Tool::Redact ||
+         tool == CaptureEditor::Tool::Crop ||
          tool == CaptureEditor::Tool::Cut || tool == CaptureEditor::Tool::Ocr ||
          tool == CaptureEditor::Tool::Eyedropper;
 }
@@ -521,6 +524,8 @@ QString toolAction(CaptureEditor::Tool tool) {
     return QStringLiteral("tool-ellipse");
   case CaptureEditor::Tool::Redact:
     return QStringLiteral("tool-redact");
+  case CaptureEditor::Tool::Crop:
+    return QStringLiteral("tool-crop");
   case CaptureEditor::Tool::Cut:
     return QStringLiteral("tool-cut");
   case CaptureEditor::Tool::Text:
@@ -1543,6 +1548,8 @@ QString CaptureEditor::toolStatus() const {
     return QStringLiteral("Ellipse · size %1 · wheel resizes · Shift keeps "
                           "it circular")
         .arg(size);
+  case Tool::Crop:
+    return QStringLiteral("Crop · drag the area to keep · Esc cancels");
   case Tool::Cut:
     return cutInsertHint()
                ? QStringLiteral("Insert a band · drag across")
@@ -1682,7 +1689,7 @@ int CaptureEditor::annotationAt(const QPointF &point) const {
 }
 
 bool CaptureEditor::toolGrabsLayer(int index) const {
-  if (index < 0 || index >= annotations_.size())
+  if (tool_ == Tool::Crop || index < 0 || index >= annotations_.size())
     return false;
   // A counter is stamped over anything that is not a counter. It still picks
   // up its own kind: two that must overlap are placed apart and dragged
@@ -2367,6 +2374,13 @@ void CaptureEditor::resetView() {
   update();
 }
 
+QRectF CaptureEditor::dragCropRect(const QPointF &position) const {
+  // A grown canvas can include a mat. Only the source frame can be cropped.
+  return QRectF(dragStart_, toUnclampedAnnotationPoint(position))
+      .normalized()
+      .intersected(QRectF(QPointF(), selection_.size()));
+}
+
 QVector<QRectF> CaptureEditor::cropHandleRects() const {
   const QRectF image = sourceFrameWidgetRect();
   const QRectF visible = image.intersected(visibleEditImageRect());
@@ -2607,6 +2621,13 @@ QString CaptureEditor::measurementText() const {
     if (dragging_ || !selection_.isEmpty())
       return formatPixelSize(sourceRect(selection_).size());
     return formatPixelPoint(sourcePoint(cursor_));
+  }
+  if (tool_ == Tool::Crop && dragging_) {
+    const QRectF area = dragCropRect(cursor_).translated(selection_.topLeft());
+    const bool plain = annotations_.isEmpty() &&
+                       (backgroundStyle_ == BackgroundStyle::None ||
+                        backgroundStyle_ == BackgroundStyle::Off);
+    return formatPixelSize(renderedSelectionSize(capture_, area, plain));
   }
   if (tool_ == Tool::Select && dragging_ &&
       interaction_ >= Interaction::CropTopLeft)
@@ -4540,6 +4561,15 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     event->accept();
     return;
   }
+  if (phase_ == Phase::Edit && tool_ == Tool::Crop) {
+    if (event->key() == Qt::Key_Escape) {
+      cancelEditInteraction();
+      return;
+    }
+    // A tool switch must not turn the pending crop into a drawing.
+    if (dragging_ && !dismiss)
+      return;
+  }
   // Shift is normally part of typing '?'; modifier chords and text drafts
   // keep their normal meaning. Toggling help never changes the active tool.
   if (event->key() == Qt::Key_Question &&
@@ -4871,6 +4901,11 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
           QStringLiteral("Redact: %1 · drag sensitive content · D toggles")
               .arg(redactionStyleName(redactionStyle_)));
     }
+  } else if (event->key() == Qt::Key_K && !event->modifiers() && !dragging_) {
+    tool_ = Tool::Crop;
+    selectedAnnotation_ = -1;
+    selectedAnnotations_.clear();
+    setStatus(toolStatus());
   } else if (event->key() == Qt::Key_X) {
     tool_ = Tool::Cut;
     setStatus(heldModifiers(event->modifiers()).testFlag(Qt::ControlModifier)
@@ -5004,7 +5039,7 @@ CaptureEditor::liveLayers(const QPointF &pointer) const {
   }
   if (dragging_ && interaction_ == Interaction::None &&
       tool_ != Tool::Select && tool_ != Tool::Redact &&
-      tool_ != Tool::Cut) {
+      tool_ != Tool::Crop && tool_ != Tool::Cut) {
     Annotation preview;
     if (tool_ == Tool::Freehand || tool_ == Tool::Highlighter) {
       preview.kind = tool_ == Tool::Highlighter ? Annotation::Kind::Highlighter
@@ -5071,7 +5106,7 @@ CaptureEditor::liveCanvas(const LiveLayers &live) const {
   // a layer being drawn or carried: its frame surrounds the whole image, and
   // a hovering counter ghost must not pop that in and out at the image edge.
   const bool layerDrag = dragging_ && interaction_ < Interaction::CropTopLeft &&
-                         !marqueeSelecting_;
+                         !marqueeSelecting_ && tool_ != Tool::Crop;
   // A label being typed is a layer in all but the log: the canvas makes room
   // the moment its caret lands outside and keeps pace with every keystroke,
   // rather than flashing away when the drag that placed it ends.
@@ -5366,6 +5401,10 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
     damage |= QRegion(widgetBounds);
     return damage;
   }
+  if (tool_ == Tool::Crop) {
+    addFrame(widgetRect(dragCropRect(point)));
+    return damage;
+  }
   if (marqueeSelecting_) {
     add(QRectF(widgetPoint(marqueeRect_.topLeft()),
                marqueeRect_.size() * scale));
@@ -5484,26 +5523,25 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
           originalSelection_.top() + (cursor_.y() - cropDragImageRect_.top()) *
                                          originalSelection_.height() /
                                          cropDragImageRect_.height();
-      constexpr qreal minimumCrop = 16;
       QRectF updated = originalSelection_;
       if (handle == 0 || handle == 6 || handle == 7) {
         const qreal maxLeft = std::clamp(
-            originalSelection_.right() - minimumCrop, 0.0, previewSize.width());
+            originalSelection_.right() - kMinimumCrop, 0.0, previewSize.width());
         updated.setLeft(std::clamp(sourceX, 0.0, maxLeft));
       }
       if (handle == 2 || handle == 3 || handle == 4) {
         const qreal minRight = std::clamp(
-            originalSelection_.left() + minimumCrop, 0.0, previewSize.width());
+            originalSelection_.left() + kMinimumCrop, 0.0, previewSize.width());
         updated.setRight(std::clamp(sourceX, minRight, previewSize.width()));
       }
       if (handle == 0 || handle == 1 || handle == 2) {
         const qreal maxTop = std::clamp(
-            originalSelection_.bottom() - minimumCrop, 0.0, previewSize.height());
+            originalSelection_.bottom() - kMinimumCrop, 0.0, previewSize.height());
         updated.setTop(std::clamp(sourceY, 0.0, maxTop));
       }
       if (handle == 4 || handle == 5 || handle == 6) {
         const qreal minBottom = std::clamp(
-            originalSelection_.top() + minimumCrop, 0.0, previewSize.height());
+            originalSelection_.top() + kMinimumCrop, 0.0, previewSize.height());
         updated.setBottom(
             std::clamp(sourceY, minBottom, previewSize.height()));
       }
@@ -5781,7 +5819,8 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
-  if (phase_ != Phase::Edit || event->button() != Qt::LeftButton ||
+  if (phase_ != Phase::Edit || tool_ == Tool::Crop ||
+      event->button() != Qt::LeftButton ||
       !visibleEditImageRect().contains(event->position()))
     return;
   const int index = annotationAt(toAnnotationPoint(event->position()));
@@ -5824,6 +5863,8 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   }
   if (event->button() == Qt::MiddleButton) {
+    if (tool_ == Tool::Crop && dragging_)
+      return;
     if (phase_ == Phase::Edit && viewZoom_ > 1.0 &&
         editViewportRect().contains(event->position()) && !textEditing()) {
       panning_ = true;
@@ -5933,6 +5974,15 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   }
   if (!editViewportRect().contains(cursor_))
     return;
+  if (tool_ == Tool::Crop) {
+    if (panning_ || !canStartAnnotationAt(cursor_))
+      return;
+    dragStart_ = toAnnotationPoint(cursor_);
+    dragging_ = true;
+    interaction_ = Interaction::None;
+    update();
+    return;
+  }
   // A layer that ran off the capture keeps its handles and body live outside
   // the canvas, so it can be resized or dragged back in instead of being
   // stranded. Anything else outside the canvas stays inert.
@@ -6230,6 +6280,20 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
     update();
     return;
   }
+  if (tool_ == Tool::Crop) {
+    const QRectF area = dragCropRect(event->position());
+    dragging_ = false;
+    if (area.width() >= kMinimumCrop && area.height() >= kMinimumCrop &&
+        area.size() != selection_.size()) {
+      commitCrop(area.translated(selection_.topLeft()));
+      tool_ = Tool::Select;
+      viewOffset_ = {};
+      setStatus(QStringLiteral("Crop updated · Ctrl+Z to undo"));
+    }
+    updatePointerCursor();
+    update();
+    return;
+  }
   if ((interaction_ == Interaction::Move || isLayerResize(interaction_)) &&
       tool_ != Tool::Select) {
     // A grab with a drawing tool armed: keep the move, keep the tool. It is
@@ -6488,7 +6552,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void CaptureEditor::wheelEvent(QWheelEvent *event) {
-  if (busy_) {
+  if (busy_ || (tool_ == Tool::Crop && dragging_)) {
     event->accept();
     return;
   }
@@ -6569,7 +6633,7 @@ void CaptureEditor::wheelEvent(QWheelEvent *event) {
   // A plain wheel scrolls a zoomed capture like a document. Where only the
   // horizontal axis overflows, the vertical wheel scrolls that one rather
   // than doing nothing.
-  if (tool_ == Tool::Select && !layerSelected) {
+  if ((tool_ == Tool::Select || tool_ == Tool::Crop) && !layerSelected) {
     if (viewZoom_ > 1.0) {
       const QSizeF shown = baseImageRect().size() * viewZoom_;
       const bool verticalSlack = shown.height() > editViewportRect().height();
@@ -7465,6 +7529,7 @@ QVector<QPair<QString, QString>> editorHotkeyEntries() {
           {QStringLiteral("F / H"), QStringLiteral("Freehand / Highlighter")},
           {QStringLiteral("C"), QStringLiteral("Marker")},
           {QStringLiteral("R / E"), QStringLiteral("Rectangle / Ellipse")},
+          {QStringLiteral("K"), QStringLiteral("Drag to crop")},
           {QStringLiteral("X"), QStringLiteral("Cut out a band · Ctrl inserts")},
           {QStringLiteral("T"), QStringLiteral("Text")},
           {QStringLiteral("Double click"), QStringLiteral("Edit text layer")},
@@ -7736,6 +7801,16 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                                           ? highlighterPreview_->centerY
                                           : pointer.y()),
         height, editScale());
+  }
+  if (tool_ == Tool::Crop && dragging_) {
+    const QRectF area = dragCropRect(cursor_);
+    const qreal scale = std::max<qreal>(editScale(), 0.01);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(Qt::black, 2.0 / scale));
+    painter.drawRect(area);
+    painter.setPen(QPen(chromeTheme().selectionBorder.brush(area),
+                        2.0 / scale, Qt::DashLine));
+    painter.drawRect(area);
   }
   if (tool_ == Tool::Select && marqueeSelecting_ &&
       !marqueeRect_.isEmpty()) {
