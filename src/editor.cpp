@@ -7505,7 +7505,20 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
   const QRectF image = editImageRect();
   const QRectF visibleImage = visibleEditImageRect();
-  const QRectF sourceImage = sourceFrameWidgetRect();
+  QRectF sourceImage = sourceFrameWidgetRect();
+  // The rounded monitor geometry can make a native crop one pixel wider
+  // in the display cache than in export. Keep both the cache and its paint
+  // destination on the source grid so a mask never covers an extra column.
+  const qreal dpr = devicePixelRatioF();
+  if (qFuzzyCompare(editScale(), 1.0) &&
+      qFuzzyCompare(dpr, capture_.monitor.scale) &&
+      selection_ == alignedCaptureRegion(capture_, selection_)) {
+    const QSize native = sourceRect(selection_).size().toSize();
+    const QSize displayed = (sourceImage.size() * dpr).toSize();
+    if (qAbs(native.width() - displayed.width()) <= 1 &&
+        qAbs(native.height() - displayed.height()) <= 1)
+      sourceImage.setSize(QSizeF(native) / dpr);
+  }
   const QRectF visibleSourceImage = sourceImage.intersected(visibleImage);
   const bool grown = canvasGrown();
   const BackgroundStyle background = effectiveBackgroundStyle();
@@ -7586,8 +7599,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
           ? kCaptureImageRadius * imageScale
           : 0.0;
   clip.addRoundedRect(sourceImage, sourceRadius, sourceRadius);
-  const QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
-                         qRound(sourceImage.height() * devicePixelRatioF()));
+  const QSize targetSize = (sourceImage.size() * dpr).toSize();
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||

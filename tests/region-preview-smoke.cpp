@@ -129,6 +129,38 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
                 .arg(plain.width()).arg(edited.width());
     return false;
   }
+  // Exercise the actual display cache at the current Qt scale. At 2.25×
+  // this yields the same 3840-wide buffer as above, with a mask whose
+  // right edge rounds to column 301 at nominal scale but 300 at source scale.
+  rounded.monitor.scale = scale;
+  rounded.monitor.pixelSize = rounded.previewSize * scale - QSize(1, 0);
+  rounded.source = QImage(rounded.monitor.pixelSize, QImage::Format_RGB32);
+  rounded.source.fill(Qt::white);
+  Operation cropOp;
+  cropOp.type = Operation::Type::Crop;
+  cropOp.crop = alignedCaptureRegion(
+      rounded, QRectF(QPointF(50.125, 0), QPointF(1550.375, 120)));
+  mask.end.setX(133.34);
+  annotate.annotations = {mask};
+  log.ops = {cropOp, annotate};
+  log.index = log.ops.size();
+  log.previewSize = rounded.previewSize;
+  CaptureEditor edge(rounded, CaptureEditor::CaptureMode::File,
+                     QuickOutputMode::None, log);
+  edge.setSuppressSnapshots(true);
+  edge.resize(1707, 480);
+  edge.show();
+  QApplication::processEvents();
+  const QImage exported = edge.renderCurrentOutput();
+  const QPoint offset =
+      (edge.sourceFrameWidgetRectForTest().topLeft() * scale).toPoint();
+  const QRect strip = exported.rect().adjusted(12, 12, -12, -12);
+  if (edge.grab().toImage().copy(strip.translated(offset))
+          .convertToFormat(QImage::Format_RGB32) !=
+      exported.copy(strip).convertToFormat(QImage::Format_RGB32)) {
+    error = QStringLiteral("Rounded monitor preview misrepresented a redaction");
+    return false;
+  }
   // Fitting the same crop into a shorter viewport must keep its outer
   // edges visible. Otherwise the editor hides the corresponding handles.
   editor.resize(900, 300);
