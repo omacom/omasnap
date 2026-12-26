@@ -65,8 +65,9 @@ like Omarchy's saved screen recordings: the capture's thumbnail and size, with *
 to view the saved PNG and **Edit** to annotate it, worded in Omarchy's language through
 `omarchy-i18n`. Omarchy passes it once its `omarchy-notification-send` takes `--action`
 buttons. Pins and editors opened from that
-capture keep the option. Copy-only captures still show their preview, since there is
-no file to open.
+capture keep the option. With autosave disabled, a normal capture still
+shows its timed preview because there is no file to open. Explicit `--copy`
+skips the preview.
 
 ### One instance, toggled by the same hotkey
 

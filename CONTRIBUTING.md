@@ -2,7 +2,7 @@
 
 ## Building by hand
 
-For build dependencies, see the `depends` and `makedepends` arrays in the
+For build dependencies, see the `depends`, `makedepends` and `checkdepends` arrays in the
 [Omasnap PKGBUILD](https://github.com/omacom/omarchy-pkgs/tree/main/pkgbuilds/omasnap).
 Run `bin/build` and start `build/omasnap` to try a change without installing it.
 To install the binary, desktop entry, icon and font licenses under `~/.local`,
