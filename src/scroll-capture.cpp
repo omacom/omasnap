@@ -54,6 +54,7 @@ constexpr int kMaxSettleMs = 2000;
 /// speed, and the notch count is fitted to it after the first verified step.
 constexpr double kTargetStepFraction = 0.45;
 constexpr int kMinRegion = 32; // logical px
+constexpr int kChromeStrip = 40 + 18 + 12 + 30 + 12;
 /// How far outside the region its grips and its draggable border reach. The
 /// region itself has to stay untouched: it is what the capture crops.
 constexpr int kGripBand = 16;
@@ -996,6 +997,15 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
                                 surface.right() - updated.width() + 1));
     updated.moveTop(std::clamp(updated.top(), surface.top(),
                                surface.bottom() - updated.height() + 1));
+    const int bottomLimit = surface.height() - kChromeStrip;
+    if (updated.top() < kChromeStrip && updated.bottom() > bottomLimit &&
+        updated.height() <= bottomLimit + 1) {
+      if (updated.height() <= bottomLimit &&
+          kChromeStrip - updated.top() < updated.bottom() - bottomLimit)
+        updated.moveTop(kChromeStrip);
+      else
+        updated.moveBottom(bottomLimit);
+    }
     region_ = updated;
     return;
   }
@@ -1027,6 +1037,13 @@ void ScrollCapturePanel::applyGrip(const QPoint &point) {
     updated.setBottom(std::clamp(point.y(),
                                  gripStartRegion_.top() + kMinRegion,
                                  surface.bottom()));
+  const int bottomLimit = surface.height() - kChromeStrip;
+  if (updated.top() < kChromeStrip && updated.bottom() > bottomLimit) {
+    if (movesTop && updated.bottom() - kChromeStrip + 1 >= kMinRegion)
+      updated.setTop(kChromeStrip);
+    if (movesBottom && bottomLimit - updated.top() + 1 >= kMinRegion)
+      updated.setBottom(bottomLimit);
+  }
   region_ = updated;
 }
 
@@ -1152,7 +1169,16 @@ void ScrollCapturePanel::paintEvent(QPaintEvent *) {
       }
     }
   }
-  drawStatusPill(painter, rect(), status_);
+  if (!status_.isEmpty()) {
+    const QRect buttonRow =
+        phase_ == Phase::Selected
+            ? modeButtonRect(0).united(selectedCancelButtonRect())
+            : doneButtonRect().united(cancelButtonRect());
+    const QRect slot =
+        statusPillSlot(rect(), region_, buttonRow, statusPillSize(status_));
+    if (!slot.isEmpty())
+      drawStatusPillAt(painter, slot, status_);
+  }
 }
 
 void ScrollCapturePanel::wheelEvent(QWheelEvent *event) {
@@ -1272,12 +1298,11 @@ void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void ScrollCapturePanel::reserveChromeStrip() {
-  // Reserve a strip of real chrome: inside the hole the buttons' clicks fall
-  // through and the chrome bakes into the capture, and a full-screen region
-  // would empty the input mask entirely.
-  constexpr int chromeStrip = 40 + 18 + 12;
-  if (region_.top() < chromeStrip && region_.bottom() > height() - chromeStrip)
-    region_.setBottom(height() - chromeStrip);
+  // Trim a new selection if it leaves insufficient room on both sides.
+  const int bottomLimit = height() - kChromeStrip;
+  if (region_.top() < kChromeStrip && region_.bottom() > bottomLimit &&
+      bottomLimit - region_.top() + 1 >= kMinRegion)
+    region_.setBottom(bottomLimit);
 }
 
 void ScrollCapturePanel::begin(const QRect &region) {
