@@ -315,7 +315,7 @@ qreal toolbarScale(qreal availableWidth) {
 /// at 3× than at 1×), and the two you are not touching should not have to be
 /// remembered or re-discovered by pressing keys to find out.
 QString spotlightStatus(SpotlightShape shape, qreal magnification,
-                        qreal border) {
+                        qreal border, bool dim = true) {
   const QString shapeName = shape == SpotlightShape::Ellipse
                                 ? QStringLiteral("ellipse")
                             : shape == SpotlightShape::Rectangle
@@ -325,6 +325,8 @@ QString spotlightStatus(SpotlightShape shape, qreal magnification,
       magnification <= 1.0
           ? QStringLiteral("no zoom")
           : QStringLiteral("%1×").arg(magnification, 0, 'f', 1);
+  if (!dim && magnification <= 1.0 && border <= 0.0)
+    border = 2.0; // The minimum visible outline.
   const QString ring = border <= 0.0
                            ? QStringLiteral("no border")
                            : QStringLiteral("border %1").arg(qRound(border));
@@ -1516,7 +1518,7 @@ QString CaptureEditor::toolStatus() const {
                           "outer handles crop");
   case Tool::Spotlight:
     return spotlightStatus(spotlightShape_, spotlightMagnification_,
-                           spotlightBorder_);
+                           spotlightBorder_, dimOutside_);
   case Tool::Redact:
     return QStringLiteral("Redact · %1 · D toggles style")
         .arg(redactionStyleName(redactionStyle_).toLower());
@@ -1781,7 +1783,7 @@ bool CaptureEditor::adjustSelectedAnnotationRing(int step) {
     annotation.size =
         std::clamp(annotation.size + step * 2.0, 0.0, 12.0);
     setStatus(spotlightStatus(annotation.spotlightShape,
-                              annotation.magnification, annotation.size));
+                              annotation.magnification, annotation.size, dimOutside_));
     commitPatch({selectedAnnotation_});
     return true;
   }
@@ -1833,7 +1835,7 @@ void CaptureEditor::adjustSelectedAnnotation(int step) {
     annotation.magnification =
         std::clamp(annotation.magnification + step * 0.25, 1.0, 4.0);
     setStatus(spotlightStatus(annotation.spotlightShape,
-                              annotation.magnification, annotation.size));
+                              annotation.magnification, annotation.size, dimOutside_));
     commitPatch({selectedAnnotation_});
     return;
   case Annotation::Kind::Marker:
@@ -3328,6 +3330,8 @@ void CaptureEditor::replayLog() {
   refreshCanvasRect();
   nextMarker = 1;
   for (const Annotation &annotation : annotations_) {
+    if (annotation.kind == Annotation::Kind::Spotlight)
+      dimOutside_ = annotation.dimOutside;
     if (annotation.kind == Annotation::Kind::Marker)
       nextMarker = std::max(nextMarker, annotation.number + 1);
   }
@@ -4834,6 +4838,24 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     } else {
       tool_ = shape;
     }
+  } else if (event->key() == Qt::Key_S && event->modifiers() == Qt::ShiftModifier) {
+    if (event->isAutoRepeat() || dragging_)
+      return;
+    // Spotlights share one surround. Toggle them together in one undo step.
+    tool_ = Tool::Spotlight;
+    dimOutside_ = !dimOutside_;
+    QVector<int> indices;
+    for (int i = 0; i < annotations_.size(); ++i) {
+      if (annotations_.at(i).kind == Annotation::Kind::Spotlight) {
+        annotations_[i].dimOutside = dimOutside_;
+        indices.push_back(i);
+      }
+    }
+    selectedAnnotations_.clear();
+    selectedAnnotation_ = -1;
+    commitPatch(indices);
+    setStatus(dimOutside_ ? QStringLiteral("Spotlight · dimming on · Shift+S toggles")
+                          : QStringLiteral("Spotlight · dimming off · Shift+S toggles"));
   } else if (event->key() == Qt::Key_S) {
     if (tool_ == Tool::Spotlight) {
       spotlightShape_ = spotlightShape_ == SpotlightShape::Ellipse
@@ -5015,6 +5037,7 @@ CaptureEditor::liveLayers(const QPointF &pointer) const {
         preview.kind = Annotation::Kind::Spotlight;
         preview.magnification = spotlightMagnification_;
         preview.spotlightShape = spotlightShape_;
+        preview.dimOutside = dimOutside_;
       } else if (tool_ == Tool::Text) {
         // The box being dragged: its height is how many lines it will hold.
         preview.kind = Annotation::Kind::Rectangle;
@@ -5103,7 +5126,7 @@ CaptureEditor::liveCanvas(const LiveLayers &live) const {
   canvas.dimmed = std::any_of(live.annotations.cbegin(),
                               live.annotations.cend(),
                               [&canvas](const Annotation &annotation) {
-                                return spotlightOpens(annotation, canvas.rect);
+                                return annotation.dimOutside && spotlightOpens(annotation, canvas.rect);
                               });
   return canvas;
 }
@@ -6455,6 +6478,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       annotation.kind = Annotation::Kind::Spotlight;
       annotation.magnification = spotlightMagnification_;
       annotation.spotlightShape = spotlightShape_;
+      annotation.dimOutside = dimOutside_;
     } else {
       annotation.kind = dragShapeKind(tool_);
       if (tool_ == Tool::Arrow)
@@ -6624,9 +6648,9 @@ void CaptureEditor::wheelEvent(QWheelEvent *event) {
     setStatus(hoveredRing >= 0
                   ? spotlightStatus(annotations_.at(hoveredRing).spotlightShape,
                                     annotations_.at(hoveredRing).magnification,
-                                    nextBorder)
+                                    nextBorder, dimOutside_)
                   : spotlightStatus(spotlightShape_, spotlightMagnification_,
-                                    nextBorder));
+                                    nextBorder, dimOutside_));
   } else if (tool_ == Tool::Spotlight) {
     const qreal delta = step > 0 ? 0.25 : -0.25;
     const int hovered = hoveredSpotlightAt(event->position());
@@ -6636,13 +6660,13 @@ void CaptureEditor::wheelEvent(QWheelEvent *event) {
           std::clamp(annotation.magnification + delta, 1.0, 4.0);
       spotlightMagnification_ = annotation.magnification;
       setStatus(spotlightStatus(annotation.spotlightShape,
-                                annotation.magnification, annotation.size));
+                                annotation.magnification, annotation.size, dimOutside_));
       commitPatch({hovered});
     } else {
       spotlightMagnification_ =
           std::clamp(spotlightMagnification_ + delta, 1.0, 4.0);
       setStatus(spotlightStatus(spotlightShape_, spotlightMagnification_,
-                                spotlightBorder_));
+                                spotlightBorder_, dimOutside_));
     }
   } else if (tool_ == Tool::Rectangle &&
              event->modifiers().testFlag(Qt::AltModifier)) {
@@ -7470,6 +7494,7 @@ QVector<QPair<QString, QString>> editorHotkeyEntries() {
           {QStringLiteral("Double click"), QStringLiteral("Edit text layer")},
           {QStringLiteral("1–8"), QStringLiteral("Color")},
           {QStringLiteral("Wheel"), QStringLiteral("Zoom selected / tool size")},
+          {QStringLiteral("S / Shift+S"), QStringLiteral("Spotlight / toggle dimming")},
           {QStringLiteral("D / O"), QStringLiteral("Redact / OCR text")},
           {QStringLiteral("B / P"), QStringLiteral("Backdrop / Pin on screen")},
           {QStringLiteral("W"), QStringLiteral("Editor to window / overlay")},

@@ -102,6 +102,7 @@ struct Annotation {
   qreal cornerRadius = 0.0;
   RedactionStyle redactionStyle = RedactionStyle::Pixelate;
   qreal magnification = 2.0;
+  bool dimOutside = true;
   SpotlightShape spotlightShape = SpotlightShape::Ellipse;
   quint32 redactionSeed = 0;
   TextBackground textBackground = TextBackground::Pill;
@@ -214,9 +215,7 @@ inline constexpr qreal kMinimumTextWrapWidth = 48.0;
                                               qreal canvasWidth = 0.0);
 [[nodiscard]] QRectF annotationTextBounds(const Annotation &annotation,
                                           qreal canvasWidth = 0.0);
-/** Whether a spotlight has an opening inside `bounds`. The first one that
- *  does dims everything else there, so it changes far more than its own
- *  rectangle. */
+/** Whether a spotlight has an opening inside `bounds`. */
 [[nodiscard]] bool spotlightOpens(const Annotation &annotation,
                                   const QRectF &bounds);
 /** Width of the pen a layer's outline is stroked with; 0 when it has none. */

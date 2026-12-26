@@ -3502,6 +3502,64 @@ bool runCrashSnapshotChecks(const CaptureData &capture, QString &error) {
   return true;
 }
 
+bool runSpotlightDimmingCheck(QString &error) {
+  CaptureData capture;
+  capture.source = QImage(480, 300, QImage::Format_RGB32);
+  capture.source.fill(QColor(180, 200, 230));
+  QPainter(&capture.source).fillRect(108, 100, 8, 40, Qt::red);
+  capture.previewSize = capture.source.size();
+  capture.monitor.geometry = capture.source.rect();
+  capture.monitor.pixelSize = capture.previewSize;
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+  editor.resize(800, 600);
+  editor.show();
+  QApplication::processEvents();
+  const auto draw = [&](int left) {
+    const QPoint start = editor.annotationPointToWidgetForTest({qreal(left), 70}).toPoint();
+    const QPoint end = editor.annotationPointToWidgetForTest({qreal(left + 100), 170}).toPoint();
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(&editor, end);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, end);
+  };
+  QTest::keyClick(&editor, Qt::Key_S);
+  draw(50);
+  draw(200);
+  const QImage dimmed = editor.renderCurrentOutput();
+  const QRgb outside = capture.source.pixel(10, 10);
+  if (editor.annotationCountForTest() != 2 || dimmed.pixel(10, 10) == outside) {
+    error = QStringLiteral("Spotlight did not dim the canvas by default");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::keyClick(&editor, Qt::Key_S, Qt::ShiftModifier);
+  QTest::keyClick(&editor, Qt::Key_Delete);
+  const QImage bright = editor.renderCurrentOutput();
+  if (bright.pixel(10, 10) != outside || bright.pixel(122, 120) != dimmed.pixel(122, 120) ||
+      bright.pixel(122, 120) == capture.source.pixel(122, 120)) {
+    error = QStringLiteral("Shift+S changed the lens or left its surround dimmed");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.renderCurrentOutput() != dimmed) {
+    error = QStringLiteral("Undo did not restore spotlight dimming");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  draw(350);
+  const QImage three = editor.renderCurrentOutput();
+  OperationLog saved;
+  if (three.pixel(10, 10) != outside || editor.annotationCountForTest() != 3 ||
+      !editor.waitForSnapshot() || !loadOperationLog(editor.workingLogPath(), saved, error))
+    return false;
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, saved);
+  if (reopened.renderCurrentOutput() != three) {
+    error = QStringLiteral("Reopening lost the spotlight surround");
+    return false;
+  }
+  return true;
+}
+
 bool runSpotlightAndSampleChecks(QString &error) {
   CaptureData capture;
   capture.monitor.scale = 1.0;
@@ -3528,6 +3586,18 @@ bool runSpotlightAndSampleChecks(QString &error) {
                     BackgroundStyle::None);
   if (rendered.isNull() || rendered.pixelColor(40, 2).alpha() < 100) {
     error = QStringLiteral("Spotlight did not dim the surrounding image");
+    return false;
+  }
+
+  lens.magnification = 1.0;
+  lens.dimOutside = false;
+  lens.size = 0;
+  capture.source.fill(QColor(30, 60, 90, 128));
+  const QImage outline = renderCapture(capture, QRectF(0, 0, 80, 40), {lens},
+                                       BackgroundStyle::None);
+  if (qAlpha(outline.pixel(40, 20)) != 128 ||
+      qAlpha(outline.pixel(1, 1)) != 128 || outline == capture.source) {
+    error = QStringLiteral("Undimmed outline changed transparency or disappeared");
     return false;
   }
 
@@ -12995,7 +13065,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 212;
   }
-  if (!runSpotlightAndSampleChecks(snapshotError)) {
+  if (!runSpotlightDimmingCheck(snapshotError) ||
+      !runSpotlightAndSampleChecks(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 79;
   }

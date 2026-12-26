@@ -886,6 +886,7 @@ private:
   /// role as the session default.
   TextFont textFont_ = TextFont::Neucha;
   qreal spotlightMagnification_ = 2.0;
+  bool dimOutside_ = true;
   /// Ring drawn around a spotlight's opening; 0 draws none.
   qreal spotlightBorder_ = 4.0;
   SpotlightShape spotlightShape_ = SpotlightShape::Ellipse;

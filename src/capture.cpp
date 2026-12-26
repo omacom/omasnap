@@ -1347,23 +1347,25 @@ void paintSpotlights(QPainter &painter, const QImage &source,
 
   painter.save();
   painter.setClipRect(targetBounds, Qt::IntersectClip);
-  painter.fillPath(dimmed, QColor(0, 0, 0, 154));
+  const bool dim = std::ranges::any_of(spotlights, &Annotation::dimOutside);
+  if (dim)
+    painter.fillPath(dimmed, QColor(0, 0, 0, 154));
   for (const Annotation *annotation : spotlights) {
-    const QRectF lens = QRectF(annotation->start, annotation->end).normalized();
-    // `source` may hold only the part of the canvas the lenses read; a whole
-    // pixel offset moves the sample into it without disturbing its phase.
-    const QRectF sample = spotlightSample(*annotation, targetBounds, sourceRect)
-                              .translated(-QPointF(sourceOrigin));
-
     const QPainterPath lensClip = spotlightPath(*annotation);
-    painter.save();
-    painter.setClipPath(lensClip, Qt::IntersectClip);
-    painter.drawImage(lens, source, sample);
-    painter.restore();
+    // A plain outline leaves the source untouched. Drawing translucent
+    // pixels over themselves here would change their opacity.
+    if (dim || annotation->magnification > 1.0) {
+      const QRectF lens = QRectF(annotation->start, annotation->end).normalized();
+      const QRectF sample = spotlightSample(*annotation, targetBounds, sourceRect)
+                                .translated(-QPointF(sourceOrigin));
+      painter.save();
+      painter.setClipPath(lensClip, Qt::IntersectClip);
+      painter.drawImage(lens, source, sample);
+      painter.restore();
+    }
 
-    // A zero border is a clean spotlight: the dimming alone isolates the
-    // region, with no ring drawn over the content at its edge.
-    if (annotation->size <= 0.0)
+    // Keep a thin outline when an undimmed 1× lens would be invisible.
+    if (annotation->size <= 0.0 && (dim || annotation->magnification > 1.0))
       continue;
     const QColor outline =
         annotation->color.isValid() ? annotation->color : QColor(Qt::white);
@@ -2547,6 +2549,8 @@ QJsonObject annotationToJson(const Annotation &annotation) {
     object.insert(QStringLiteral("textBackground"), QStringLiteral("outline"));
   if (annotation.kind == Annotation::Kind::Spotlight) {
     object.insert(QStringLiteral("magnification"), annotation.magnification);
+    if (!annotation.dimOutside)
+      object.insert(QStringLiteral("dimOutside"), false);
     object.insert(QStringLiteral("spotlightShape"),
                   annotation.spotlightShape == SpotlightShape::Rectangle
                       ? QStringLiteral("rectangle")
@@ -2611,6 +2615,7 @@ bool annotationFromJson(const QJsonObject &object, Annotation &annotation,
                                                     : TextBackground::Pill;
   annotation.magnification =
       object.value(QStringLiteral("magnification")).toDouble(2.0);
+  annotation.dimOutside = object.value(QStringLiteral("dimOutside")).toBool(true);
   const QString spotlightShape =
       object.value(QStringLiteral("spotlightShape")).toString();
   annotation.spotlightShape =
