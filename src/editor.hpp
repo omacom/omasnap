@@ -800,6 +800,7 @@ private:
   QRectF originalSelection_;
   /// Source frame at crop press, anchoring pointer mapping and live painting.
   QRectF cropDragImageRect_;
+  bool cropDragFullMonitor_ = false;
   QRectF marqueeRect_;
   QPointF cursor_;
   bool dragging_ = false;

@@ -99,5 +99,59 @@ bool runFullscreenOverlaySmoke(QApplication &application, QString &error) {
     error = QStringLiteral("Undo did not restore the annotated full monitor");
     return false;
   }
+  // Both crop gestures return to fit on commit. Cancelling instead keeps
+  // the zoom and frame that were in effect when the gesture started.
+  for (bool handle : {false, true}) {
+    QTest::keyClick(&editor, handle ? Qt::Key_Minus : Qt::Key_Plus);
+    const QRectF frame = editor.sourceFrameWidgetRectForTest();
+    const QPoint start = handle
+                             ? QPointF(frame.left() - 7, frame.center().y()).toPoint()
+                             : QPoint(200, 150);
+    const QPoint end = handle ? QPoint(160, 300) : QPoint(600, 450);
+    for (bool cancel : {true, false}) {
+      if (!handle)
+        QTest::keyClick(&editor, Qt::Key_K);
+      QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, start);
+      QTest::mouseMove(&editor, end);
+      if (handle) {
+        // The image starts at y=60 after one zoom-out. Its retained top
+        // strip is above the fitted viewport, just below the toolbar.
+        const QImage ui = editor.grab().toImage();
+        const QPoint sample = QPoint(250, 76) * editor.devicePixelRatioF();
+        if (editor.editViewportRectForTest() != full ||
+            ui.pixelColor(sample) != QColor(Qt::yellow)) {
+          error = QStringLiteral("Moving a side handle clipped the monitor");
+          return false;
+        }
+      }
+      if (cancel)
+        QTest::mouseClick(&editor, Qt::RightButton, Qt::NoModifier, end);
+      QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, end);
+      if (cancel && (editor.currentSelection() != full ||
+                     editor.sourceFrameWidgetRectForTest() != frame)) {
+        error = QStringLiteral("Cancelling a crop changed the monitor view");
+        return false;
+      }
+    }
+    const QRectF fitted = editor.editImageRectForTest();
+    QTest::keyClick(&editor, Qt::Key_0);
+    if (editor.currentSelection() == full ||
+        editor.editImageRectForTest() != fitted) {
+      error = handle ? QStringLiteral("Handle crop retained zoom")
+                     : QStringLiteral("K crop retained zoom");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+    if (editor.sourceFrameWidgetRectForTest() != full) {
+      error = QStringLiteral("Undoing zoomed crop lost monitor alignment");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+    if (editor.editImageRectForTest() != fitted) {
+      error = QStringLiteral("Redo changed the fitted crop");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  }
   return true;
 }

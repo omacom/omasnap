@@ -2215,6 +2215,10 @@ void CaptureEditor::setFullscreenOverlay() {
 }
 
 bool CaptureEditor::showsFullMonitor() const {
+  // Handle motion changes the selection before release. Keep the viewport
+  // that goes with the frozen press-time image rectangle until then.
+  if (dragging_ && interaction_ >= Interaction::CropTopLeft)
+    return cropDragFullMonitor_;
   // Only the untouched monitor geometry maps directly onto the overlay.
   // A crop, cut or mat goes back to fit, and undo restores the alignment.
   return fullscreenOverlay_ && !windowedPresentation_ && cuts_.isEmpty() &&
@@ -3056,6 +3060,9 @@ void CaptureEditor::commitDelete(const QVector<int> &indices) {
 }
 
 void CaptureEditor::commitCrop(const QRectF &crop) {
+  // A zoom used to reach the screen edges should not carry into the fit.
+  if (showsFullMonitor())
+    resetView();
   Operation op;
   op.type = Operation::Type::Crop;
   op.crop = crop;
@@ -5976,6 +5983,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     if (cropHandle >= 0) {
       originalSelection_ = selection_;
       cropDragImageRect_ = sourceFrameWidgetRect();
+      cropDragFullMonitor_ = showsFullMonitor();
       interaction_ = static_cast<Interaction>(
           static_cast<int>(Interaction::CropTopLeft) + cropHandle);
       dragStartState_ = editState();
