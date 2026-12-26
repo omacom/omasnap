@@ -231,6 +231,30 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
   };
   const QImage displayBefore = preview();
   const QImage before = editor.renderCurrentOutput();
+  // A cut spans the source even if the current crop hides the mask.
+  // Expanding again must reveal the surviving tiles at their original size.
+  for (const bool rows : {false, true}) {
+    Operation hide = crop;
+    hide.crop = rows ? QRectF(168, 32, 40, 144) : QRectF(48, 136, 160, 40);
+    Operation cut;
+    cut.type = Operation::Type::Cut;
+    cut.cut = rows ? CutOp{Qt::Horizontal, 132, 174, 66, 87}
+                   : CutOp{Qt::Vertical, 154, 212, 77, 106};
+    Operation expand = crop;
+    expand.crop.setSize(rows ? QSizeF(160, 123) : QSizeF(131, 144));
+    OperationLog hidden = log;
+    hidden.ops << hide << cut << expand;
+    hidden.index = hidden.ops.size();
+    CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, hidden);
+    const QImage expected = rows ? removeBand(before, Qt::Horizontal, 68, 110)
+                                 : removeBand(before, Qt::Vertical, 58, 116);
+    const QString label = rows ? QStringLiteral("row cut through hidden mosaic")
+                               : QStringLiteral("column cut through hidden mosaic");
+    if (!checkCut(restored, expected, label, error))
+      return false;
+  }
+
   // Crop away the stripes before any cut has prepared the mosaic. Replay
   // must sample the original mask even when only grey rows remain visible.
   const QPoint handle =

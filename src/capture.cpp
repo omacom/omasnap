@@ -1189,9 +1189,11 @@ void prepareRedactionMosaics(QVector<Annotation> &annotations,
       continue;
     const QRect bounds = redactionPixelRect(layer, sx, sy, offset);
     const QRect visible = bounds.intersected(QRect(QPoint(), crop.size()));
-    if (visible.isEmpty())
-      continue;
     auto &grid = layer.redactionMosaic;
+    // A cut crosses the whole source. Clip existing tiles even when the
+    // crop hides the mask, but never sample a new grid outside the crop.
+    if (visible.isEmpty() && (!cut || grid.colors.isEmpty()))
+      continue;
     if (layer.redactionStyle == RedactionStyle::Pixelate &&
         grid.colors.isEmpty()) {
       grid = makeMosaic(layer, visible, sx, sy, sample);
