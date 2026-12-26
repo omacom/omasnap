@@ -391,7 +391,7 @@ int main(int argc, char **argv) {
     if (capture.monitor.name.isEmpty()) {
       MonitorInfo focused;
       QString focusError;
-      if (probeFocusedMonitor(focused, focusError, 500))
+      if (probeMonitor(focused, focusError, {}, 500))
         capture.monitor.name = focused.name;
     }
     captureMode = CaptureEditor::CaptureMode::File;
@@ -399,7 +399,7 @@ int main(int argc, char **argv) {
                              .arg(inputName)
                              .arg(image.width())
                              .arg(image.height());
-  } else if (!probeFocusedMonitor(capture.monitor, error)) {
+  } else if (!probeMonitor(capture.monitor, error)) {
     qCritical().noquote() << error;
     sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
     return 1;
@@ -413,6 +413,18 @@ int main(int argc, char **argv) {
     if (signalNotifier.wasNotified() || !runCaptureDelay(delaySeconds) ||
         signalNotifier.wasNotified())
       return 0;
+
+    // Keep the launch output even if focus moved, but match the workspace
+    // and geometry to the pixels about to be captured.
+    const QString target = capture.monitor.name;
+    const bool available = probeMonitor(capture.monitor, error, target);
+    if (signalNotifier.wasNotified())
+      return 0;
+    if (!available) {
+      qCritical().noquote() << error;
+      sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
+      return 1;
+    }
   }
 
   // Grab the output before the layer exists. ext-image-copy-capture waits for

@@ -81,8 +81,12 @@ bool runCaptureDelaySmoke(QString &error) {
                     "  kill -\"$OMASNAP_SIGNAL_DURING_PROBE\" \"$PPID\"\n"
                     "  sleep 0.1\n"
                     "fi\n"
+                    "if [ -f \"$XDG_RUNTIME_DIR/monitors\" ]; then\n"
+                    "  cat \"$XDG_RUNTIME_DIR/monitors\"\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "printf '%s\\n' '[{\"name\":\"TEST\","
-                    "\"focused\":true,\"width\":64,\"height\":48,\"scale\":1}]'\n") ||
+                    "\"focused\":true,\"width\":64,\"height\":48,\"scale\":2}]'\n") ||
       !writeCommand(root.filePath(QStringLiteral("omarchy-notification-send")),
                     "#!/bin/sh\nexit 0\n")) {
     error = QStringLiteral("Could not prepare delayed capture fixture");
@@ -102,6 +106,7 @@ bool runCaptureDelaySmoke(QString &error) {
   environment.insert(QStringLiteral("XDG_CONFIG_HOME"), directory.path());
   environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
   environment.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+  environment.insert(QStringLiteral("QT_LOGGING_RULES"), QStringLiteral("*.info=true"));
   environment.insert(QStringLiteral("OMASNAP_RECENT_DIR"),
                      root.filePath(QStringLiteral("recent")));
   environment.insert(QStringLiteral("OMASNAP_TEST_CAPTURE"), sourcePath);
@@ -131,8 +136,8 @@ bool runCaptureDelaySmoke(QString &error) {
     }
   }
 
-  // The fixture starts red and becomes green during the wait. Exporting green
-  // proves main samples after the delay, preserving the fullscreen save path.
+  // Focus moves and the original monitor doubles in size while waiting.
+  // The old geometry would resample the new green image down to 64x48.
   QProcess capture;
   QElapsedTimer elapsed;
   elapsed.start();
@@ -141,8 +146,17 @@ bool runCaptureDelaySmoke(QString &error) {
     error = QStringLiteral("Delayed capture did not reach its wait");
     return false;
   }
+  const QString monitors = root.filePath(QStringLiteral("runtime/monitors"));
+  const auto changeOutputs = [&monitors](const QByteArray &json) {
+    QFile file(monitors);
+    return file.open(QIODevice::WriteOnly) && file.write(json) == json.size();
+  };
+  source = QImage(128, 96, QImage::Format_ARGB32);
   source.fill(Qt::green);
-  if (!source.save(sourcePath) || !finishedSuccessfully(capture) || elapsed.elapsed() < 1000) {
+  if (!source.save(sourcePath) ||
+      !changeOutputs(R"([{"name":"OTHER","focused":true,"width":40,"height":50,"scale":2},
+                         {"name":"TEST","focused":false,"width":128,"height":96,"scale":2}])") ||
+      !finishedSuccessfully(capture) || elapsed.elapsed() < 1000) {
     error = QStringLiteral("Delayed fullscreen save failed or captured too early: %1")
                 .arg(QString::fromUtf8(capture.readAll()));
     return false;
@@ -150,11 +164,23 @@ bool runCaptureDelaySmoke(QString &error) {
   const QDir screenshots(root.filePath(QStringLiteral("screenshots")));
   const QStringList saved = screenshots.entryList({QStringLiteral("*.png")}, QDir::Files);
   if (saved.size() != 1 || QImage(screenshots.filePath(saved.first())) != source) {
-    error = QStringLiteral("Delayed capture sampled pixels before the wait ended");
+    error = QStringLiteral("Delayed capture used stale pixels or monitor geometry");
     return false;
   }
-  if (!QFile::remove(screenshots.filePath(saved.first()))) {
+  if (!QFile::remove(screenshots.filePath(saved.first())) || !QFile::remove(monitors)) {
     error = QStringLiteral("Could not clear delayed capture output");
+    return false;
+  }
+
+  QProcess disconnected;
+  if (!start(disconnected, {"fullscreen", "--save", "--delay", "1"}) ||
+      !waitForCountdown(disconnected) ||
+      !changeOutputs(R"([{"name":"OTHER","focused":true,"width":40,"height":50,"scale":2}])") ||
+      !disconnected.waitForFinished(5000) ||
+      disconnected.exitStatus() != QProcess::NormalExit || disconnected.exitCode() != 1 ||
+      !screenshots.entryList({QStringLiteral("*.png")}, QDir::Files).isEmpty() ||
+      !QFile::remove(monitors)) {
+    error = QStringLiteral("Delayed capture did not fail on monitor disconnect");
     return false;
   }
 

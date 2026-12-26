@@ -414,12 +414,14 @@ omasnap fullscreen --save --delay 10
 
 The delay accepts whole seconds from 0 through 3600. Omasnap waits without
 opening a window or taking focus, then captures the monitor that was focused
-when it started. Region and window selection use the screen as it looked after
-the wait. Copy, save, previews, and `--editor` keep their normal behavior.
+when it started. It uses that monitor’s current workspace and resolution after
+the wait. If the monitor was disconnected, capture fails without switching
+screens. Copy, save, previews, and `--editor` keep their normal behavior.
 
 Run Omasnap again during the wait to cancel it; `Ctrl+C` in the launching
 terminal also cancels. No screenshot is produced when cancelled. `--delay`
-cannot be combined with an image file, `--clipboard`, or `--pin`.
+cannot be combined with an image file, `--clipboard`, `--recent`, `--preview`,
+or `--pin`.
 
 ## Controls
 

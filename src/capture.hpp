@@ -178,13 +178,13 @@ enum class AnnotationLayer { Redaction, Default };
 [[nodiscard]] QFont annotationTextFont(qreal size,
                                        TextFont textFont = TextFont::Neucha);
 /**
- * Discovers the focused monitor (name, geometry, scale). Fast: only one
+ * Discovers a named monitor, or the focused one when name is empty. Only one
  * `hyprctl monitors` call. Safe to call on the main thread to position the
  * overlay after the pixel capture has already produced a frozen frame.
  * `timeoutMs` bounds a stalled hyprctl.
  */
-[[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
-                                       int timeoutMs = 10000);
+[[nodiscard]] bool probeMonitor(MonitorInfo &monitor, QString &error,
+                                const QString &name = {}, int timeoutMs = 10000);
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
  * list when `includeWindows` is set. Window discovery runs alongside the screen
