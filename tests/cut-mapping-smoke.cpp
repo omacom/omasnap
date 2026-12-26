@@ -231,6 +231,36 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
   };
   const QImage displayBefore = preview();
   const QImage before = editor.renderCurrentOutput();
+  // Crop away the stripes before any cut has prepared the mosaic. Replay
+  // must sample the original mask even when only grey rows remain visible.
+  const QPoint handle =
+      (editor.sourceFrameWidgetRectForTest().topLeft() - QPointF(7, 7)).toPoint();
+  const QPoint inward = screenOf(editor, 24, 57);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, handle);
+  QTest::mouseMove(&editor, inward);
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, inward);
+  const QImage cropped = before.copy(48, 114, 272, 174);
+  if (!checkCut(editor, cropped, QStringLiteral("pixelated crop"), error))
+    return false;
+  if (preview() != displayBefore.copy(24, 57, 136, 87)) {
+    error = QStringLiteral("Crop changed the scaled mosaic preview");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (!checkCut(editor, before, QStringLiteral("undo pixelated crop"), error))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  if (!checkCut(editor, cropped, QStringLiteral("redo pixelated crop"), error) ||
+      !editor.waitForSnapshot() ||
+      !loadOperationLog(editor.workingLogPath(), log, error))
+    return false;
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  if (!checkCut(reopened, cropped, QStringLiteral("reopened pixelated crop"),
+                error))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+
   if (!dragCut(application, editor, screenOf(editor, 135, 34),
                screenOf(editor, 135, 55), error))
     return false;
