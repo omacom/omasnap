@@ -734,26 +734,27 @@ bool runSmartSelectionSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+CaptureData monitorMoveFixture(const QString &name, QRect geometry, QColor fill) {
+  CaptureData capture;
+  capture.monitor.name = name;
+  capture.monitor.geometry = geometry;
+  capture.monitor.pixelSize = geometry.size();
+  capture.source = QImage(geometry.size(), QImage::Format_ARGB32_Premultiplied);
+  capture.source.fill(fill);
+  capture.previewSize = capture.source.size();
+  return capture;
+}
+
 /** Checks that the select overlay takes over another monitor's frozen frame
  *  when the pointer moves there, as its veil hands it over. */
 bool runMonitorMoveSmoke(QApplication &application, QString &error) {
-  CaptureData first;
-  first.monitor.name = QStringLiteral("TEST");
-  first.monitor.geometry = QRect(0, 0, 800, 600);
-  first.monitor.pixelSize = QSize(800, 600);
-  first.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
-  first.source.fill(QColor(QStringLiteral("#406080")));
-  first.previewSize = first.source.size();
+  CaptureData first = monitorMoveFixture(
+      QStringLiteral("TEST"), QRect(0, 0, 800, 600), QColor(64, 96, 128));
   first.windows = {{QRect(80, 80, 300, 220), QStringLiteral("w1"),
                     QStringLiteral("first"), QStringLiteral("test-app")}};
 
-  CaptureData second;
-  second.monitor.name = QStringLiteral("TEST-2");
-  second.monitor.geometry = QRect(800, 0, 400, 300);
-  second.monitor.pixelSize = QSize(400, 300);
-  second.source = QImage(400, 300, QImage::Format_ARGB32_Premultiplied);
-  second.source.fill(QColor(QStringLiteral("#806040")));
-  second.previewSize = second.source.size();
+  CaptureData second = monitorMoveFixture(
+      QStringLiteral("TEST-2"), QRect(800, 0, 400, 300), QColor(128, 96, 64));
   const QRect secondWindow(40, 30, 200, 150);
   second.windows = {{secondWindow, QStringLiteral("w2"),
                      QStringLiteral("second"), QStringLiteral("test-app")}};
@@ -766,7 +767,7 @@ bool runMonitorMoveSmoke(QApplication &application, QString &error) {
   editor.moveToMonitorForTest(second);
   editor.resize(400, 300);
   application.processEvents();
-  if (editor.monitorNameForTest() != second.monitor.name ||
+  if (editor.captureData().monitor.name != second.monitor.name ||
       !editor.selectingForTest() || !editor.smartModeForTest() ||
       !editor.currentSelection().isEmpty()) {
     error = QStringLiteral(
@@ -804,19 +805,9 @@ bool runMonitorMoveSmoke(QApplication &application, QString &error) {
 /** Checks the move that waits for the monitor being left to paint its veil:
  *  once it has, the overlay must still go where the pointer went. */
 bool runDeferredMonitorMoveSmoke(QApplication &application, QString &error) {
-  const auto monitor = [](const QString &name, QRect geometry, QColor fill) {
-    CaptureData capture;
-    capture.monitor.name = name;
-    capture.monitor.geometry = geometry;
-    capture.monitor.pixelSize = geometry.size();
-    capture.source = QImage(geometry.size(), QImage::Format_ARGB32_Premultiplied);
-    capture.source.fill(fill);
-    capture.previewSize = capture.source.size();
-    return capture;
-  };
-  const CaptureData first = monitor(QStringLiteral("TEST"),
-                                    QRect(0, 0, 800, 600), QColor(64, 96, 128));
-  const CaptureData second = monitor(
+  const CaptureData first = monitorMoveFixture(
+      QStringLiteral("TEST"), QRect(0, 0, 800, 600), QColor(64, 96, 128));
+  const CaptureData second = monitorMoveFixture(
       QStringLiteral("TEST-2"), QRect(800, 0, 400, 300), QColor(128, 96, 64));
 
   CaptureEditor editor(first, CaptureEditor::CaptureMode::Region);
@@ -831,7 +822,7 @@ bool runDeferredMonitorMoveSmoke(QApplication &application, QString &error) {
                        Qt::NoButton, Qt::NoButton, Qt::NoModifier);
   QApplication::sendEvent(&editor, &crossing);
   application.processEvents();
-  if (editor.monitorNameForTest() != first.monitor.name) {
+  if (editor.captureData().monitor.name != first.monitor.name) {
     error = QStringLiteral(
         "The overlay left its monitor before that monitor's veil painted");
     return false;
@@ -842,7 +833,7 @@ bool runDeferredMonitorMoveSmoke(QApplication &application, QString &error) {
     return false;
   }
   QTest::qWait(50);
-  if (editor.monitorNameForTest() != second.monitor.name ||
+  if (editor.captureData().monitor.name != second.monitor.name ||
       !editor.selectingForTest()) {
     error = QStringLiteral("Once the monitor being left painted its veil, the "
                            "overlay stayed there instead of following the "
@@ -852,17 +843,6 @@ bool runDeferredMonitorMoveSmoke(QApplication &application, QString &error) {
   }
   editor.close();
   return true;
-}
-
-CaptureData monitorMoveFixture(const QString &name, QRect geometry, QColor fill) {
-  CaptureData capture;
-  capture.monitor.name = name;
-  capture.monitor.geometry = geometry;
-  capture.monitor.pixelSize = geometry.size();
-  capture.source = QImage(geometry.size(), QImage::Format_ARGB32_Premultiplied);
-  capture.source.fill(fill);
-  capture.previewSize = capture.source.size();
-  return capture;
 }
 
 /** Checks a crossing made before the other monitor's veil existed: when that
@@ -895,7 +875,7 @@ bool runEarlyMonitorCrossingSmoke(QApplication &application, QString &error) {
     return false;
   }
   QTest::qWait(50);
-  if (editor.monitorNameForTest() != second.monitor.name) {
+  if (editor.captureData().monitor.name != second.monitor.name) {
     error = QStringLiteral("The pointer reached %1 before its veil was ready, "
                            "and the overlay never followed it there")
                 .arg(second.monitor.name);
@@ -911,10 +891,10 @@ bool runEarlyMonitorCrossingSmoke(QApplication &application, QString &error) {
     return false;
   }
   QTest::qWait(50);
-  if (editor.monitorNameForTest() != second.monitor.name) {
+  if (editor.captureData().monitor.name != second.monitor.name) {
     error = QStringLiteral("A later veil moved the overlay to %1, where the "
                            "pointer is not")
-                .arg(editor.monitorNameForTest());
+                .arg(editor.captureData().monitor.name);
     return false;
   }
   editor.close();
@@ -958,10 +938,10 @@ bool runCrossingThenLateVeilSmoke(QApplication &application, QString &error) {
     return false;
   }
   QTest::qWait(50);
-  if (editor.monitorNameForTest() != second.monitor.name) {
+  if (editor.captureData().monitor.name != second.monitor.name) {
     error = QStringLiteral("After crossing to %1, a later veil moved the "
                            "overlay to %2, where the pointer is not")
-                .arg(second.monitor.name, editor.monitorNameForTest());
+                .arg(second.monitor.name, editor.captureData().monitor.name);
     return false;
   }
   editor.close();
@@ -1043,7 +1023,7 @@ bool runDragHeldMonitorMoveSmoke(QApplication &application, QString &error) {
     QTest::qWait(50);
     const QColor shown =
         grabLogicalPixel(editor.grab().toImage(), editor, QPointF(120, 90));
-    if (editor.monitorNameForTest() != first.monitor.name ||
+    if (editor.captureData().monitor.name != first.monitor.name ||
         !editor.selectingForTest() || shown.green() <= shown.blue()) {
       error = QStringLiteral("A drag started before the veil painted and ended by "
                              "%1 dropped the remap, leaving the overlay under "
@@ -1087,7 +1067,7 @@ bool runVeilPointerMoveSmoke(QApplication &application, QString &error) {
                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
       QApplication::sendEvent(right, &event);
     }
-    if (editor.monitorNameForTest() != second.monitor.name) {
+    if (editor.captureData().monitor.name != second.monitor.name) {
       error = QStringLiteral("Pointer arrival on a veil did not move the picker");
       return false;
     }
@@ -1159,7 +1139,7 @@ bool runDisconnectedMonitorMoveSmoke(QApplication &application, QString &error) 
       error = QStringLiteral("Disconnected move left a veil covering the picker");
       return false;
     }
-    if (right || editor.monitorNameForTest() != first.monitor.name) {
+    if (right || editor.captureData().monitor.name != first.monitor.name) {
       error = QStringLiteral("Disconnected move adopted the wrong capture or kept its veil");
       return false;
     }
@@ -1235,7 +1215,7 @@ bool runLatestHeldMonitorMoveSmoke(QApplication &application, QString &error) {
       last = editor.addMonitorVeilForTest(third);
       last->show();
     }
-    if (!QTest::qWaitFor([&] { return editor.monitorNameForTest() == third.monitor.name; }, 2000)) {
+    if (!QTest::qWaitFor([&] { return editor.captureData().monitor.name == third.monitor.name; }, 2000)) {
       error = QStringLiteral("A held switch chose an old target over the latest pointer position");
       return false;
     }
@@ -1278,6 +1258,38 @@ bool runDeferredCrosshairRepaintSmoke(QApplication &application, QString &error)
   }
   editor.close();
   return true;
+}
+
+int runMonitorChecks(QApplication &application, bool reportAll) {
+  struct Check {
+    const char *name;
+    bool (*run)(QApplication &, QString &);
+    int exitCode;
+  };
+  constexpr Check checks[] = {
+      {"MonitorMove", runMonitorMoveSmoke, 238},
+      {"DeferredMonitorMove", runDeferredMonitorMoveSmoke, 239},
+      {"EarlyMonitorCrossing", runEarlyMonitorCrossingSmoke, 240},
+      {"DragHeldMonitorMove", runDragHeldMonitorMoveSmoke, 241},
+      {"CrossingThenLateVeil", runCrossingThenLateVeilSmoke, 242},
+      {"DisconnectedMonitorMove", runDisconnectedMonitorMoveSmoke, 243},
+      {"LatestHeldMonitorMove", runLatestHeldMonitorMoveSmoke, 244},
+      {"DeferredCrosshairRepaint", runDeferredCrosshairRepaintSmoke, 245},
+      {"VeilPointerMove", runVeilPointerMoveSmoke, 246},
+  };
+  int status = 0;
+  for (const auto &check : checks) {
+    QString error;
+    if (check.run(application, error))
+      continue;
+    if (!reportAll) {
+      qWarning().noquote() << error;
+      return check.exitCode;
+    }
+    qWarning().noquote().nospace() << check.name << ": " << error;
+    status = 1;
+  }
+  return status;
 }
 
 /** Checks that positional local image targets are recognized. */
@@ -13294,46 +13306,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 216;
   }
-  if (parser.isSet(monitorChecksOption)) {
-    bool ok = true;
-    if (!runMonitorMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "MonitorMove:" << snapshotError;
-      ok = false;
-    }
-    if (!runDeferredMonitorMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "DeferredMonitorMove:" << snapshotError;
-      ok = false;
-    }
-    if (!runEarlyMonitorCrossingSmoke(application, snapshotError)) {
-      qWarning().noquote() << "EarlyMonitorCrossing:" << snapshotError;
-      ok = false;
-    }
-    if (!runDragHeldMonitorMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "DragHeldMonitorMove:" << snapshotError;
-      ok = false;
-    }
-    if (!runCrossingThenLateVeilSmoke(application, snapshotError)) {
-      qWarning().noquote() << "CrossingThenLateVeil:" << snapshotError;
-      ok = false;
-    }
-    if (!runDisconnectedMonitorMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "DisconnectedMonitorMove:" << snapshotError;
-      ok = false;
-    }
-    if (!runLatestHeldMonitorMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "LatestHeldMonitorMove:" << snapshotError;
-      ok = false;
-    }
-    if (!runDeferredCrosshairRepaintSmoke(application, snapshotError)) {
-      qWarning().noquote() << "DeferredCrosshairRepaint:" << snapshotError;
-      ok = false;
-    }
-    if (!runVeilPointerMoveSmoke(application, snapshotError)) {
-      qWarning().noquote() << "VeilPointerMove:" << snapshotError;
-      ok = false;
-    }
-    return ok ? 0 : 1;
-  }
+  if (parser.isSet(monitorChecksOption))
+    return runMonitorChecks(application, true);
   if (!runScrollFocusSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 224;
@@ -13399,42 +13373,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 136;
   }
-  if (!runMonitorMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 238;
-  }
-  if (!runDeferredMonitorMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 239;
-  }
-  if (!runEarlyMonitorCrossingSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 240;
-  }
-  if (!runDragHeldMonitorMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 241;
-  }
-  if (!runCrossingThenLateVeilSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 242;
-  }
-  if (!runDisconnectedMonitorMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 243;
-  }
-  if (!runLatestHeldMonitorMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 244;
-  }
-  if (!runDeferredCrosshairRepaintSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 245;
-  }
-  if (!runVeilPointerMoveSmoke(application, snapshotError)) {
-    qWarning().noquote() << snapshotError;
-    return 246;
-  }
+  if (const int failure = runMonitorChecks(application, false))
+    return failure;
   if (!runPointerDamageRegionCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 135;

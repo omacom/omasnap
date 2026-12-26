@@ -344,10 +344,6 @@ public:
   /// Adds `capture`'s veil without mapping it on a layer surface, wired to
   /// hand the overlay over as a mapped one does. Test hook.
   MonitorVeil *addMonitorVeilForTest(CaptureData capture);
-  /// Monitor the frozen frame being selected from belongs to. Test accessor.
-  [[nodiscard]] QString monitorNameForTest() const {
-    return capture_.monitor.name;
-  }
   /// Simulates a configured custom backdrop still decoding on a worker.
   void setBackdropFutureForTest(const QFuture<QImage> &future) {
     configuredCustomDefaultPending_ = true;
