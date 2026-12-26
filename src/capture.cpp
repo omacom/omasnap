@@ -508,6 +508,8 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
+    if (!object.value(QStringLiteral("visible")).toBool(true))
+      continue;
     if (object.value(QStringLiteral("workspace"))
             .toObject()
             .value(QStringLiteral("id"))
