@@ -1,6 +1,7 @@
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
 #include "capture.hpp"
+#include "capture-delay.hpp"
 #include "chrome-theme.hpp"
 #include "cli-path.hpp"
 #include "editor.hpp"
@@ -53,10 +54,12 @@ public:
                      fds_) != 0)
       return; // Default signal disposition stays in effect.
     signalFd_ = fds_[0];
+    signalReceived_ = 0;
 
     struct sigaction sa{};
     sa.sa_handler = [](int) {
       const int savedErrno = errno;
+      signalReceived_ = 1;
       const char byte = 1;
       const int fd = signalFd_;
       if (fd >= 0)
@@ -90,6 +93,11 @@ public:
     closeSockets();
   }
 
+  // The delay timer can quit the event loop before its queued socket event
+  // runs. Observe receipt in the handler so that pending cancellation still
+  // prevents the synchronous fullscreen capture/output path from starting.
+  [[nodiscard]] bool wasNotified() const { return signalReceived_ != 0; }
+
 private:
   void closeSockets() {
     signalFd_ = -1;
@@ -103,6 +111,7 @@ private:
 
   static inline int fds_[2]{-1, -1};
   static inline volatile sig_atomic_t signalFd_ = -1;
+  static inline volatile sig_atomic_t signalReceived_ = 0;
   struct sigaction previousSigint_{};
   struct sigaction previousSigterm_{};
   bool sigintInstalled_ = false;
@@ -173,6 +182,12 @@ int main(int argc, char **argv) {
 
   QString filePath = parser.value(QStringLiteral("file"));
   const bool clipboardInput = parser.isSet(QStringLiteral("clipboard"));
+  int delaySeconds = 0;
+  if (parser.isSet(QStringLiteral("delay")) &&
+      !parseCaptureDelay(parser.value(QStringLiteral("delay")), delaySeconds)) {
+    qCritical() << "--delay takes a whole number from 0 through 3600 seconds";
+    return 2;
+  }
 
   const QString editorModeArg = parser.value(QStringLiteral("editor")).trimmed().toLower();
   if (!editorModeArg.isEmpty() &&
@@ -210,6 +225,7 @@ int main(int argc, char **argv) {
   if (parser.isSet(QStringLiteral("pin")) || parser.isSet(QStringLiteral("preview"))) {
     if (!filePath.isEmpty() || clipboardInput || requestedModes > 0 ||
         !positional.isEmpty() || quickOutputMode != QuickOutputMode::None ||
+        parser.isSet(QStringLiteral("delay")) ||
         (parser.isSet(QStringLiteral("pin")) && parser.isSet(QStringLiteral("preview")))) {
       qCritical()
           << "Pinned mode cannot be combined with capture or edit targets";
@@ -261,6 +277,12 @@ int main(int argc, char **argv) {
   }
   if (clipboardInput && (!filePath.isEmpty() || requestedModes > 0)) {
     qCritical() << "Clipboard input cannot be combined with another target";
+    return 2;
+  }
+  if (parser.isSet(QStringLiteral("delay")) &&
+      (clipboardInput || !filePath.isEmpty() || parser.isSet(QStringLiteral("file")) ||
+       parser.isSet(QStringLiteral("recent")))) {
+    qCritical() << "--delay cannot be combined with an image input";
     return 2;
   }
   // A --notify toast's Edit reopens its capture's layers from the recent
@@ -369,7 +391,7 @@ int main(int argc, char **argv) {
     if (capture.monitor.name.isEmpty()) {
       MonitorInfo focused;
       QString focusError;
-      if (probeFocusedMonitor(focused, focusError, 500))
+      if (probeMonitor(focused, focusError, {}, 500))
         capture.monitor.name = focused.name;
     }
     captureMode = CaptureEditor::CaptureMode::File;
@@ -377,13 +399,33 @@ int main(int argc, char **argv) {
                              .arg(inputName)
                              .arg(image.width())
                              .arg(image.height());
-  } else if (!probeFocusedMonitor(capture.monitor, error)) {
+  } else if (!probeMonitor(capture.monitor, error)) {
     qCritical().noquote() << error;
     sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
     return 1;
   }
   startupTimingMark(editingImage ? "input image prepared"
                                  : "focused monitor probed");
+
+  if (delaySeconds > 0) {
+    qInfo().noquote() << QStringLiteral("Capturing in %1 s. Run omasnap again to cancel.")
+                             .arg(delaySeconds);
+    if (signalNotifier.wasNotified() || !runCaptureDelay(delaySeconds) ||
+        signalNotifier.wasNotified())
+      return 0;
+
+    // Keep the launch output even if focus moved, but match the workspace
+    // and geometry to the pixels about to be captured.
+    const QString target = capture.monitor.name;
+    const bool available = probeMonitor(capture.monitor, error, target);
+    if (signalNotifier.wasNotified())
+      return 0;
+    if (!available) {
+      qCritical().noquote() << error;
+      sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
+      return 1;
+    }
+  }
 
   // Grab the output before the layer exists. ext-image-copy-capture waits for
   // a composited frame, so mapping the dim overlay first photographs the veil.

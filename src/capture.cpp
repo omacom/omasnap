@@ -458,8 +458,8 @@ QString screenshotTargetPath(QString &error, const QString &appSlug) {
   return path;
 }
 
-bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
-                  QString &error) {
+bool parseMonitor(const QByteArray &json, const QString &name,
+                  MonitorInfo &monitor, QString &error) {
   QJsonParseError parseError;
   const QJsonDocument document = QJsonDocument::fromJson(json, &parseError);
   if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
@@ -470,7 +470,8 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
-    if (!object.value(QStringLiteral("focused")).toBool())
+    if (name.isEmpty() ? !object.value(QStringLiteral("focused")).toBool()
+                       : object.value(QStringLiteral("name")).toString() != name)
       continue;
 
     const qreal scale = object.value(QStringLiteral("scale")).toDouble(1.0);
@@ -495,7 +496,9 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
     return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
   }
 
-  error = QStringLiteral("Hyprland did not report a focused monitor");
+  error = name.isEmpty()
+              ? QStringLiteral("Hyprland did not report a focused monitor")
+              : QStringLiteral("Monitor %1 is no longer available").arg(name);
   return false;
 }
 
@@ -1522,14 +1525,15 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
   painter.restore();
 }
 
-bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
+bool probeMonitor(MonitorInfo &monitor, QString &error, const QString &name,
+                  int timeoutMs) {
   StartupTimingScope timing("hyprctl monitors + parse");
   const ProcessResult monitors =
       runProcess(QStringLiteral("hyprctl"),
                  {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
                  timeoutMs);
   if (!monitors.finished || monitors.exitCode != 0 ||
-      !parseMonitor(monitors.output, monitor, error)) {
+      !parseMonitor(monitors.output, name, monitor, error)) {
     if (error.isEmpty())
       error = QString::fromUtf8(monitors.error).trimmed();
     return false;
@@ -1598,7 +1602,7 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
 
 bool captureFocusedMonitor(CaptureData &capture, bool includeWindows,
                            QString &error) {
-  if (!probeFocusedMonitor(capture.monitor, error))
+  if (!probeMonitor(capture.monitor, error))
     return false;
   return captureMonitorPixels(capture.monitor, capture, includeWindows, error);
 }

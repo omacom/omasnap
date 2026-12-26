@@ -9,6 +9,7 @@
 #include "cli-path.hpp"
 #include "clipboard-smoke.hpp"
 #include "png-smoke.hpp"
+#include "capture-delay-smoke.hpp"
 #include "chrome-theme-smoke.hpp"
 #include "cut-mapping-smoke.hpp"
 #include "cut-smoke.hpp"
@@ -12753,6 +12754,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     return 0;
+  }
+  if (!runCaptureDelaySmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 223;
   }
   if (!runShortcutGuideSmoke(application, snapshotError) ||
       !runWindowedShortcutGuideSmoke(application, snapshotError)) {
