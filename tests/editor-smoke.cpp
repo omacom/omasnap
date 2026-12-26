@@ -10653,6 +10653,96 @@ bool runKeyboardNudgeSmoke(QApplication &application, QString &error) {
     return false;
   }
 
+  // Leave a contrasting vertical line between the selected layers. It
+  // crosses both, so a change in stacking order also changes the pixels.
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(150, 462));
+  QTest::keyClick(&editor, Qt::Key_L);
+  QTest::keyClick(&editor, Qt::Key_4);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(350, 166));
+  QTest::mouseMove(&editor, QPoint(350, 452), 20);
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(350, 452));
+  QTest::keyClick(&editor, Qt::Key_1);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(240, 380));
+  QTest::mouseMove(&editor, QPoint(400, 380), 20);
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(400, 380));
+  QTest::keyClick(&editor, Qt::Key_V);
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::ControlModifier, QPoint(300, 380));
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::ControlModifier, QPoint(300, 212));
+  const auto before = editor.currentAnnotationsForTest();
+  const int steps = editor.operationIndex();
+  if (before.size() != 3 || editor.selectedCountForTest() != 2) {
+    error = QStringLiteral("Could not select the line and rectangle");
+    return false;
+  }
+  const QImage original = editor.renderCurrentOutput();
+  const auto nudge = [&] {
+    QTest::keyClick(&editor, Qt::Key_Right, Qt::ShiftModifier);
+    QTest::keyClick(&editor, Qt::Key_Up);
+  };
+  nudge();
+  const QImage pending = editor.renderCurrentOutput();
+  settle();
+  auto moved = before;
+  for (int index : {0, 2}) {
+    Annotation &layer = moved[index];
+    layer.start += QPointF(10, -1);
+    layer.end += QPointF(10, -1);
+  }
+  if (editor.operationIndex() != steps + 1 ||
+      editor.currentAnnotationsForTest() != moved ||
+      editor.renderCurrentOutput() != pending) {
+    error = QStringLiteral("Nudging changed layer order or spacing on commit");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.renderCurrentOutput() != original) {
+    error = QStringLiteral("Undo changed the layering before the nudge");
+    return false;
+  }
+
+  // Delete before the timer fires. Undoing just the delete must restore
+  // the moved pair, then the next undo must restore both original positions.
+  nudge();
+  QTest::keyClick(&editor, Qt::Key_Delete);
+  if (editor.annotationCountForTest() != 1 || editor.operationIndex() != steps + 2) {
+    error = QStringLiteral("Deleting a nudged group lost its movement step");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.currentAnnotationsForTest() != moved) {
+    error = QStringLiteral("Nudging a group changed its order or spacing");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (editor.currentAnnotationsForTest() != before) {
+    error = QStringLiteral("Group nudges did not undo together");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  OperationLog saved;
+  if (!editor.waitForSnapshot() || !loadOperationLog(editor.workingLogPath(), saved, error))
+    return false;
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, saved);
+  if (reopened.currentAnnotationsForTest() != moved ||
+      reopened.renderCurrentOutput() != pending ||
+      editor.renderCurrentOutput() != pending) {
+    error = QStringLiteral("Reopening lost the redone group nudge");
+    return false;
+  }
+
+  // Clearing the group and picking one of its layers must leave the other
+  // still on the next arrow press.
+  QTest::keyClick(&editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::mouseClick(&editor, Qt::RightButton, Qt::NoModifier, QPoint(150, 462));
+  QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(300, 379));
+  QTest::keyClick(&editor, Qt::Key_Right);
+  if (editor.selectedCountForTest() != 1 ||
+      editor.currentAnnotationsForTest().first() != moved.first()) {
+    error = QStringLiteral("A deselected layer moved with the current selection");
+    return false;
+  }
+
   editor.close();
   QFile::remove(snapshotPath);
   return true;
