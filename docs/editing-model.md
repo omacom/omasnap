@@ -95,8 +95,17 @@ still fully undoable because of how they're kept in the log:
   shifts everything after the seam out. The working image (`capture_.source`)
   after a cut is `composeCuts(pristineSource_, cuts_)` — recomputed from the
   untouched original plus the list of cut ops every time the list changes
-  (`CaptureEditor::refreshComposedCapture()`). Undo a cut and the composed
-  image is rebuilt without it; `pristineSource_` was never modified.
+  (`CaptureEditor::refreshComposedCapture()`). Replay maps each layer from
+  crop-relative coordinates to the source pixels at that step, then back
+  using the scale after the cut. The native edges matter because a cut can
+  leave part of a logical pixel protected by a redaction. The preview and
+  export share a mosaic derived from native pixels. Replay clips its tile
+  edges along the cut axis so removing a strip cannot change the palette
+  or shuffle surviving tiles. Later crops hide tiles outside the selection
+  while the grid stays anchored to the full mask. The grid is derived from
+  the log and stays out of the saved document.
+  Fully removed layers drop out of the replayed list. Undo restores them
+  from the log along with the original pixels from `pristineSource_`.
 - **Redaction** exists to permanently destroy sensitive content, so it is
   the one place where "non-destructive until export" would be a bug, not a
   feature: `renderCapture` applies redactions to the cropped pixels
