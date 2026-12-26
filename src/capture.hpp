@@ -146,6 +146,19 @@ struct Operation {
   bool operator==(const Operation &) const = default;
 };
 
+struct OperationBase {
+  QRectF selection;
+  std::optional<BackgroundStyle> background;
+  bool imageShadow = true;
+  CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
+  QVector<Annotation> annotations;
+  QVector<CutOp> cuts;
+
+  QVector<Operation> replay;
+
+  bool operator==(const OperationBase &) const = default;
+};
+
 struct OperationLog {
   QVector<Operation> ops;
   int index = 0;
@@ -160,6 +173,8 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// Folded state of operations trimmed past the undo cap, replayed before ops.
+  std::optional<OperationBase> base = std::nullopt;
 
   bool operator==(const OperationLog &) const = default;
 };

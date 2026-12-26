@@ -277,6 +277,27 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
                 error))
     return false;
 
+  // Age both cuts out of the undo window. Reopening must reconstruct the
+  // original tiles even though their source stripes have been cut away.
+  OperationLog aged = log;
+  Operation boundary;
+  boundary.type = Operation::Type::CanvasBoundary;
+  boundary.canvasBoundary = CanvasBoundaryMode::Framed;
+  for (int i = 0; i < 99; ++i)
+    aged.ops.push_back(boundary);
+  aged.index = aged.ops.size();
+  CaptureEditor folded(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, aged);
+  folded.applyCutForTest({Qt::Horizontal, 128, 150, 64, 75});
+  if (!folded.operationBase() || !folded.waitForSnapshot() ||
+      !loadOperationLog(folded.workingLogPath(), aged, error))
+    return false;
+  --aged.index; // Undo the final cut, leaving the two folded cuts.
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, aged);
+  if (!checkCut(reopened, smaller, QStringLiteral("reopened folded mosaic"), error))
+    return false;
+
   // A later crop hides a tile on the left and top. The remaining tiles keep
   // their original sizes, including through another cut in this crop.
   crop.crop = QRectF(72, 56, 107, 99);

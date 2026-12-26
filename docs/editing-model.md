@@ -8,14 +8,19 @@ log (`ops_` in `CaptureEditor`, an ordered `QVector<Operation>` with an
 background choice, adding/patching/deleting an annotation, a cut — appends
 one `Operation`. Undo moves `opIndex_` back; redo moves it forward.
 `CaptureEditor::replayLog()` rebuilds the entire visible state (selection,
-background, annotation list, cuts) by replaying the log from empty up to
+background, annotation list, cuts) by replaying the log from the folded base up to
 `opIndex_`, every time. There is no separate "current annotations" model
 that the log merely mirrors — the log **is** the model.
 
-This is why undo is exact and unlimited within a session, why the crash
-recovery snapshot (`snapshotWatcher_`) can save just the source image plus
+The last 100 operations are undoable. Earlier edits fold into the base.
+When a cut clips a pixelated mask, the base retains the cut and subsequent
+layer and geometry edits needed to reconstruct its tiles from the original
+source. These steps stay outside the undo window. Once no clipped grid
+remains in that prefix, it can fold back into ordinary layer state.
+
+The crash recovery snapshot (`snapshotWatcher_`) can save just the source image plus
 the JSON-serialized log and reconstruct everything on reopen (see
-`recent-snaps.hpp`), and why new annotation kinds or edit actions must be
+`recent-snaps.hpp`), and new annotation kinds or edit actions must be
 expressed as a new `Operation::Type` (or a field on `Annotation`) rather
 than a side channel of editor state — anything that bypasses the log breaks
 undo, crash recovery, and the recents shelf simultaneously.
