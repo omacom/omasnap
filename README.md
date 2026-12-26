@@ -56,7 +56,8 @@ preview keeps it on screen.
 - Per-layer preset or custom colors (including highlighter ink), undo/redo history,
   one-click whole-image or drag-region OCR (the recognized text is shown beside
   the image and copied to the clipboard),
-  mesh-gradient backdrops, and rendered drop shadows on standard backdrop cards.
+  mesh-gradient backdrops, and rendered drop shadows on standard backdrop cards; a cutout
+  with transparent corners casts a shadow of its own shape instead.
   The editor previews the same background padding, rounding, and shadow as the
   saved image, including when zoomed or fitted to a smaller window.
 - Dragging an arrow head, tail, or bend, or a line endpoint, hides the cursor
