@@ -3033,10 +3033,19 @@ bool CaptureEditor::cutInsertHint() const {
       Qt::ControlModifier);
 }
 
+// Rounding a drag outwards can put its end one pixel past the source.
+// Use the raster's bounds for both new operations and saved log replay.
+static CutOp boundedCut(CutOp cut, QSize source) {
+  const int extent = cut.orientation == Qt::Horizontal ? source.height() : source.width();
+  cut.sourceStart = std::clamp(cut.sourceStart, 0, extent);
+  cut.sourceEnd = std::clamp(cut.sourceEnd, cut.sourceStart, extent);
+  return cut;
+}
+
 void CaptureEditor::commitCut(CutOp cut) {
   Operation op;
   op.type = Operation::Type::Cut;
-  op.cut = std::move(cut);
+  op.cut = boundedCut(cut, capture_.source.size());
   commitOp(std::move(op));
 }
 
@@ -3240,31 +3249,32 @@ void CaptureEditor::replayLog() {
                         annotations.end());
       break;
     case Operation::Type::Cut: {
-      const bool horizontal = op.cut.orientation == Qt::Horizontal;
+      CutOp applied = boundedCut(op.cut, sourceSize);
+      const bool horizontal = applied.orientation == Qt::Horizontal;
       int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
       int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
-      const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
-      const int band = op.cut.logicalEnd - op.cut.logicalStart;
-      if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
+      const int pixelBand = applied.sourceEnd - applied.sourceStart;
+      const int band = applied.logicalEnd - applied.logicalStart;
+      if (pixelBand <= 0 || band <= 0 || (!applied.insert && pixelBand >= pixels))
         break;
 
       prepareRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
-                              selection, cuts, &op.cut);
+                              selection, cuts, &applied);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.
       const qreal oldScale = static_cast<qreal>(pixels) / logical;
       // A near-full HiDPI cut can round out to the entire logical extent.
       // Keep one logical pixel for the surviving native rows or columns.
-      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
-      pixels += op.cut.insert ? pixelBand : -pixelBand;
+      const int delta = applied.insert ? band : -std::min(band, logical - 1);
+      pixels += applied.insert ? pixelBand : -pixelBand;
       logical += delta;
       const qreal newScale = static_cast<qreal>(pixels) / logical;
       const qreal origin = horizontal ? selection.top() : selection.left();
-      if (!op.cut.insert) {
+      if (!applied.insert) {
         // Cuts address the whole capture. Layers are relative to this crop.
-        const qreal lo = op.cut.sourceStart / oldScale - origin;
-        const qreal hi = op.cut.sourceEnd / oldScale - origin;
+        const qreal lo = applied.sourceStart / oldScale - origin;
+        const qreal hi = applied.sourceEnd / oldScale - origin;
         // Discard fully removed layers before clamping survivors to the seam.
         // A label or counter follows its single anchor point.
         annotations.removeIf([&](const Annotation &annotation) {
@@ -3284,9 +3294,9 @@ void CaptureEditor::replayLog() {
         qreal &value = horizontal ? point.ry() : point.rx();
         const qreal pixel = (value + origin) * oldScale;
         const qreal shifted =
-            op.cut.insert
-                ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
-                : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
+            applied.insert
+                ? shiftForInsert(pixel, applied.sourceStart, pixelBand)
+                : shiftForCut(pixel, applied.sourceStart, applied.sourceEnd);
         if (shifted != pixel || oldScale != newScale)
           value = shifted / newScale - origin;
       };
@@ -3304,7 +3314,6 @@ void CaptureEditor::replayLog() {
         selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
       else
         selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
-      CutOp applied = op.cut;
       applied.logicalEnd = applied.logicalStart + std::abs(delta);
       cuts.push_back(applied);
       break;
