@@ -216,8 +216,10 @@ You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
 the annotator open after the capture. Press either key again to turn it off.
 The editor then controls whether the result is copied, saved, or both.
 
-To annotate first, bind `omasnap --capture-fullscreen --editor overlay`.
-The frozen monitor fills the screen at 1:1 with the toolbar floating over it.
+To draw in place before cropping, bind `omasnap --capture-fullscreen --editor overlay`.
+The toolbar floats over the frozen screen. The image stays aligned with the
+monitor while their sizes match. Adding a background, expanding the canvas
+or cutting a strip switches back to the fitted view.
 Draw your annotations, press `K` and drag the region to keep. The cropped image
 fits below the toolbar. Undo the crop to return to the full monitor.
 Use `-` to reach pixels under the controls or reveal the outer handles,
