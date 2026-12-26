@@ -391,6 +391,9 @@ void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
 /** Paints the app's soft ambient-plus-key shadow around `imageRect`. */
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                              qreal scaleX = 1.0, qreal scaleY = 1.0);
+/** Logical bounds of the whole source pixels kept by a region export. */
+[[nodiscard]] QRectF alignedCaptureRegion(const CaptureData &capture,
+                                           const QRectF &region);
 /**
  * Renders the selection region at `targetSize` for the redaction layer. The
  * result carries no annotations; callers overlay redactions with

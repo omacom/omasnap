@@ -1801,6 +1801,19 @@ QSize renderedCaptureLogicalSize(const CaptureData &capture,
                 renderedSize.height() / scale.height()).toSize();
 }
 
+QRectF alignedCaptureRegion(const CaptureData &capture, const QRectF &region) {
+  if (capture.source.isNull() || capture.previewSize.isEmpty())
+    return region;
+  const QRect pixels = pixelSelection(capture, region);
+  const qreal sx = qreal(capture.source.width()) / capture.previewSize.width();
+  const qreal sy = qreal(capture.source.height()) / capture.previewSize.height();
+  const QRectF aligned(pixels.x() / sx, pixels.y() / sy, pixels.width() / sx,
+                       pixels.height() / sy);
+  // A fractional scale can put an inverse-mapped edge just past an integer.
+  // Never let rounding pull an extra row or column into the screenshot.
+  return pixelSelection(capture, aligned) == pixels ? aligned : region;
+}
+
 QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
                            const QSize &targetSize) {
   const QRect pixels = pixelSelection(capture, selection);

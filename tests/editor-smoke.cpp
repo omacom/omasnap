@@ -15,6 +15,7 @@
 #include "editor.hpp"
 #include "shortcut-guide.hpp"
 #include "windowed-shortcut-guide-smoke.hpp"
+#include "region-preview-smoke.hpp"
 #include "selection-repaint-smoke.hpp"
 #include "overlay-chrome.hpp"
 #include "recent-snaps.hpp"
@@ -12819,6 +12820,10 @@ int main(int argc, char **argv) {
   if (!runRegionAspectCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 225;
+  }
+  if (!runRegionPreviewSmoke(outputRoot, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 1;
   }
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;

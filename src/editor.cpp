@@ -2226,12 +2226,14 @@ QRectF CaptureEditor::baseImageRect() const {
   const qreal scale =
       std::min<qreal>({1.0, available.width() / framedSize.width(),
                        available.height() / framedSize.height()});
-  const QSizeF shown = canvasRect_.size() * scale;
-  // Snapped to the pixel grid: centering can land the origin on a half
-  // pixel, which is needless blur at scale 1 (the common case, an
-  // unscaled or lightly cropped capture) for no visual benefit.
-  return {std::round(available.center().x() - shown.width() / 2.0),
-          std::round(available.center().y() - shown.height() / 2.0),
+  const QSizeF shown = (canvasRect_.size() * scale).boundedTo(available.size());
+  // Center native previews on device pixels, including at fractional DPI.
+  // Keep a height-fitted frame flush with the viewport so rounding cannot
+  // push a crop handle outside the visible image.
+  const qreal dpr =
+      shown.height() + 1 <= available.height() ? devicePixelRatioF() : 1.0;
+  return {std::round((available.center().x() - shown.width() / 2.0) * dpr) / dpr,
+          std::round((available.center().y() - shown.height() / 2.0) * dpr) / dpr,
           shown.width(), shown.height()};
 }
 
@@ -2420,6 +2422,10 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
   const QRectF canvas = editImageRect();
   if (canvas.isEmpty() || canvasRect_.isEmpty())
     return {};
+  // Recomputing the height from the fitted width can put the bottom edge
+  // a rounding error outside the viewport and hide its crop handles.
+  if (canvasRect_ == QRectF(QPointF(), selection_.size()))
+    return canvas;
   const qreal scale = std::max<qreal>(editScale(), 0.001);
   return {canvas.left() - canvasRect_.left() * scale,
           canvas.top() - canvasRect_.top() * scale,
@@ -6872,6 +6878,9 @@ void CaptureEditor::commitRegion(const QRectF &region,
     startScrollCapture(region.toRect());
     return;
   }
+  // Start the edit log on the same whole pixels as the exported crop. A
+  // fractional frame would resample those pixels even at native zoom.
+  selection_ = alignedCaptureRegion(capture_, region);
   editedMode_ = CaptureMode::Region;
   enterSelectedCapture(editStatus);
 }
