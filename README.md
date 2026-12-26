@@ -381,7 +381,7 @@ Filename tokens:
 |---|---|
 | `{date}` | `2026-08-23` (yyyy-MM-dd) |
 | `{time}` | `14-05-09` (HH-mm-ss) |
-| `{app}` | Slug of the app under the selection, e.g. `firefox`, `alacritty`, `nautilus` (from the Hyprland window class). Empty for fullscreen captures, file edits, and when nothing is known — the separator before or after it is dropped too, so the default pattern gives `screenshot-2026-08-23_14-05-09.png`. |
+| `{app}` | Slug of the app under the selection, e.g. `firefox`, `alacritty`, `nautilus`, or `youtube-com` for a web app (from the Hyprland window class). Empty for fullscreen captures, file edits, and when nothing is known — the separator before or after it is dropped too, so the default pattern gives `screenshot-2026-08-23_14-05-09.png`. |
 
 The default keeps the date first so the folder always sorts chronologically:
 `screenshot-2026-08-23_14-05-09-firefox.png`. Anything else in the pattern is
