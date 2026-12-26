@@ -1,9 +1,18 @@
 #include "output-image.hpp"
+#include "capture.hpp"
 #include "png.hpp"
 
 #include <QSize>
 #include <QtCore/qnamespace.h>
 #include <QtCore/qnumeric.h>
+
+CaptureData captureForOutput(CaptureData capture, bool logicalSize) {
+  if (logicalSize && capture.originalScale > 1.0) {
+    capture.monitor.scale = capture.originalScale;
+    capture.preserveSourceResolution = false;
+  }
+  return capture;
+}
 
 QImage prepareOutputImage(const QImage &image, const QSize &size,
                           bool enabled) {

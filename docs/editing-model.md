@@ -72,6 +72,11 @@ the source and log, so undo still works. Copying, dragging, or revealing the pin
 shares only the rendered preview. The pin handoff never overwrites the original user file,
 and the last pin/editor owner removes the private source, log, and preview together.
 
+Editable screenshots record the monitor scale alongside the rounded logical
+canvas size. Logical exports use that scale on reopen so a fractional crop
+keeps its original output dimensions. Native exports still use the loaded
+source resolution.
+
 Scrolling captures retain the monitor's scale when they become editable
 documents. Their native pixels stay intact; only the logical presentation size
 changes. Loaded documents also retain their exact pixel dimensions on export,

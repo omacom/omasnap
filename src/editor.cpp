@@ -2928,6 +2928,10 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  if (capture_.preserveSourceResolution)
+    log.captureScale = capture_.originalScale;
+  else if (capture_.monitor.scale > 1.0)
+    log.captureScale = capture_.monitor.scale;
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -4277,11 +4281,12 @@ void CaptureEditor::finish(OutputMode mode) {
       if (!workingSource.isEmpty())
         QFile::remove(workingSource);
     };
-    const QImage native = renderCapture(captureCopy, selection, annotations,
+    const OutputConfig config = loadOutputConfig(defaultConfigPath());
+    const CaptureData output = captureForOutput(captureCopy, config.logicalSize);
+    const QImage native = renderCapture(output, selection, annotations,
                                         background, imageShadow,
                                         canvasBoundary, backdrop);
-    const OutputConfig config = loadOutputConfig(defaultConfigPath());
-    const QSize logicalSize = renderedCaptureLogicalSize(captureCopy, native.size());
+    const QSize logicalSize = renderedCaptureLogicalSize(output, native.size());
     const QImage image = prepareOutputImage(native, logicalSize, config.logicalSize);
     const auto retainAfterOutput = qScopeGuard([&] {
       startupTimingMark("capture output ready");

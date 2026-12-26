@@ -210,6 +210,75 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
           return true;
         });
   };
+  // A 904 px buffer at 1.5× is presented at 603 logical pixels. Using
+  // 904/603 on reopen would round a 452 px crop to 302 instead of 301.
+  {
+    const QString folder = directory.filePath(QStringLiteral("roundtrip"));
+    qputenv("OMASNAP_SCREENSHOT_DIR", folder.toUtf8());
+    qputenv("OMASNAP_RECENT_DIR", (folder + "/recents").toUtf8());
+    CaptureData capture;
+    capture.monitor.scale = 1.5;
+    capture.previewSize = {603, 400};
+    capture.monitor.geometry = QRect(QPoint(), capture.previewSize);
+    capture.source = QImage(904, 600, QImage::Format_RGB32);
+    capture.source.fill(Qt::blue);
+    capture.monitor.pixelSize = capture.source.size();
+    CaptureEditor first(capture, CaptureEditor::CaptureMode::Region);
+    preparePreview(first);
+    first.resize(capture.previewSize);
+    first.show();
+    application.processEvents();
+    QTest::mousePress(&first, Qt::LeftButton, Qt::NoModifier, {101, 140});
+    QTest::mouseRelease(&first, Qt::LeftButton, Qt::NoModifier, {402, 260});
+    QTest::keyClick(&first, Qt::Key_Return);
+    first.waitForExport();
+    const QImage original(clipboard);
+    const auto recents = listRecentSnaps();
+    OperationLog log;
+    if (original.size() != QSize(301, 120) || recents.size() != 1 ||
+        !loadOperationLog(recents.first().logPath, log, error)) {
+      error = QStringLiteral("Unexpected first logical export %1 × %2")
+                  .arg(original.width())
+                  .arg(original.height());
+      return false;
+    }
+    CaptureData reopened;
+    describeFileCapture(reopened, QImage(recents.first().sourcePath), log);
+    if (!captureForOutput(reopened, false).preserveSourceResolution ||
+        captureForOutput(reopened, true).monitor.scale != 1.5) {
+      error = QStringLiteral("Original scale escaped the logical export path");
+      return false;
+    }
+    for (const qreal invalid : {0.0, 1.25, 5.0}) {
+      OperationLog modified = log;
+      modified.captureScale = invalid;
+      CaptureData untrusted;
+      describeFileCapture(untrusted, reopened.source, modified);
+      if (!captureForOutput(untrusted, true).preserveSourceResolution) {
+        error = QStringLiteral("Accepted an inconsistent saved display scale");
+        return false;
+      }
+    }
+    CaptureEditor second(reopened, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    preparePreview(second);
+    second.resize(capture.previewSize);
+    second.show();
+    application.processEvents();
+    QFile::remove(clipboard);
+    QTest::keyClick(&second, Qt::Key_Return);
+    second.waitForExport();
+    const QImage repeated(clipboard);
+    if (repeated != original) {
+      error = QStringLiteral(
+                  "Reopening changed logical export from %1 × %2 to %3 × %4")
+                  .arg(original.width())
+                  .arg(original.height())
+                  .arg(repeated.width())
+                  .arg(repeated.height());
+      return false;
+    }
+  }
   for (const qreal scale : {1.0, 1.25, 1.5, 2.0}) {
     const QString savedDir = directory.filePath(QString::number(scale));
     qputenv("OMASNAP_SCREENSHOT_DIR", savedDir.toUtf8());

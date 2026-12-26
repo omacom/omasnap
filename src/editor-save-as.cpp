@@ -200,11 +200,12 @@ void CaptureEditor::saveAsToPath(const QString &path) {
        previous = editingRecent_, document = pinDocument_,
        launcher = processLauncher_, path](QPromise<QString> &completion) {
     RecentSnapWriter recent(log.recentId);
-    const QImage image = renderCapture(capture, selection, annotations,
+    const bool logical = loadOutputConfig(defaultConfigPath()).logicalSize;
+    const CaptureData target = captureForOutput(capture, logical);
+    const QImage image = renderCapture(target, selection, annotations,
                                        background, shadow, boundary, backdrop);
-    const QSize logicalSize = renderedCaptureLogicalSize(capture, image.size());
-    const QImage output = prepareOutputImage(
-        image, logicalSize, loadOutputConfig(defaultConfigPath()).logicalSize);
+    const QSize logicalSize = renderedCaptureLogicalSize(target, image.size());
+    const QImage output = prepareOutputImage(image, logicalSize, logical);
     QString error;
     const bool saved = savePngFile(output, path, error);
     if (saved) {
