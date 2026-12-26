@@ -64,9 +64,13 @@ preview keeps it on screen.
   and drag handles for precise placement. They return on release or cancellation.
 - A subtle dotted image boundary stays visible with every tool. Select mode
   brightens it and shows crop handles when no annotation is selected.
-- Cut tool: drag across a band of the image to remove it and collapse the gap, with a
-  live preview and dashed seam marker while dragging; annotations shift to follow.
-  Hold **Ctrl** (or **Ctrl+X**) to insert a transparent band instead; the toolbar
+- Drag the Cut tool across a band of the image to remove it and close the gap.
+  The preview marks the seam with a dashed line. Annotations inside the band
+  disappear and layers past the cut move with the image. Cuts through a
+  pixelated redaction keep the surviving mosaic tiles in place. Text and
+  numbered markers go with their anchor points. One undo restores the image
+  and its layers.
+  Hold **Ctrl** (or **Ctrl+X**) to insert a transparent band instead. The toolbar
   icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.
@@ -404,7 +408,8 @@ Install the corresponding Tesseract language data before adding a language to
 Press `?` in the capture picker or fullscreen annotator for a readable shortcuts
 card in the lower left. It is off by default; once opened it stays open for later
 captures until `?` or a click on its **Shortcuts** header closes it. The card scrolls on shorter screens; `?` still types normally in a text
-annotation. The windowed editor keeps its guide above the toolbar.
+annotation. The windowed editor shares this choice and shows its guide above
+the toolbar, giving that space back to the capture when hidden.
 
 ### Capture selection
 
