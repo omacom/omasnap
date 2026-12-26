@@ -1948,7 +1948,8 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   QString recentError;
   if (!recordRecentSnap(image, log, image, recentError))
     qWarning().noquote() << recentError;
-  image = prepareOutputImage(image, loadOutputConfig(defaultConfigPath()).logicalSize);
+  image = prepareOutputImage(image, log.previewSize,
+                             loadOutputConfig(defaultConfigPath()).logicalSize);
   if (mode == QuickOutputMode::Copy) {
     if (!copyImageToClipboard(image, error))
       return false;

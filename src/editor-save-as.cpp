@@ -3,7 +3,6 @@
 #include "capture.hpp"
 #include "output-image.hpp"
 #include "output-config.hpp"
-#include "png.hpp"
 #include "overlay-chrome.hpp"
 #include "pin.hpp"
 #include "recent-snaps.hpp"
@@ -203,8 +202,9 @@ void CaptureEditor::saveAsToPath(const QString &path) {
     RecentSnapWriter recent(log.recentId);
     const QImage image = renderCapture(capture, selection, annotations,
                                        background, shadow, boundary, backdrop);
+    const QSize logicalSize = renderedCaptureLogicalSize(capture, image.size());
     const QImage output = prepareOutputImage(
-        image, loadOutputConfig(defaultConfigPath()).logicalSize);
+        image, logicalSize, loadOutputConfig(defaultConfigPath()).logicalSize);
     QString error;
     const bool saved = savePngFile(output, path, error);
     if (saved) {
@@ -214,7 +214,7 @@ void CaptureEditor::saveAsToPath(const QString &path) {
         sendCaptureNotification(QStringLiteral("Screenshot saved"), path,
                                 log.recentId, launcher);
       } else if (launchPinnedCapture(
-                     image, pngLogicalSize(image), false,
+                     image, logicalSize, false,
                      PinLifetime::Timed, error, launcher, log.recentId, path)
                      .isEmpty()) {
         announced = false;

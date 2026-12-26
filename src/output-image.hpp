@@ -4,6 +4,7 @@
 
 #include <QImage>
 
-/** Scale the complete, flattened render to its tagged logical dimensions
+/** Scale the complete, flattened render to its rendered logical dimensions
  *  when enabled. Run on the output worker, never on the working source. */
-[[nodiscard]] QImage prepareOutputImage(const QImage &image, bool logicalSize);
+[[nodiscard]] QImage prepareOutputImage(const QImage &image, const QSize &size,
+                                        bool enabled);

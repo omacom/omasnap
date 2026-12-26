@@ -69,7 +69,7 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
   image.setPixelColor(200, 100, Qt::red);
   setPngLogicalSize(image, {301, 152});
   if (loadOutputConfig(defaultConfigPath()).logicalSize ||
-      prepareOutputImage(image, false) != image)
+      prepareOutputImage(image, {301, 152}, false) != image)
     return false;
   for (const QByteArray &value : {QByteArray("false"), QByteArray("invalid")}) {
     if (!writeFile(defaultConfigPath(),
@@ -101,13 +101,13 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
         capture.source.setPixelColor(x, y, Qt::red);
     const QImage before = prepareOutputImage(
         renderCapture(capture, selection, {redact}, BackgroundStyle::None),
-        true);
+        capture.previewSize, true);
     for (int y = 20; y < 40; ++y)
       for (int x = 20; x < 40; ++x)
         capture.source.setPixelColor(x, y, x < 30 ? Qt::white : Qt::red);
     const QImage after = prepareOutputImage(
         renderCapture(capture, selection, {redact}, BackgroundStyle::None),
-        true);
+        capture.previewSize, true);
     if (before.size() != capture.previewSize || before != after) {
       error = QStringLiteral("Logical export leaked redacted source pixels");
       return false;
@@ -118,7 +118,10 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
   imported.fill(Qt::white);
   imported.setDotsPerMeterX(11811);
   imported.setDotsPerMeterY(11811);
-  if (prepareOutputImage(imported, true) != imported)
+  CaptureData file;
+  describeFileCapture(file, imported, {});
+  if (file.previewSize != imported.size() ||
+      prepareOutputImage(imported, file.previewSize, true) != imported)
     return false;
 
   // A 2× capture at 144 DPI must print at the same size after downsizing.
@@ -127,10 +130,12 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
   tagged.setDotsPerMeterX(5669);
   tagged.setDotsPerMeterY(5669);
   setPngLogicalSize(tagged, {400, 300});
-  const QImage resized = prepareOutputImage(tagged, true);
+  const QImage resized = prepareOutputImage(tagged, {400, 300}, true);
   if (resized.dotsPerMeterX() != 2835 || resized.dotsPerMeterY() != 2835 ||
-      prepareOutputImage(resized, true).size() != resized.size()) {
-    error = QStringLiteral("Logical export changed the print size or resized twice");
+      prepareOutputImage(resized, pngLogicalSize(resized), true).size() !=
+          resized.size()) {
+    error = QStringLiteral(
+        "Logical export changed the print size or resized twice");
     return false;
   }
 
@@ -154,7 +159,11 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
   qputenv("OMASNAP_TEST_OUTPUT_PNG", clipboard.toUtf8());
   // Quick output must resize the shared PNG without downsampling the
   // recent document or losing its logical size.
-  for (const qreal scale : {1.5, 2.0}) {
+  // 601 px rounds to 150 at 4×. The untrusted PNG size validator must
+  // still reject 601 / 150 even though this trusted capture can export it.
+  if (logicalScaleAllowed(image.size(), {150, 76}))
+    return false;
+  for (const qreal scale : {1.5, 2.0, 4.0}) {
     const QString savedDir =
         directory.filePath(QStringLiteral("quick-%1").arg(scale));
     qputenv("OMASNAP_SCREENSHOT_DIR", savedDir.toUtf8());
@@ -168,7 +177,12 @@ bool runOutputImageSmoke(QApplication &application, const QString &outputRoot,
         QDir(savedDir).entryList({QStringLiteral("*.png")}, QDir::Files);
     const auto recents = listRecentSnaps();
     OperationLog log;
-    if (files.size() != 1 || QImage(clipboard).size() != logical ||
+    if (QImage(clipboard).size() != logical) {
+      error =
+          QStringLiteral("Quick copy ignored logical size at %1×").arg(scale);
+      return false;
+    }
+    if (files.size() != 1 ||
         QImage(QDir(savedDir).filePath(files.first())) != QImage(clipboard) ||
         recents.size() != 1 ||
         !loadOperationLog(recents.first().logPath, log, error) ||

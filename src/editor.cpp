@@ -11,7 +11,6 @@
 #include "eyedropper.hpp"
 #include "output-config.hpp"
 #include "output-image.hpp"
-#include "png.hpp"
 #include "overlay-chrome.hpp"
 #include "palette-config.hpp"
 #include "recent-snaps.hpp"
@@ -4282,7 +4281,8 @@ void CaptureEditor::finish(OutputMode mode) {
                                         background, imageShadow,
                                         canvasBoundary, backdrop);
     const OutputConfig config = loadOutputConfig(defaultConfigPath());
-    const QImage image = prepareOutputImage(native, config.logicalSize);
+    const QSize logicalSize = renderedCaptureLogicalSize(captureCopy, native.size());
+    const QImage image = prepareOutputImage(native, logicalSize, config.logicalSize);
     const auto retainAfterOutput = qScopeGuard([&] {
       startupTimingMark("capture output ready");
       completion.addResult(result);
@@ -4306,7 +4306,7 @@ void CaptureEditor::finish(OutputMode mode) {
       if (resized && !copyImageToClipboard(image, result.error))
         return;
       const QString pin = launchPinnedCapture(
-          native, pngLogicalSize(native), !resized, PinLifetime::Timed,
+          native, logicalSize, !resized, PinLifetime::Timed,
           result.error, launcher, log.recentId);
       if (pin.isEmpty() && resized)
         result.error.prepend(QStringLiteral("Screenshot copied, but "));
@@ -4341,7 +4341,7 @@ void CaptureEditor::finish(OutputMode mode) {
       const bool preview = (savedPreview || autosave) && !notifySavedCaptures();
       if (preview) {
         const QString pin = launchPinnedCapture(
-            native, pngLogicalSize(native), false,
+            native, logicalSize, false,
             PinLifetime::Timed, result.error, launcher, log.recentId, result.saved);
         if (pin.isEmpty()) {
           result.error = QStringLiteral("Saved to %1, but could not show its preview: %2")
