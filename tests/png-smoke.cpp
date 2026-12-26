@@ -281,12 +281,8 @@ bool runPngSmoke(QString &error) {
   // A missing red transfer tag prevents Qt from interpreting the space.
   opaqueIcc[redTransferTag] = 'x';
 
-  QImage reference(19, 13, QImage::Format_RGB32);
-  reference.fill(QColor(220, 48, 72));
-  for (const QByteArray &rawIcc : {invalidIcc, opaqueIcc}) {
-    QImage tagged = reference;
-    tagged.setColorSpace(QColorSpace::fromIccProfile(rawIcc));
-    tagged.setText(QStringLiteral("Description"), QStringLiteral("ICC fixture"));
+  const auto checkInvalidIcc = [&](const QImage &tagged, const QImage &reference,
+                                   const QByteArray &rawIcc) {
     if (tagged.colorSpace().isValid() || tagged.colorSpace().iccProfile() != rawIcc) {
       error = QStringLiteral("Qt did not retain the invalid ICC fixture");
       return false;
@@ -306,7 +302,43 @@ bool runPngSmoke(QString &error) {
       error = QStringLiteral("PNG output altered pixels, text, or writable ICC data");
       return false;
     }
+    return true;
+  };
+
+  QImage reference(19, 13, QImage::Format_RGB32);
+  reference.fill(QColor(220, 48, 72));
+  reference.setPixel(3, 2, qRgb(200, 10, 10));
+  for (const QByteArray &rawIcc : {invalidIcc, opaqueIcc}) {
+    QImage tagged = reference;
+    tagged.setColorSpace(QColorSpace::fromIccProfile(rawIcc));
+    tagged.setText(QStringLiteral("Description"), QStringLiteral("ICC fixture"));
+    if (!checkInvalidIcc(tagged, reference, rawIcc))
+      return false;
   }
+
+  // The opposite mismatch: the header claims more bytes than the JPEG carries.
+  QByteArray shortIcc = cleanSrgbIcc;
+  qToBigEndian(static_cast<quint32>(shortIcc.size() + 16), shortIcc.data());
+  QImage source = reference;
+  source.setColorSpace(QColorSpace::fromIccProfile(shortIcc));
+  QByteArray jpeg;
+  QBuffer jpegBuffer(&jpeg);
+  if (!jpegBuffer.open(QIODevice::WriteOnly) || !source.save(&jpegBuffer, "JPEG")) {
+    error = QStringLiteral("Could not write the short ICC JPEG fixture");
+    return false;
+  }
+  QImage photo = QImage::fromData(jpeg, "JPEG");
+  if (photo.isNull() || !photo.textKeys().isEmpty()) {
+    error = QStringLiteral("Could not load a short ICC JPEG without text");
+    return false;
+  }
+  QImage photoPixels = photo.convertToFormat(QImage::Format_RGB32);
+  photoPixels.setColorSpace(QColorSpace());
+  if (!checkInvalidIcc(photo, photoPixels, shortIcc))
+    return false;
+  photo.setText(QStringLiteral("Description"), QStringLiteral("Force Qt PNG writer"));
+  if (!checkInvalidIcc(photo, photoPixels, shortIcc))
+    return false;
 
   // Exercise the file-open -> render -> save + recent-snap path with a
   // disposable JPEG carrying the odd-length Display P3 ICC profile.
