@@ -35,6 +35,7 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QtTypes>
 
 #include <QUrl>
@@ -46,6 +47,7 @@
 #include <cmath>
 #include <fcntl.h>
 #include <numbers>
+#include <stdio.h>  // renameat2, RENAME_NOREPLACE
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -439,23 +441,76 @@ QString suggestedScreenshotPathImpl(const QString &appSlug) {
       config.filename, QDateTime::currentDateTime(), appSlug));
 }
 
-QString screenshotTargetPath(QString &error, const QString &appSlug) {
-  const QString suggested = suggestedScreenshotPathImpl(appSlug);
-  const QFileInfo file(suggested);
-  const QString root = file.absolutePath();
+bool noReplaceUnsupported(int error) {
+  return error == EINVAL || error == ENOSYS || error == EOPNOTSUPP;
+}
+
+// Return EEXIST so the caller can try the next suffix without replacing a save.
+int claimScreenshotName(const QString &sourcePath, const QString &target,
+                        bool keepSource) {
+  const QByteArray source = QFile::encodeName(sourcePath);
+  const QByteArray name = QFile::encodeName(target);
+  if (!keepSource) {
+    if (::renameat2(AT_FDCWD, source.constData(), AT_FDCWD, name.constData(),
+                    RENAME_NOREPLACE) == 0)
+      return 0;
+    if (errno != EXDEV && !noReplaceUnsupported(errno))
+      return errno;
+  }
+
+  // Copy to a private path on the destination filesystem before publishing.
+  const QTemporaryDir staging(QFileInfo(target).absolutePath() +
+                              QStringLiteral("/.omasnap-save-XXXXXX"));
+  if (!staging.isValid())
+    return EIO;
+  const QString stagedPath = staging.filePath(QStringLiteral("snapshot.png"));
+  if (!QFile::copy(sourcePath, stagedPath))
+    return EIO;
+
+  const QByteArray temporary = QFile::encodeName(stagedPath);
+  if (::renameat2(AT_FDCWD, temporary.constData(), AT_FDCWD, name.constData(),
+                  RENAME_NOREPLACE) != 0) {
+    // A hard link also claims the name without replacing an existing file.
+    if (!noReplaceUnsupported(errno) ||
+        ::link(temporary.constData(), name.constData()) != 0)
+      return errno;
+  }
+  if (!keepSource)
+    ::unlink(source.constData());
+  return 0;
+}
+
+/// Claims the next free screenshot name for `sourcePath`, moving on to the
+/// -2, -3 … suffix whenever another save takes a name first.
+QString publishScreenshot(const QString &sourcePath, bool keepSource,
+                          const QString &appSlug, QString &error) {
+  const QFileInfo suggested(suggestedScreenshotPathImpl(appSlug));
+  const QString root = suggested.absolutePath();
   if (!QDir().mkpath(root)) {
     error =
         QStringLiteral("Could not create screenshot directory: %1").arg(root);
     return {};
   }
 
-  const QString fileName = file.fileName();
+  const QString fileName = suggested.fileName();
   const QString stem = fileName.chopped(4);
-  QString path = QDir(root).filePath(fileName);
-  for (int suffix = 2; QFile::exists(path); ++suffix)
-    path =
-        QDir(root).filePath(QStringLiteral("%1-%2.png").arg(stem).arg(suffix));
-  return path;
+  for (int suffix = 1;; ++suffix) {
+    QString path = QDir(root).filePath(
+        suffix == 1 ? fileName
+                    : QStringLiteral("%1-%2.png").arg(stem).arg(suffix));
+    if (QFileInfo::exists(path))
+      continue;
+    const int result = claimScreenshotName(sourcePath, path, keepSource);
+    if (result == 0)
+      return path;
+    if (result != EEXIST) {
+      error = keepSource
+                  ? QStringLiteral("Could not save screenshot to: %1").arg(path)
+                  : QStringLiteral("Could not move screenshot snapshot to: %1")
+                        .arg(path);
+      return {};
+    }
+  }
 }
 
 bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
@@ -2022,28 +2077,11 @@ QString suggestedScreenshotPath(const QString &appSlug) {
 
 QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
                                   const QString &appSlug) {
-  const QString targetPath = screenshotTargetPath(error, appSlug);
-  if (targetPath.isEmpty())
-    return {};
-  if (QFile::rename(sourcePath, targetPath))
-    return targetPath;
-  if (QFile::copy(sourcePath, targetPath)) {
-    QFile::remove(sourcePath);
-    return targetPath;
-  }
-  error = QStringLiteral("Could not move screenshot snapshot to: %1")
-              .arg(targetPath);
-  return {};
+  return publishScreenshot(sourcePath, false, appSlug, error);
 }
 
 QString copySnapshotToScreenshots(const QString &sourcePath, QString &error) {
-  const QString targetPath = screenshotTargetPath(error, {});
-  if (targetPath.isEmpty())
-    return {};
-  if (QFile::copy(sourcePath, targetPath))
-    return targetPath;
-  error = QStringLiteral("Could not save screenshot to: %1").arg(targetPath);
-  return {};
+  return publishScreenshot(sourcePath, true, {}, error);
 }
 
 QString temporarySnapshotPath() {
