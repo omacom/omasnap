@@ -11,6 +11,7 @@
 #include "pin-file.hpp"
 #include "pin-expiry.hpp"
 #include "pin-layout.hpp"
+#include "output-config.hpp"
 #include "icons.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
@@ -75,6 +76,14 @@ constexpr int kPinGap = 10;
 constexpr int kToastMs = 1200;
 constexpr int kStackWatchMs = 180;
 constexpr int kStackCloseMs = 360;
+
+bool isLeftCorner(PinCorner corner) {
+  return corner == PinCorner::BottomLeft || corner == PinCorner::TopLeft;
+}
+
+bool isTopCorner(PinCorner corner) {
+  return corner == PinCorner::TopRight || corner == PinCorner::TopLeft;
+}
 
 // Every pin's title starts with this, followed by the process id, so pins
 // can recognize each other in the compositor's client list and a dispatcher
@@ -273,7 +282,8 @@ QVector<CompositorPin> compositorPinRects() {
 class PinPlacement {
 public:
   PinPlacement() : root_(secureRuntimeDirectory()),
-                   lock_(QDir(root_).filePath(QStringLiteral("pin-placement.lock"))) {
+                   lock_(QDir(root_).filePath(QStringLiteral("pin-placement.lock"))),
+                   corner_(loadPreviewCorner(defaultConfigPath())) {
     ready_ = !root_.isEmpty() && lock_.tryLock(1000);
     if (!ready_)
       return;
@@ -324,6 +334,7 @@ public:
     }
   }
   bool ready() const { return ready_; }
+  PinCorner corner() const { return corner_; }
   QString hoverOwner() const { return state_.value(QStringLiteral("hover")).toString(); }
   QString dragging() const { return state_.value(QStringLiteral("drag")).toString(); }
   QRect hoverScreen() const {
@@ -398,13 +409,19 @@ public:
     for (const CompositorPin &pin : pins) {
       const QRect local = pin.rect.translated(-screen.topLeft());
       if (!pin.free && pin.title != excluded && screen.intersects(pin.rect) &&
-          pinInColumn(local, screen.size(), qRound(kCornerMargin), kPinGap))
+          pinInColumn(local, screen.size(), qRound(kCornerMargin), kPinGap,
+                      corner_))
         result.push_back({pin.title, local});
     }
-    std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
-      if (a.second.right() != b.second.right())
-        return a.second.right() > b.second.right();
-      return a.second.bottom() > b.second.bottom();
+    const bool left = isLeftCorner(corner_);
+    const bool top = isTopCorner(corner_);
+    std::sort(result.begin(), result.end(), [left, top](const auto &a, const auto &b) {
+      const int aEdge = left ? a.second.left() : a.second.right();
+      const int bEdge = left ? b.second.left() : b.second.right();
+      if (aEdge != bEdge)
+        return left ? aEdge < bEdge : aEdge > bEdge;
+      return top ? a.second.top() < b.second.top()
+                 : a.second.bottom() > b.second.bottom();
     });
     return result;
   }
@@ -427,15 +444,18 @@ public:
       }
     }
     const auto layout = pinStackLayout(ordered, blockers, screen.size(),
-                                        kPinGap, qRound(kCornerMargin), expanded);
+                                        kPinGap, qRound(kCornerMargin),
+                                        expanded, corner_);
     if (layout.size() != ordered.size())
       return true; // No complete layout fits: leave every window where it is.
     auto tilts = state_.value(QStringLiteral("tilts")).toObject();
+    const bool left = isLeftCorner(corner_);
     int depth = 0;
-    int columnRight = INT_MIN;
+    int columnEdge = INT_MIN;
     for (const auto &[title, rect] : layout) {
-      if (rect.right() != columnRight) {
-        columnRight = rect.right();
+      const int edge = left ? rect.left() : rect.right();
+      if (edge != columnEdge) {
+        columnEdge = edge;
         depth = 0;
       }
       tilts.insert(title, stackCardTilt(depth++, expanded ? 1.0 : 0.0));
@@ -472,13 +492,15 @@ public:
   }
   void focusNext(const QString &excluded, const QRect &screen) const {
     const auto ordered = column(screen, excluded);
+    const bool top = isTopCorner(corner_);
     const CompositorPin *next = nullptr;
     for (const CompositorPin &pin : pins) {
       if (pin.title == excluded || !screen.contains(pin.rect.center()))
         continue;
       if (!ordered.isEmpty() && pin.title != ordered.front().first)
         continue;
-      if (!next || pin.rect.bottom() > next->rect.bottom())
+      if (!next || (top ? pin.rect.top() < next->rect.top()
+                        : pin.rect.bottom() > next->rect.bottom()))
         next = &pin;
     }
     if (next)
@@ -494,6 +516,7 @@ private:
   }
   QString root_;
   QLockFile lock_;
+  PinCorner corner_ = PinCorner::BottomRight;
   QJsonObject state_;
   QJsonObject targets_;
   bool ready_ = false;
@@ -703,9 +726,12 @@ public:
     }));
   }
 
-  void setPlacementSnapshot(const QRect &screen, const QVector<CompositorPin> &pins) {
+  void setPlacementSnapshot(const QRect &screen,
+                            const QVector<CompositorPin> &pins,
+                            PinCorner corner = PinCorner::BottomRight) {
     dragScreen_ = screen;
     cachedPins_ = pins;
+    corner_ = corner;
     if (hovered_)
       openStack();
     reloadStackState();
@@ -788,11 +814,13 @@ public:
       QRect screen;
       QRect origin;
       QVector<CompositorPin> pins;
+      PinCorner corner = PinCorner::BottomRight;
     };
     auto *watcher = new QFutureWatcher<Snapshot>(this);
     connect(watcher, &QFutureWatcher<Snapshot>::finished, this, [this, watcher, finalSnapshot] {
       const auto snapshot = watcher->result();
       cachedPins_ = snapshot.pins;
+      corner_ = snapshot.corner;
       if (!snapshot.origin.isEmpty())
         dragOriginScreen_ = snapshot.origin;
       if (!snapshot.screen.isEmpty() && snapshot.screen != dragScreen_) {
@@ -826,10 +854,11 @@ public:
         if (pin.title == title) {
           const auto monitors = compositorMonitors();
           return {compositorMonitor(monitors, pin.rect.center(), true).workArea,
-                  compositorMonitor(monitors, origin, true).workArea, pins};
+                  compositorMonitor(monitors, origin, true).workArea, pins,
+                  placement.corner()};
         }
       }
-      return {{}, {}, pins};
+      return {{}, {}, pins, placement.corner()};
     }));
   }
 
@@ -1224,13 +1253,16 @@ protected:
     for (const CompositorPin &pin : cachedPins_) {
       if (pin.title == windowTitle() || !dragScreen_.intersects(pin.rect))
         continue;
-      if (!pin.free && pinInColumn(pin.rect.translated(-dragScreen_.topLeft()), dragScreen_.size(), qRound(kCornerMargin), kPinGap))
+      if (!pin.free && pinInColumn(pin.rect.translated(-dragScreen_.topLeft()),
+                                   dragScreen_.size(), qRound(kCornerMargin),
+                                   kPinGap, corner_))
         column.push_back({pin.title, pin.rect.translated(-dragScreen_.topLeft())});
       else
         blockers.push_back(pin.rect.translated(-dragScreen_.topLeft()));
     }
     const PinInsertionPlan plan = pinInsertionPlan(
-        column, blockers, rect.translated(-dragScreen_.topLeft()), dragScreen_.size(), kPinGap, qRound(kCornerMargin));
+        column, blockers, rect.translated(-dragScreen_.topLeft()),
+        dragScreen_.size(), kPinGap, qRound(kCornerMargin), corner_);
     if (plan.index < 0) {
       if (spreadActive_)
         compactPinColumn(windowTitle(), dragScreen_);
@@ -1704,6 +1736,7 @@ private:
   bool documentLoading_ = false;
   bool documentReloadPending_ = false;
   QVector<CompositorPin> cachedPins_;
+  PinCorner corner_ = PinCorner::BottomRight;
   bool closing_ = false;
   quint64 snapGeneration_ = 0;
   bool queryPending_ = false;
@@ -1760,13 +1793,17 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
   auto *settle = new QTimer(&window);
   settle->setSingleShot(true);
   settle->setInterval(50);
-  using PlacementResult = QPair<QRect, QVector<CompositorPin>>;
+  struct PlacementResult {
+    QRect screen;
+    QVector<CompositorPin> pins;
+    PinCorner corner = PinCorner::BottomRight;
+  };
   auto *watcher = new QFutureWatcher<PlacementResult>(&window);
   QObject::connect(watcher, &QFutureWatcher<PlacementResult>::finished, &window,
                    [&window, watcher, settle, attempts = 0]() mutable {
     const auto result = watcher->result();
-    if (!result.first.isEmpty()) {
-      window.setPlacementSnapshot(result.first, result.second);
+    if (!result.screen.isEmpty()) {
+      window.setPlacementSnapshot(result.screen, result.pins, result.corner);
       startupTimingMark("pin placement complete");
       watcher->deleteLater();
       settle->deleteLater();
@@ -1805,7 +1842,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
                              placement.hoverScreen() == screen;
       if (!placement.arrange(screen, expanded, {}, title))
         return {};
-      return {screen, placement.pins};
+      return {screen, placement.pins, placement.corner()};
     }));
   });
   auto *monitor = new QFutureWatcher<CompositorMonitor>(&window);

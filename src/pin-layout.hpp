@@ -12,6 +12,9 @@
 #include <QVector>
 #include <QTransform>
 
+/// Which screen corner previews and pinned captures anchor to and stack from.
+enum class PinCorner { BottomRight, BottomLeft, TopRight, TopLeft };
+
 /// The frame a pin fills: the display's aspect at a fixed width, clamped
 /// so a tall pivot or an ultrawide still yields a pin rather than a line;
 /// 16:9 when the display cannot be asked.
@@ -27,25 +30,26 @@
                                     int margin);
 
 /// Where a frame of `frame` size lands so it covers none of `blockers`:
-/// snug in the bottom-right corner, or one gap above whatever occupies it,
-/// climbing the column and starting a new column to the left when this one
-/// is full. Blockers can be any size; the pin packs against what is
+/// snug in the configured corner, or one gap away from whatever occupies it,
+/// stacking vertically along the column and starting a new column inward when
+/// this one is full. Blockers can be any size; the pin packs against what is
 /// actually there rather than onto a grid that wastes a slot for every
 /// straddled boundary.
 // Returns no position when the output is full or smaller than the frame.
-[[nodiscard]] std::optional<QPoint> pinPackedPosition(const QVector<QRect> &blockers,
-                                       const QSize &screenSize,
-                                       const QSize &frame, int gap,
-                                       int margin);
+[[nodiscard]] std::optional<QPoint>
+pinPackedPosition(const QVector<QRect> &blockers, const QSize &screenSize,
+                  const QSize &frame, int gap, int margin,
+                  PinCorner corner = PinCorner::BottomRight);
 
-/// Lay out a bottom-to-top ordered deck. Idle cards overlap by all but a
+/// Lay out a front-to-back ordered deck. Idle cards overlap by all but a
 /// twelve-pixel lip; hovering exposes every card. Both layouts keep the same
 /// front card anchored, wrap into columns and leave freely placed pins alone.
 /// Empty means the complete deck cannot fit; callers must not move a subset.
 [[nodiscard]] QVector<QPair<QString, QRect>>
 pinStackLayout(const QVector<QPair<QString, QRect>> &ordered,
                const QVector<QRect> &blockers, const QSize &screenSize,
-               int gap, int margin, bool expanded);
+               int gap, int margin, bool expanded,
+               PinCorner corner = PinCorner::BottomRight);
 
 /// Rotate the painted card inside its existing window, fitting every corner.
 [[nodiscard]] QTransform pinCardTransform(const QSize &frame, qreal degrees);
@@ -68,12 +72,14 @@ struct PinInsertionPlan {
 [[nodiscard]] PinInsertionPlan
 pinInsertionPlan(QVector<QPair<QString, QRect>> column,
                  const QVector<QRect> &blockers, const QRect &dragged,
-                 const QSize &screenSize, int gap, int margin);
+                 const QSize &screenSize, int gap, int margin,
+                 PinCorner corner = PinCorner::BottomRight);
 
 /// Whether a pin hugs one of the packed columns. Freely placed pins are
 /// left alone during compaction.
 [[nodiscard]] bool pinInColumn(const QRect &rect, const QSize &screenSize,
-                               int margin, int gap);
+                               int margin, int gap,
+                               PinCorner corner = PinCorner::BottomRight);
 
 /// Dispatch expressions for a Lua-configured Hyprland, which evaluates the
 /// dispatch argument as Lua; the classic dispatcher grammar parses as an

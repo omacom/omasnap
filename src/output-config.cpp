@@ -98,6 +98,21 @@ bool loadEditorWindowBackdropOpaque(const QString &filePath) {
              .toLower() != QStringLiteral("translucent");
 }
 
+PinCorner loadPreviewCorner(const QString &filePath) {
+  QSettings settings(filePath, QSettings::IniFormat);
+  const QString value = settings.value(QStringLiteral("preview/corner"))
+                            .toString()
+                            .trimmed()
+                            .toLower();
+  if (value == QStringLiteral("bottom-left"))
+    return PinCorner::BottomLeft;
+  if (value == QStringLiteral("top-right"))
+    return PinCorner::TopRight;
+  if (value == QStringLiteral("top-left"))
+    return PinCorner::TopLeft;
+  return PinCorner::BottomRight;
+}
+
 QString defaultConfigPath() {
   return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) +
          QStringLiteral("/omasnap/omasnap.conf");
