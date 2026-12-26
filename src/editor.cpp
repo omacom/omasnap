@@ -2020,7 +2020,12 @@ void CaptureEditor::nudgeSelectedAnnotation(const QPointF &delta) {
   if (!nudgeTimer_.isValid() || nudgeTimer_.elapsed() > kNudgeCoalesceMs)
     endNudgeRun();
   nudgeTimer_.restart();
-  translateAnnotation(annotations_[selectedAnnotation_], delta);
+  for (const int index : selectedAnnotations_) {
+    Annotation &annotation = annotations_[index];
+    translateAnnotation(annotation, delta);
+    if (annotation.kind == Annotation::Kind::Redaction)
+      annotation.redactionMosaic = {};
+  }
   // Keyboard geometry has no pointer-to-canvas feedback loop, so refit it
   // immediately. The coalescing timer still keeps the whole key run in one
   // undo/snapshot operation.
@@ -2034,9 +2039,12 @@ void CaptureEditor::endNudgeRun() {
   nudgeTimer_.invalidate();
   if (nudgePersistTimer_.isActive())
     nudgePersistTimer_.stop();
-  if (hadRun && selectedAnnotation_ >= 0 &&
-      selectedAnnotation_ < annotations_.size())
-    commitPatch({selectedAnnotation_});
+  if (hadRun) {
+    // Replay raises patched layers in order. Keep the group's stacking
+    // order even if Ctrl-click selected it from front to back.
+    std::ranges::sort(selectedAnnotations_);
+    commitPatch(selectedAnnotations_);
+  }
 }
 
 QRectF CaptureEditor::colorPaletteRect() const {
@@ -4696,6 +4704,11 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     setStatus(QStringLiteral("Cut cancelled"));
   }
 
+  // Finish the move before another command can change the selection or
+  // replay the log. Switching between 1 and 10 px stays in the same run.
+  if (event->key() != Qt::Key_Shift && arrowKeyDelta(event->key(), 1).isNull())
+    endNudgeRun();
+
   const bool redoShortcut = event->matches(QKeySequence::Redo) ||
                             (event->key() == Qt::Key_Y &&
                              event->modifiers().testFlag(Qt::ControlModifier));
@@ -5784,10 +5797,12 @@ void CaptureEditor::mouseDoubleClickEvent(QMouseEvent *event) {
   if (phase_ != Phase::Edit || event->button() != Qt::LeftButton ||
       !visibleEditImageRect().contains(event->position()))
     return;
+  endNudgeRun();
   const int index = annotationAt(toAnnotationPoint(event->position()));
   if (index < 0 || annotations_.at(index).kind != Annotation::Kind::Text)
     return;
   selectedAnnotation_ = index;
+  selectedAnnotations_ = {index};
   tool_ = Tool::Select;
   beginText({}, index);
   event->accept();
@@ -5799,6 +5814,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   if (!ocrResultText_.isEmpty())
     dismissOcrOverlay();
+  endNudgeRun();
   if (event->button() == Qt::RightButton) {
     if (phase_ == Phase::Select) {
       if (dragging_) {
@@ -5813,9 +5829,10 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         acceptText();
       if (dragging_) {
         cancelEditInteraction();
-      } else if (tool_ != Tool::Select || selectedAnnotation_ >= 0) {
+      } else if (tool_ != Tool::Select || !selectedAnnotations_.isEmpty()) {
         tool_ = Tool::Select;
         selectedAnnotation_ = -1;
+        selectedAnnotations_.clear();
         setStatus(QStringLiteral("Select/move · Esc to close"));
         updatePointerCursor();
         update();
@@ -5835,7 +5852,6 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (event->button() != Qt::LeftButton)
     return;
   cursor_ = event->position();
-  endNudgeRun();
   if (phase_ == Phase::Edit && scrollPillRect().contains(cursor_)) {
     if (textEditing())
       acceptText();
@@ -6515,6 +6531,7 @@ void CaptureEditor::wheelEvent(QWheelEvent *event) {
     event->accept();
     return; // scroll begin/end markers carry no delta
   }
+  endNudgeRun();
   // Discrete steps follow whichever axis carried the notch. Alt+wheel often
   // arrives as a horizontal delta, so reading only the vertical one left every
   // Alt-adjusted setting able to rise and never fall.
@@ -7596,8 +7613,9 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   if (redactionLayerCache_.isNull() ||
       cachedCommittedRedactions_ != committedRedactions) {
     cachedCommittedRedactions_ = committedRedactions;
-    if (dragging_ && (interaction_ == Interaction::Move ||
-                      isLayerResize(interaction_)))
+    if (nudgeTimer_.isValid() ||
+        (dragging_ && (interaction_ == Interaction::Move ||
+                       isLayerResize(interaction_))))
       prepareRedactionMosaics(committedRedactions, capture_.source,
                               capture_.source.size(), capture_.previewSize,
                               selection_, {});
