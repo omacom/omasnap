@@ -1638,14 +1638,20 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                       renderedCaptureLogicalSize(capture, cropped.size()));
     return cropped;
   }
-  const QSizeF outputScale = captureOutputScale(capture);
+  // Pixel-aligned drags already have exact native bounds. Rounding their
+  // logical size at the nominal monitor scale can add or lose a column
+  // after annotation when the monitor's logical dimensions were rounded.
+  const bool alignedNative =
+      nativeDensity && selection == alignedCaptureRegion(capture, selection);
+  const QSizeF outputScale = alignedNative ? QSizeF(sourceScaleX, sourceScaleY)
+                                          : captureOutputScale(capture);
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
   const QPointF sourceOriginOffset(
       selection.left() * sourceScaleX - pixels.left(),
       selection.top() * sourceScaleY - pixels.top());
   bool resized = false;
-  if (highDpi) {
+  if (highDpi && !alignedNative) {
     const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
                             std::max(1, qRound(selection.height() * scaleY)));
     if (cropped.size() != impliedSize) {
@@ -1801,6 +1807,30 @@ QSize renderedCaptureLogicalSize(const CaptureData &capture,
                 renderedSize.height() / scale.height()).toSize();
 }
 
+QRectF alignedCaptureRegion(const CaptureData &capture, const QRectF &region) {
+  if (capture.source.isNull() || capture.previewSize.isEmpty())
+    return region;
+  const QRect pixels = pixelSelection(capture, region);
+  const qreal sx = qreal(capture.source.width()) / capture.previewSize.width();
+  const qreal sy = qreal(capture.source.height()) / capture.previewSize.height();
+  const QRectF aligned(pixels.x() / sx, pixels.y() / sy, pixels.width() / sx,
+                       pixels.height() / sy);
+  // A fractional scale can put an inverse-mapped edge just past an integer.
+  // Never let rounding pull an extra row or column into the screenshot.
+  const QRect mapped = pixelSelection(capture, aligned);
+  if (mapped == pixels)
+    return aligned;
+  // Moving the leading edge also changes the sum used for the trailing
+  // edge. Inset the latter on either mismatch to keep that sum inside.
+  constexpr qreal inset = 1e-9;
+  const QRectF corrected = aligned.adjusted(
+      mapped.left() < pixels.left() ? inset : 0,
+      mapped.top() < pixels.top() ? inset : 0,
+      mapped.width() > pixels.width() ? -inset : 0,
+      mapped.height() > pixels.height() ? -inset : 0);
+  return pixelSelection(capture, corrected) == pixels ? corrected : region;
+}
+
 QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
                            const QSize &targetSize) {
   const QRect pixels = pixelSelection(capture, selection);
@@ -1815,15 +1845,22 @@ QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
 }
 
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &selection, const QSizeF &targetSize) {
-  if (image.isNull() || redactions.isEmpty() || selection.isEmpty() ||
-      targetSize.isEmpty())
+                             const QRectF &selection, const CaptureData &capture) {
+  if (image.isNull() || redactions.isEmpty() || selection.isEmpty())
     return image;
-  const qreal scaleX = targetSize.width() / selection.width();
-  const qreal scaleY = targetSize.height() / selection.height();
-  // The image already starts at the selection origin and redactions are
-  // selection-relative, so scaling alone maps them onto the layer.
-  applyRedactions(image, redactions, scaleX, scaleY);
+  const QRect pixels = pixelSelection(capture, selection);
+  if (image.size() == pixels.size()) {
+    // Use the export transform at native size. Even a tiny error from
+    // inverting the logical crop can round a mask over an adjacent pixel.
+    const qreal sx = qreal(capture.source.width()) / capture.previewSize.width();
+    const qreal sy = qreal(capture.source.height()) / capture.previewSize.height();
+    applyRedactions(image, redactions, sx, sy,
+                    {selection.left() * sx - pixels.left(),
+                     selection.top() * sy - pixels.top()});
+  } else {
+    applyRedactions(image, redactions, image.width() / selection.width(),
+                    image.height() / selection.height());
+  }
   return image;
 }
 

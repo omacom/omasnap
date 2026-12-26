@@ -15,6 +15,7 @@
 #include "editor.hpp"
 #include "shortcut-guide.hpp"
 #include "windowed-shortcut-guide-smoke.hpp"
+#include "region-preview-smoke.hpp"
 #include "selection-repaint-smoke.hpp"
 #include "overlay-chrome.hpp"
 #include "recent-snaps.hpp"
@@ -5187,8 +5188,11 @@ bool runAnnotationLayerChecks(QApplication &application, QString &error) {
   scaledRedaction.start = {10, 10};
   scaledRedaction.end = {40, 40};
   scaledRedaction.redactionStyle = RedactionStyle::Solid;
+  CaptureData scaledCapture;
+  scaledCapture.previewSize = {400, 300};
+  scaledCapture.source = QImage(800, 600, QImage::Format_RGB32);
   const QImage scaled = applyRedactionsScaled(
-      scaledBase, {scaledRedaction}, QRectF(200, 150, 100, 80), QSizeF(100, 80));
+      scaledBase, {scaledRedaction}, QRectF(200, 150, 100, 80), scaledCapture);
   if (scaled.pixelColor(20, 20) != solid ||
       scaled.pixelColor(2, 2) != secret) {
     error = QStringLiteral(
@@ -12587,6 +12591,16 @@ bool runNativeExportCheck(QString &error) {
   rounded.source.fill(Qt::black);
   rounded.source.setPixelColor(1279, 50, Qt::white);
   rounded.monitor.pixelSize = rounded.source.size();
+  // A rounded logical monitor width can put both inverse-mapped edges
+  // outside the crop, including when correcting just the left edge.
+  const QRectF region = alignedCaptureRegion(rounded, {4.875, 10, 253.125, 40});
+  const qreal sx = 2560.0 / 1707.0;
+  if (qAbs(region.width() * sx - 380) > 1e-6 ||
+      qAbs(region.left() * sx - 7) > 1e-6) {
+    error = QStringLiteral("Rounded monitor discarded native crop alignment");
+    return false;
+  }
+
   const struct {
     const CaptureData *capture;
     QRectF selection;
@@ -12819,6 +12833,10 @@ int main(int argc, char **argv) {
   if (!runRegionAspectCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 225;
+  }
+  if (!runRegionPreviewSmoke(outputRoot, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 1;
   }
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;

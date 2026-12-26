@@ -391,6 +391,9 @@ void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
 /** Paints the app's soft ambient-plus-key shadow around `imageRect`. */
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                              qreal scaleX = 1.0, qreal scaleY = 1.0);
+/** Logical bounds of the whole source pixels kept by a region export. */
+[[nodiscard]] QRectF alignedCaptureRegion(const CaptureData &capture,
+                                           const QRectF &region);
 /**
  * Renders the selection region at `targetSize` for the redaction layer. The
  * result carries no annotations; callers overlay redactions with
@@ -408,11 +411,11 @@ void prepareRedactionMosaics(QVector<Annotation> &annotations,
                              const CutOp *cut = nullptr);
 /**
  * Paints redaction annotations over a display-resolution selection image. The
- * source image MUST be the exact selection region scaled to `targetSize`;
- * annotations are selection-relative, spanning 0..`selection` size.
+ * source image must be the selection scaled to the display resolution. The
+ * annotations are selection-relative.
  */
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &selection, const QSizeF &targetSize);
+                             const QRectF &selection, const CaptureData &capture);
 /** Creates or repairs a private directory owned by the current user. */
 [[nodiscard]] bool ensurePrivateDirectory(const QString &path);
 /** Returns Omasnap's private runtime directory, or empty on failure. */
