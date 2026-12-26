@@ -66,7 +66,12 @@ std::optional<bool> hyprlandNaturalScroll() {
   process.start(QStringLiteral("hyprctl"),
                 {QStringLiteral("getoption"), QStringLiteral("input:natural_scroll"),
                  QStringLiteral("-j")});
-  if (!process.waitForFinished(2000) || process.exitCode() != 0)
+  if (!process.waitForFinished(2000)) {
+    process.kill();
+    process.waitForFinished(500);
+    return std::nullopt;
+  }
+  if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
     return std::nullopt;
   const QByteArray out = process.readAllStandardOutput();
   const int key = out.indexOf("\"bool\"");
@@ -87,7 +92,7 @@ std::optional<bool> hyprlandNaturalScroll() {
 class UinputMouse {
 public:
   bool open(QString &error) {
-    fd_ = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    fd_ = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
       error = QStringLiteral("could not open /dev/uinput");
       return false;
@@ -175,13 +180,13 @@ struct WlrPointer {
   void park(int x, int y) {
     if (!pointer || !target)
       return;
-    const auto width = static_cast<std::uint32_t>(std::max(1, target->width));
-    const auto height = static_cast<std::uint32_t>(std::max(1, target->height));
+    const int width = std::max(1, target->width);
+    const int height = std::max(1, target->height);
     zwlr_virtual_pointer_v1_motion_absolute(
         pointer, timeMs(),
-        static_cast<std::uint32_t>(std::clamp(x, 0, target->width)),
-        static_cast<std::uint32_t>(std::clamp(y, 0, target->height)), width,
-        height);
+        static_cast<std::uint32_t>(std::clamp(x, 0, width)),
+        static_cast<std::uint32_t>(std::clamp(y, 0, height)),
+        static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
     zwlr_virtual_pointer_v1_frame(pointer);
     wl_display_flush(display);
     sleepMs(kPointerNudgeSettleMs);
@@ -226,7 +231,7 @@ struct WlrPointer {
 };
 
 void injectOutputName(void *data, wl_output *, const char *name) {
-  static_cast<WlrPointer::Output *>(data)->name = name;
+  static_cast<WlrPointer::Output *>(data)->name = name ? name : "";
 }
 void injectOutputMode(void *data, wl_output *, std::uint32_t flags, int32_t w,
                       int32_t h, int32_t) {
@@ -349,9 +354,12 @@ bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>> stop,
                          std::shared_ptr<stitch::CaptureHandshake> handshake,
                          int parkX, int parkY, stitch::Axis axis,
                          const QString &outputName, QString &error) {
-  // Validate the backends synchronously so the caller gets a useful error;
-  // the injection itself runs off the UI thread.
+  // Called on a setup worker: probing may block, but never owns UI state.
+  if (stop->load(std::memory_order_acquire))
+    return false;
   const std::optional<bool> naturalScroll = hyprlandNaturalScroll();
+  if (stop->load(std::memory_order_acquire))
+    return false;
   auto uinput = std::make_shared<UinputMouse>();
   bool haveUinput = false;
   if (naturalScroll) {
@@ -371,6 +379,8 @@ bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>> stop,
   // uinput is unavailable).
   QString wlrError;
   std::shared_ptr<WlrPointer> wlr = connectWlrPointer(outputName, wlrError);
+  if (stop->load(std::memory_order_acquire))
+    return false;
   if (!wlr && !haveUinput) {
     error = wlrError;
     return false;
@@ -394,9 +404,9 @@ bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>> stop,
                natural = naturalScroll.value_or(false)] {
     // Let the overlay's input-region commit land, then settle the device and
     // park inside the selection so wheel events hit the page.
-    sleepMs(kInputRegionSettleMs);
-    if (haveUinput)
-      sleepMs(kUinputDeviceSettleMs);
+    if (!sleepUnlessStopped(kInputRegionSettleMs, *stop) ||
+        (haveUinput && !sleepUnlessStopped(kUinputDeviceSettleMs, *stop)))
+      return;
     if (wlr)
       wlr->park(parkX, parkY);
     if (haveUinput && !uinput->nudge()) {

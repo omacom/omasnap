@@ -102,6 +102,8 @@ bool runCaptureDelaySmoke(QString &error) {
   environment.insert(QStringLiteral("XDG_CONFIG_HOME"), directory.path());
   environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
   environment.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+  environment.insert(QStringLiteral("OMASNAP_RECENT_DIR"),
+                     root.filePath(QStringLiteral("recent")));
   environment.insert(QStringLiteral("OMASNAP_TEST_CAPTURE"), sourcePath);
   environment.insert(QStringLiteral("OMASNAP_SCREENSHOT_DIR"), root.filePath(QStringLiteral("screenshots")));
   const QString executable = QDir(QCoreApplication::applicationDirPath())
@@ -117,6 +119,7 @@ bool runCaptureDelaySmoke(QString &error) {
            QStringList{"--delay", "-1"}, {"--delay", "1.5"}, {"--delay", "3601"},
            {"--delay", "1", "--clipboard"}, {"--delay", "0", "--file", sourcePath},
            {"--delay", "1", "--file", ""},
+           {"--delay", "1", "--recent", "missing"},
            {"--delay", "1", sourcePath}, {"--delay", "1", "--pin", sourcePath},
            {"--delay", "1", "--preview", sourcePath}}) {
     QProcess process;

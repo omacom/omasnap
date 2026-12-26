@@ -67,6 +67,15 @@ enum class TextBackground { Plain, Pill, Outline };
 enum class TextFont { Neucha, JetBrainsMono, InterDisplay };
 enum class ArrowStyle { Standard, Pointy, Curved, Double };
 
+/** Rebuilt from the log in native pixels. Each cell holds one synthetic,
+ *  opaque color. Duplicate edges represent removed cells. */
+struct RedactionMosaic {
+  QVector<int> columnEnds;
+  QVector<int> rowEnds;
+  QVector<QRgb> colors;
+  bool operator==(const RedactionMosaic &) const = default;
+};
+
 struct Annotation {
   enum class Kind {
     Arrow,
@@ -109,6 +118,7 @@ struct Annotation {
   QVector<QPointF> rawPoints{};
   /// Pen post-stroke smoothing level (0--6); unused by other layer kinds.
   int smoothingLevel = 0;
+  RedactionMosaic redactionMosaic{};
 
   bool operator==(const Annotation &) const = default;
 };
@@ -147,6 +157,9 @@ struct OperationLog {
   QSize previewSize;
   /// Identity shared by a capture's recent entry, preview, and editor handoffs.
   QString recentId = {};
+  /// Durable PNG represented by a rendered preview. A returned pin document
+  /// sets this only after its replacement saved preview has been launched.
+  QString savedPath = {};
 
   bool operator==(const OperationLog &) const = default;
 };
@@ -168,8 +181,10 @@ enum class AnnotationLayer { Redaction, Default };
  * Discovers the focused monitor (name, geometry, scale). Fast: only one
  * `hyprctl monitors` call. Safe to call on the main thread to position the
  * overlay after the pixel capture has already produced a frozen frame.
+ * `timeoutMs` bounds a stalled hyprctl.
  */
-[[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error);
+[[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
+                                       int timeoutMs = 10000);
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
  * list when `includeWindows` is set. Window discovery runs alongside the screen
@@ -261,12 +276,22 @@ private:
 [[nodiscard]] QString operationLogPath(const QString &imagePath);
 [[nodiscard]] bool saveOperationLog(const QString &path, const OperationLog &log,
                                     QString &error);
+/** `notOperationLog`, when given, is set when the file is not an omasnap
+ *  operation log at all: well-formed JSON that is not an object with a
+ *  numeric version and an ops array. Text that does not parse, or a log of
+ *  another version, leaves it false: it may be omasnap's own, cut short or
+ *  newer. */
 [[nodiscard]] bool loadOperationLog(const QString &path, OperationLog &log,
-                                    QString &error);
+                                    QString &error,
+                                    bool *notOperationLog = nullptr);
+/** Reads the operation log beside an opened image (`--file`, `--pin`), if it
+ *  has one. Without one, or when that .json is another program's file, `log`
+ *  is left empty and this succeeds. */
+[[nodiscard]] bool loadSidecarOperationLog(const QString &imagePath,
+                                           OperationLog &log, QString &error);
 [[nodiscard]] QString temporaryExportPath();
-/** Presents a loaded image as the thing being edited. A log written by the
- *  editor carries the logical size its ops were laid out in; a source taken
- *  on a scaled monitor then opens at that scale rather than at 1:1. */
+/** Restore a document's logical size from its operation log or, for flattened
+ *  exports, its PNG metadata. Untagged images use their pixel dimensions. */
 void describeFileCapture(CaptureData &capture, QImage image,
                          const OperationLog &log);
 /** Returns an upright image for captured Wayland buffer contents. */
@@ -295,11 +320,18 @@ void describeFileCapture(CaptureData &capture, QImage image,
  *  doesn't match one. */
 [[nodiscard]] bool backgroundStyleFromName(const QString &name,
                                            BackgroundStyle &style);
-/** Loads the current Wayland clipboard image. */
-[[nodiscard]] bool loadClipboardImage(QImage &image, QString &error);
+/** Largest encoded clipboard image `--clipboard` reads: 256 MiB, well above
+ *  any real screenshot PNG. */
+inline constexpr qint64 kMaxClipboardImageBytes = qint64(256) * 1024 * 1024;
+/** Loads the current Wayland clipboard image. A format is skipped once
+ *  wl-paste delivers more than `maxImageBytes` of it, and the image refused
+ *  when no other offered format loads; only tests pass another limit. */
+[[nodiscard]] bool loadClipboardImage(
+    QImage &image, QString &error,
+    qint64 maxImageBytes = kMaxClipboardImageBytes);
 [[nodiscard]] bool copyPngFileToClipboard(const QString &path, QString &error);
 [[nodiscard]] bool copyImageToClipboard(const QImage &image, QString &error);
-[[nodiscard]] bool quickOutput(const QImage &image, QuickOutputMode mode,
+[[nodiscard]] bool quickOutput(QImage image, QuickOutputMode mode,
                                QString &error, const QSize &logicalSize = {});
 [[nodiscard]] bool copyTextToClipboard(const QString &text, QString &error);
 /** Paints one annotation. `arrowDisplayScale` affects only the on-screen tail
@@ -367,6 +399,13 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
 [[nodiscard]] QImage renderSelectionBase(const CaptureData &capture,
                                          const QRectF &selection,
                                          const QSize &targetSize);
+/** Prepare native tiles for preview and export. During cut replay, clip the
+ *  cells before moving the layer bounds. */
+void prepareRedactionMosaics(QVector<Annotation> &annotations,
+                             const QImage &pristine, QSize sourceSize,
+                             QSize logicalSize, const QRectF &selection,
+                             const QVector<CutOp> &previous,
+                             const CutOp *cut = nullptr);
 /**
  * Paints redaction annotations over a display-resolution selection image. The
  * source image MUST be the exact selection region scaled to `targetSize`;
@@ -390,6 +429,13 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
  */
 [[nodiscard]] QString dominantAppClass(const QVector<WindowTarget> &windows,
                                        const QRectF &selection);
+/** Suggested PNG destination from output config, without creating files.
+ * Reads config: call on a worker. */
+[[nodiscard]] QString suggestedScreenshotPath(const QString &appSlug = {});
+/** Atomically saves flattened PNG pixels, preserving an existing file on
+ * failure. PNG encoding and disk I/O must run on a worker. */
+[[nodiscard]] bool savePngFile(const QImage &image, const QString &path,
+                              QString &error);
 /**
  * Moves a finished export into the screenshots directory as
  * `screenshot-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`. The date leads so the
@@ -421,16 +467,12 @@ bool removeEditorHandoff(const QString &path, const QString &token);
 [[nodiscard]] QSize editorWindowSize(const QSize &preview,
                                      const QSize &available,
                                      int legendHeight);
-/**
- * Writes `image` into the private runtime directory. `quality` is the Qt PNG
- * quality knob, which maps inversely onto zlib levels: -1 keeps the default
- * level, higher values compress less and encode faster.
- */
 /** Saves a pinned snapshot plus a sidecar log recording the logical size,
  *  so editing the pin later reopens at the captured scale. */
-[[nodiscard]] bool savePinnedSnapshot(const QImage &image, const QString &path,
+[[nodiscard]] bool savePinnedSnapshot(QImage image, const QString &path,
                                       const QSize &logicalSize, QString &error,
-                                      const QString &recentId = {});
+                                      const QString &recentId = {},
+                                      const QString &savedPath = {});
 /** Saves and launches a private pin, optionally copying the same PNG first.
  *  Call on a worker: encoding, clipboard verification and process launch block.
  *  Returns the owned snapshot path, or removes it on failure. */
@@ -438,15 +480,35 @@ bool removeEditorHandoff(const QString &path, const QString &token);
     const QImage &image, const QSize &logicalSize, bool copy,
     PinLifetime lifetime, QString &error,
     const std::function<bool(const QString &, const QStringList &)> &launcher = {},
-    const QString &recentId = {});
+    const QString &recentId = {}, const QString &savedPath = {});
+/** Atomically writes a lossless PNG into the private runtime directory. */
 [[nodiscard]] bool saveTemporarySnapshot(const QImage &image, QString path,
-                                         QString &error, int quality = -1);
+                                         QString &error);
 [[nodiscard]] QString recognizeText(const QImage &image, QString &error);
-/** Builds the omarchy-notification-send argv. With an image, the click command
- *  follows --exec as separate words (program, then file URL) and nothing else
- *  comes after it, since --exec consumes the rest of the line unparsed. */
+/** Whether saved captures are announced with Open and Edit buttons instead
+ *  of a timed preview: set by --notify, which a caller passes once its
+ *  omarchy-notification-send takes --action, and inherited by the pins and
+ *  editors that process starts. */
+[[nodiscard]] bool notifySavedCaptures();
+/** Builds the omarchy-notification-send argv. With actions, a saved image
+ *  becomes the toast's thumbnail, with its size as the description and Open
+ *  and Edit buttons that each receive the image path through --with. Edit
+ *  reopens recentId's layers when given, with the image as its fallback;
+ *  text, when given, words the toast's headline and buttons. Without
+ *  them, clicking the toast edits the image: --exec comes last, followed by
+ *  the program and file URL as separate words, since it consumes the rest of
+ *  the line unparsed. */
 [[nodiscard]] QStringList
-captureNotificationArguments(const QString &message,
-                             const QString &imagePath = {});
-void sendCaptureNotification(const QString &message,
-                             const QString &imagePath = {});
+captureNotificationArguments(
+    const QString &message, const QString &imagePath = {},
+    const QString &recentId = {}, bool actions = false,
+    const std::function<QString(const QString &)> &text = {});
+/** Starts omarchy-notification-send through the launcher when one is given,
+ *  with Open and Edit buttons under --notify, worded in Omarchy's language.
+ *  Reading the saved image's size and looking up that wording start
+ *  processes and touch the disk, so call it on a worker whenever imagePath
+ *  is set. */
+void sendCaptureNotification(
+    const QString &message, const QString &imagePath = {},
+    const QString &recentId = {},
+    const std::function<bool(const QString &, const QStringList &)> &launcher = {});

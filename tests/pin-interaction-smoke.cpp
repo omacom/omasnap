@@ -2,7 +2,9 @@
 // window API or test hooks to the production binary. pin.cpp is not otherwise
 // linked into the smoke executable.
 #include "../src/pin.cpp"
+#include "capture.hpp"
 #include "chrome-theme.hpp"
+#include "pin-file.hpp"
 #include "pin-layout.hpp"
 #include "pin-interaction-smoke.hpp"
 
@@ -21,6 +23,7 @@
 #include <QTest>
 #include <QThreadPool>
 #include <Qt>
+#include <QtCore/qtestsupport_core.h>
 #include <QtEnvironmentVariables>
 #include <QtMath>
 
@@ -126,18 +129,26 @@ bool runPinRevealSmoke(QString &error) {
       QCoreApplication::sendPostedEvents();
     }
   };
-  QImage image(200, 113, QImage::Format_RGB32);
+  QImage image(1600, 904, QImage::Format_RGB32);
   image.fill(Qt::cyan);
+  image.setPixelColor(71, 41, Qt::red);
   const QString source = pinnedSnapshotPath(1);
   if (!image.save(source))
     return false;
   QString saved;
   {
-    PinWindow pin(image, source, image.size(), PinLifetime::Timed);
+    PinWindow pin(pinDisplayImage(image), source, QSize(200, 113), PinLifetime::Timed);
     pin.show();
     const QPoint folder = pinControlRect(pin.size(), 6).center().toPoint();
     QEnterEvent enter(folder, folder, pin.mapToGlobal(folder));
     QApplication::sendEvent(&pin, &enter);
+    QTest::keyClick(&pin, Qt::Key_C);
+    drain();
+    if (QImage::fromData(read(QStringLiteral("clipboard")), "PNG")
+            .convertToFormat(image.format()) != image) {
+      error = QStringLiteral("Copy from a thumbnail lost full-resolution screenshot pixels");
+      return false;
+    }
     QTest::mouseClick(&pin, Qt::LeftButton, Qt::NoModifier, folder);
     drain();
     const QStringList exports = QDir(screenshots).entryList({QStringLiteral("*.png")}, QDir::Files);
@@ -170,6 +181,22 @@ bool runPinRevealSmoke(QString &error) {
       error = QStringLiteral("Reveal and Copy path did not reuse the same saved capture");
       return false;
     }
+    // A drag recipient may move the source away. Copy must not silently
+    // substitute the card's smaller display image for the full screenshot.
+    {
+      const QString moved = source + QStringLiteral(".moved");
+      if (!QFile::rename(source, moved))
+        return false;
+      const auto restoreSource = qScopeGuard([&] { QFile::rename(moved, source); });
+      if (!write(QStringLiteral("clipboard"), "a newer clipboard item"))
+        return false;
+      QTest::keyClick(&pin, Qt::Key_C);
+      drain();
+      if (read(QStringLiteral("clipboard")) != "a newer clipboard item") {
+        error = QStringLiteral("Copy used a display thumbnail after its full image disappeared");
+        return false;
+      }
+    }
     pin.close();
     drain();
   }
@@ -177,6 +204,75 @@ bool runPinRevealSmoke(QString &error) {
     error = QStringLiteral("Closing the preview removed its revealed file");
     return false;
   }
+  // Save As returns a timed runtime preview, but Reveal/Copy path must use
+  // the exact user-chosen file. Further editing starts a fresh working log.
+  const QString chosen = files.filePath(QStringLiteral("chosen # ' ü.png"));
+  const QString savedPreview = pinnedSnapshotPath(3);
+  if (!savePngFile(image, chosen, error) ||
+      !savePinnedSnapshot(image, savedPreview, image.size(), error, {}, chosen))
+    return false;
+  {
+    PinWindow pin(pinDisplayImage(image), savedPreview, QSize(200, 113), PinLifetime::Timed);
+    pin.show();
+    const QPoint folder = pinControlRect(pin.size(), 6).center().toPoint();
+    QEnterEvent enter(folder, folder, pin.mapToGlobal(folder));
+    QApplication::sendEvent(&pin, &enter);
+    QTest::mouseClick(&pin, Qt::LeftButton, Qt::NoModifier, folder);
+    drain();
+    QTest::keyClick(&pin, Qt::Key_L);
+    drain();
+    if (pin.expiry_.kept() || read(QStringLiteral("clipboard")) != chosen.toUtf8() ||
+        !read(QStringLiteral("bus-args")).contains(
+            QUrl::fromLocalFile(chosen).toString(QUrl::FullyEncoded).toUtf8()) ||
+        QDir(screenshots).entryList({QStringLiteral("*.png")}, QDir::Files).size() != 1) {
+      error = QStringLiteral("Saved preview was pinned or revealed an extra saved copy");
+      return false;
+    }
+    auto document = copyPinDocument(savedPreview, error);
+    OperationLog working;
+    if (!document || !loadOperationLog(operationLogPath(document->path()), working, error) ||
+        !working.savedPath.isEmpty()) {
+      error = QStringLiteral("Editing a saved preview retained its completed-export marker");
+      return false;
+    }
+    pin.pinDocument_ = document;
+    pin.documentFiles_.addPath(operationLogPath(document->path()));
+    QTest::keyClick(&pin, Qt::Key_T);
+    if (!pin.expiry_.kept()) {
+      error = QStringLiteral("Could not keep the originating preview for the save test");
+      return false;
+    }
+    document->finishSavedPreview(working, chosen);
+    if (!QTest::qWaitFor([&] { return !pin.isVisible(); }, 3000)) {
+      error = QStringLiteral("Saved replacement left its originating pin visible");
+      return false;
+    }
+    drain();
+  }
+  if (QFile::exists(savedPreview) || QImage(chosen).convertToFormat(image.format()) != image) {
+    error = QStringLiteral("Closing the saved preview damaged its durable PNG");
+    return false;
+  }
+  // Public --pin files need not already be PNGs. Copy still offers a PNG
+  // containing the full image, without changing or deleting the user file.
+  const QString bitmap = files.filePath(QStringLiteral("user.bmp"));
+  if (!image.save(bitmap, "BMP"))
+    return false;
+  {
+    PinWindow pin(image, bitmap, QSize(200, 113), PinLifetime::Timed);
+    pin.show();
+    QTest::keyClick(&pin, Qt::Key_C, Qt::ControlModifier);
+    drain();
+    if (QImage::fromData(read(QStringLiteral("clipboard")), "PNG")
+            .convertToFormat(image.format()) != image) {
+      error = QStringLiteral("Copying a non-PNG pin lost the original pixels");
+      return false;
+    }
+    pin.close();
+    drain();
+  }
+  if (!QFileInfo::exists(bitmap))
+    return false;
   // A changed default is queried afresh. Unsupported ShowItems opens the
   // folder via xdg-open, never an unrelated generic FileManager1 provider.
   if (!write(QStringLiteral("default-app"), "org.example.OtherBrowser.desktop\n") ||
@@ -261,7 +357,8 @@ bool runPinInteractionSmoke(QString &error) {
   });
   qputenv("PATH", runtime.path().toUtf8());
   qputenv("XDG_RUNTIME_DIR", runtime.path().toUtf8());
-  qputenv(kPinSmokeEditorChild, "1");
+  const QString editorArgumentsPath = runtime.filePath(QStringLiteral("editor-arguments"));
+  qputenv(kPinSmokeEditorChild, editorArgumentsPath.toUtf8());
 
   QImage image(200, 113, QImage::Format_RGB32);
   image.fill(Qt::darkGray);
@@ -283,6 +380,32 @@ bool runPinInteractionSmoke(QString &error) {
       QCoreApplication::sendPostedEvents();
     }
   };
+  // Exercise the real Edit button and shortcuts through the detached child,
+  // including reopening the retained document after the first edit.
+  for (const Qt::Key key : {Qt::Key_unknown, Qt::Key_E, Qt::Key_A}) {
+    QFile::remove(editorArgumentsPath);
+    QApplication::sendEvent(&window, &enter);
+    if (key == Qt::Key_unknown)
+      QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
+                       pinControlRect(window.size(), 3).center().toPoint());
+    else
+      QTest::keyClick(&window, key);
+    drainActions();
+    if (!QTest::qWaitFor([&] { return QFileInfo::exists(editorArgumentsPath); }, 3000)) {
+      error = QStringLiteral("Preview Edit did not launch the editor child");
+      return false;
+    }
+    QFile arguments(editorArgumentsPath);
+    if (!arguments.open(QIODevice::ReadOnly))
+      return false;
+    const QList<QByteArray> values = arguments.readAll().split('\0');
+    const qsizetype monitorIndex = values.indexOf("--handoff-monitor");
+    if (monitorIndex < 0 || monitorIndex + 1 >= values.size() ||
+        values.at(monitorIndex + 1) != window.screen()->name().toUtf8()) {
+      error = QStringLiteral("Preview Edit did not pass its current screen to the editor");
+      return false;
+    }
+  }
   const auto isKept = [&] {
     const QPoint point = pinControlRect(window.size(), 5).center().toPoint();
     QHelpEvent tip(QEvent::ToolTip, point, window.mapToGlobal(point));

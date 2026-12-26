@@ -6,6 +6,8 @@
 #include <QWidget>
 
 /// Readable overlay reference, kept above the image and outside the document.
+/// Closed until `?` opens it; once opened it stays open across captures
+/// until closed again.
 class ShortcutGuide final : public QWidget {
   Q_OBJECT
 public:
@@ -26,7 +28,7 @@ private:
   [[nodiscard]] QRect toggleRect() const;
   void reflow();
   QVector<QPair<QString, QString>> entries_;
-  bool expanded_ = true;
+  bool expanded_;
   bool hovered_ = false;
   int firstRow_ = 0;
   int visibleRows_ = 0;

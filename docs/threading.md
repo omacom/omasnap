@@ -40,7 +40,11 @@ to an originating pin and retain the recent document. Output workers publish
 their result through `QPromise` as soon as output is ready: `resultReadyAt` closes
 the overlay before full-monitor history compression. The worker continues saving
 the pristine source/log/thumbnail, and editor destruction drains it after the
-window has closed. `main()` releases the instance lock first, so a rapid second
+window has closed. Teardown waits on futures without dispatching GUI events.
+On a failed recent write after successful output, the worker drains autosave
+and attempts to persist the final pristine source and log at the existing
+working paths, retaining them instead of deleting the recovery document.
+`main()` releases the instance lock first, so a rapid second
 capture cannot terminate the pending save or be mistaken for cancelling an overlay.
 
 A per-capture reservation is acquired before launching/updating the preview.
@@ -74,6 +78,19 @@ replaced, so idle windows do not poll the filesystem.
 - **Scroll capture**: reading the screen back after every wheel tick, at
   whatever cadence the page's animation settles at, never stalls painting
   the overlay's own chrome.
+
+Save As opens its chooser with `QFileDialog::open()` and restores the editor
+when it closes. The floating-window rule and suggested output path are prepared
+on a worker; accepting a
+path renders and atomically writes PNG pixels on a worker too. Cancel keeps the
+text draft and operation log untouched. Successful saves launch a timed preview
+using the already-encoded PNG, then close the editor. Preview startup and any
+originating pin's replacement also run on the output worker. Closing or destroying the editor invalidates
+pending chooser/focus callbacks and closes its chooser; an already accepted
+write owns copied state; destruction drains it after the editor is hidden and
+the instance lock is released, before application teardown. The worker reports
+the completed save before retaining the editable capture in recents. Save As
+is unavailable during active drawing/panning gestures or initial backdrop loading.
 
 ## Pointer motion on large monitors
 
@@ -142,23 +159,19 @@ purpose every time, since nothing enforces it automatically.
   the editor or displays an error. Automatic copy-and-preview output uses the
   same worker helper, including clipboard verification.
 
-## A known violation, not yet fixed
+## Auto-scroll startup
 
-`spawnScrollInjector()` (`src/scroll-inject.cpp`) is called synchronously
-from the UI thread when auto-scroll starts or Continues
-(`ScrollCapturePanel::startCapture`/`continueCapture` in
-`src/scroll-capture.cpp`), and it deliberately probes the injection
-backends before returning — including `hyprctl getoption
-input:natural_scroll`, a subprocess spawn with up to a 2-second
-`waitForFinished`. That's a real, if brief and infrequent (once per
-auto-scroll start, not per frame), block on the UI thread. It hasn't been
-moved to a worker because the auto-scroll injector is the most delicate,
-most recently hardened part of the codebase and depends on live
-Hyprland/Wayland state that the offline smoke suite cannot exercise —
-changing its threading needs a live re-verification pass, not just a
-green `make check`. Fix it with the same worker/watcher shape above
-(`QtConcurrent::run` wrapping the whole call, a small watcher applying the
-result) when you can test it live.
+Auto-scroll Start and Continue run `spawnScrollInjector()` on a setup worker,
+including the natural-scroll subprocess query and Wayland/uinput probes. A
+watcher starts capture or reports setup failure on the GUI thread. Each attempt
+owns copied inputs and its own shared stop token; Back, Cancel and destruction
+cancel it without waiting for setup. A stale completion cannot start capture in
+a later session. The injection thread checks cancellation during its initial
+settle, before parking or nudging the pointer.
+
+Backend setup and injection still need live Hyprland verification when changed:
+offscreen tests cover responsiveness, cancellation, stale completions and panel
+lifetime, but cannot prove that compositor input reaches the underlying page.
 
 ## Delayed capture
 
@@ -184,6 +197,13 @@ render is allowed to read, and [dependencies.md](dependencies.md) for the
 processes (`tesseract`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
 
 ## Floating pins
+
+The output worker encodes the full-resolution PNG with `writePng`, verifies
+clipboard output, and prepares a bounded display thumbnail before launching
+the pin process. Its first frame decodes only that thumbnail, avoiding a full
+6K PNG decode just to paint a 200-pixel-wide card. The thumbnail is protected
+and removed with its source lock. Copy, Save, drag payloads, and editing use
+the full-resolution file; thumbnails are never output or working documents.
 
 Pin placement, compositor polling, and move dispatches run on a single worker
 per pin process. The GUI applies completed geometry snapshots through a watcher;
@@ -228,7 +248,7 @@ the overlay to its Escape handler. It is present only while the overlay is shown
 pin expiry and explicit pin actions do not use it. Returning the document still
 runs on the existing worker, and repeated close requests cannot interrupt it.
 
-Normal previews use a one-shot ten-second timer and a short paint-opacity fade.
+Normal previews use a one-shot seven-second timer and a short paint-opacity fade.
 Explicit pin actions and moving a preview disable that timer. The existing drag
 watch detects movement, including a quick drag seen only in its final snapshot.
 Hover, shared stack activity, file sharing drags, and pending actions pause the

@@ -13,6 +13,7 @@
 #include <QFutureWatcher>
 #include <QPlainTextEdit>
 #include <QPixmap>
+#include <QPointer>
 #include <QRegion>
 #include <QLineF>
 #include <QTimer>
@@ -21,6 +22,7 @@
 #include <optional>
 #include <memory>
 
+class QFileDialog;
 class QKeyEvent;
 class QCloseEvent;
 class QEnterEvent;
@@ -82,7 +84,7 @@ public:
   /**
    * Blocks until the in-flight snapshot persistence has drained, letting the
    * event loop run meanwhile. Returns whether the last write succeeded.
-   * Used by finish() and the headless smoke suite.
+   * Headless smoke suite only.
    */
   bool waitForSnapshot();
   /**
@@ -137,6 +139,8 @@ public:
   void setPinDocument(std::shared_ptr<PinSnapshotFile> document) {
     pinDocument_ = std::move(document);
   }
+  /// Saving updates this recent capture in place instead of adding another.
+  void setEditingRecent(RecentSnap recent) { editingRecent_ = std::move(recent); }
 
   /**
    * Disables working-snapshot persistence. The hidden editor behind instant
@@ -149,6 +153,7 @@ protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
   void closeEvent(QCloseEvent *event) override;
   void keyPressEvent(QKeyEvent *event) override;
+  bool focusNextPrevChild(bool next) override;
   void keyReleaseEvent(QKeyEvent *event) override;
   void enterEvent(QEnterEvent *event) override;
   void leaveEvent(QEvent *event) override;
@@ -233,6 +238,7 @@ private:
     QString saved;
     QString error;
     bool snapshotsSuppressed = false;
+    bool savedPreview = false;
   };
   /// What reopening a shelved capture reads off disk: the full-resolution
   /// source plus its operation log. Loaded on the worker pool, not the UI
@@ -295,6 +301,9 @@ public:
   /// Apply a cut as if the user had dragged that band. Test hook: operate on
   /// a fixture raster without going through widget coordinates.
   void applyCutForTest(CutOp cut) { commitCut(std::move(cut)); }
+  /// Composed source after cuts. Test accessor: insert-band smoke checks
+  /// the transparent gap on the working image, not the flattened export.
+  [[nodiscard]] QImage composedSourceForTest() const { return capture_.source; }
   /// Number of selected layers. Test accessor.
   [[nodiscard]] int selectedCountForTest() const {
     return static_cast<int>(selectedAnnotations_.size());
@@ -311,6 +320,8 @@ public:
     if (windowedPresentation_ && opaque)
       setAttribute(Qt::WA_TranslucentBackground, false);
   }
+  /** Height the visible shortcut guide needs at the given window width. */
+  [[nodiscard]] int windowLegendHeight(int windowWidth) const;
   /** Top of the content band (below the pinned chrome in a window). */
   [[nodiscard]] qreal contentBandTop() const;
   void setOcrOverlayForTest(const QRectF &region, const QString &text) {
@@ -323,6 +334,17 @@ public:
   void setSnapshotFutureForTest(const QFuture<bool> &future) {
     snapshotBusy_ = true;
     snapshotWatcher_.setFuture(future);
+  }
+  /// Starts a new selection without invoking live scrolling capture.
+  void returnToSelectForTest() { returnToSelect(); }
+  /// Simulates a configured custom backdrop still decoding on a worker.
+  void setBackdropFutureForTest(const QFuture<QImage> &future) {
+    configuredCustomDefaultPending_ = true;
+    backdropWatcher_.setFuture(future);
+  }
+  /// Holds output open to verify destruction preserves worker-owned files.
+  void setFinishFutureForTest(QFuture<bool> future) {
+    finishWatcher_.setFuture(future.then([](bool) { return FinishResult{}; }));
   }
   /// Exercises output/handoff without starting another smoke-test process.
   void setProcessLauncherForTest(
@@ -350,6 +372,7 @@ public:
   bool waitForRecents();
   /// Whether the shelf is fanned out. Test accessor.
   [[nodiscard]] bool recentsOpenForTest() const { return recentsOpen_; }
+  [[nodiscard]] bool recentsHiddenForTest() const { return recentsHidden_; }
   /// Widget rect of shelf card `index` at its settled position (fanned when
   /// open, stacked when not), or null. Test accessor.
   [[nodiscard]] QRectF recentCardRectForTest(int index) const;
@@ -391,6 +414,10 @@ public:
   [[nodiscard]] bool windowModeForTest() const { return windowMode_; }
   /// Whether clicks are inferred as window/fullscreen while drags stay areas.
   [[nodiscard]] bool smartModeForTest() const { return smartMode_; }
+  /// The aspect a dragged area is held to, as Tab cycles it. Test accessor.
+  [[nodiscard]] QString regionAspectLabelForTest() const {
+    return regionAspectLabel();
+  }
   /// Where the image is drawn on screen right now (widget pixels), and the
   /// annotation-space-to-widget scale. Test accessor: lets a test compute
   /// exact click/expectation points from real geometry instead of hand math.
@@ -472,12 +499,11 @@ private:
   [[nodiscard]] int cropHandleAt(const QPointF &point) const;
   /// Fit-to-window rect for the selection (unaffected by the view zoom/pan).
   [[nodiscard]] QRectF baseImageRect() const;
-  /// Top of the toolbar row: just under the tab strip's fixed bottom edge,
-  /// independent of the image, so the two can never overlap.
-  [[nodiscard]] QSizeF windowLegendSize() const;
   [[nodiscard]] QVector<QPair<QString, QString>> captureHotkeyEntries() const;
+  [[nodiscard]] QString regionAspectLabel() const;
+  void cycleRegionAspect(bool forward);
   mutable int legendWidth_ = -1;
-  mutable QSizeF legendSize_;
+  mutable int legendHeight_ = 0;
   [[nodiscard]] qreal toolbarTop() const;
   /// How much vertical room the toolbar actually needs at the current window
   /// width — the image's top margin, not a guessed constant.
@@ -614,6 +640,8 @@ private:
   void ensureTextEditor();
   void layoutTextEditor();
   [[nodiscard]] bool textEditing() const;
+  /// The shortcuts card belongs to this presentation, open or closed.
+  [[nodiscard]] bool shortcutGuideAllowed() const;
 public:
 
 private:
@@ -626,6 +654,7 @@ private:
   void commitDelete(const QVector<int> &indices);
   void commitCrop(const QRectF &crop);
   void commitCut(CutOp cut);
+  [[nodiscard]] bool cutInsertHint() const;
   void commitBackground(BackgroundStyle style, bool imageShadow);
   void commitCanvasBoundary(CanvasBoundaryMode mode);
   void cycleCanvasBoundary(bool reverse);
@@ -633,6 +662,12 @@ private:
   void replayLog();
   void redoEdit();
   void selectWindowInDirection(int key);
+  friend bool runSaveAsSmoke(QString &error);
+  void cancelSaveAs();
+  void restoreSaveAsFocus();
+  void saveAs();
+  void showSaveAsDialog(const QString &suggested);
+  void saveAsToPath(const QString &path);
   void finish(OutputMode mode);
   void completeFinish(const FinishResult &result);
   void handleEscape();
@@ -642,6 +677,7 @@ private:
   void refreshBackdropCache();
   void refreshComposedCapture();
   void runOcr(const QRectF &localSelection = {});
+  void startPendingClipboardCopy();
   void dismissOcrOverlay();
   void paintOcrOverlay(QPainter &painter, const QRectF &image, qreal scale);
   void setStatus(QString status);
@@ -741,6 +777,8 @@ private:
   QFutureWatcher<QVector<RecentSnap>> recentsWatcher_;
   bool recentsLoading_ = false;
   bool recentsOpen_ = false;
+  /// The shelf is opt-in: Space shows or hides it, remembered across captures.
+  bool recentsHidden_ = true;
   int hoveredRecent_ = -1;
   /// 0 = stacked, 1 = fanned; eased between the two by recentsAnimTimer_.
   qreal recentsFan_ = 0.0;
@@ -804,6 +842,8 @@ private:
   /// pointer, or the whole monitor when no window is there.
   bool smartMode_ = false;
   bool windowMode_ = false;
+  /// Index into the region aspects Tab cycles: free, 1:1, 3:4, 16:9.
+  int regionAspect_ = 0;
   BackgroundStyle backgroundStyle_ = BackgroundStyle::None;
   bool imageShadow_ = true;
   CanvasBoundaryMode canvasBoundaryMode_ = CanvasBoundaryMode::Framed;
@@ -876,6 +916,8 @@ private:
   bool snapshotOutputRequested_ = false;
   bool suppressSnapshots_ = false;
   bool sourceWritten_ = false;
+  // Pristine image owned by the in-flight or last snapshot write.
+  qint64 snapshotSourceKey_ = 0;
   // Background monitor capture fed to CaptureEditor::CaptureMode dispatch.
   struct CaptureJob {
     bool ok = false;
@@ -947,7 +989,15 @@ private:
   QColor textColor_;
   QFutureWatcher<OcrResult> ocrWatcher_;
   QFutureWatcher<FinishResult> finishWatcher_;
+  bool saveAsActive_ = false;
+  quint64 saveAsRequest_ = 0;
+  QPointer<QFileDialog> saveAsDialog_;
+  QString saveAsDirectory_;
+  QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;
+  QFutureWatcher<void> clipboardCopyWatcher_;
+  bool clipboardCopyBusy_ = false;
+  QString pendingClipboardHex_;
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
   bool reopenPending_ = false;

@@ -14,6 +14,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -52,7 +53,6 @@ constexpr int kMaxSettleMs = 2000;
 /// the stitcher aligns on; half the region leaves it plenty at any scroll
 /// speed, and the notch count is fitted to it after the first verified step.
 constexpr double kTargetStepFraction = 0.45;
-constexpr int kMaxNotchesPerTick = 12;
 constexpr int kMinRegion = 32; // logical px
 /// How far outside the region its grips and its draggable border reach. The
 /// region itself has to stay untouched: it is what the capture crops.
@@ -125,18 +125,23 @@ struct ScrollCapturePanel::Worker {
   /// Reads frames until the region has settled after a scroll tick (see the
   /// kMotionWaitMs block). `before` is the region as it was before the tick;
   /// null on the first cycle. Returns false only when the session is dead or
-  /// nothing could be grabbed at all; `error` describes it.
+  /// nothing could be grabbed at all, or cancellation was requested.
   [[nodiscard]] bool acquireSettledFrame(const QImage &before, QImage &settled,
-                                         QString &error) {
+                                         QString &error,
+                                         const std::atomic<bool> &stop) {
     QElapsedTimer clock;
     clock.start();
     bool moved = before.isNull();
     QImage last;
     int failures = 0;
-    while (true) {
+    while (!stop.load(std::memory_order_acquire)) {
       QImage frame;
       const bool ok = output.grab(frame, error, moved ? kSettleGrabMs
                                                        : kSettleGrabMs / 2);
+      // Cancellation joins this worker on the GUI thread. Do not keep
+      // retrying damage-driven grabs for the whole settling window.
+      if (stop.load(std::memory_order_acquire))
+        return false;
       if (!ok) {
         if (output.sessionStopped())
           return false;
@@ -174,6 +179,7 @@ struct ScrollCapturePanel::Worker {
         return true;
       }
     }
+    return false;
   }
 };
 
@@ -229,10 +235,12 @@ void ScrollCapturePanel::setStatus(const QString &status, bool warning) {
 
 void ScrollCapturePanel::postStalled() {
   // Called from the worker thread when an auto capture stops before the end.
+  const quint64 generation = captureGeneration_;
   QMetaObject::invokeMethod(
       this,
-      [this] {
-        if (phase_ != Phase::Capturing || mode_ != Mode::Auto)
+      [this, generation] {
+        if (released_ || generation != captureGeneration_ ||
+            phase_ != Phase::Capturing || mode_ != Mode::Auto)
           return;
         autoStalled_ = true;
         applyInputRegion(); // the row grew by a pill
@@ -245,10 +253,12 @@ void ScrollCapturePanel::postStatus(const QString &status, bool warning) {
   // Called from the worker thread; hop to the UI thread. A queued update can
   // arrive after Done stopped the worker, and it must not overwrite the
   // finishing/final status.
+  const quint64 generation = captureGeneration_;
   QMetaObject::invokeMethod(
       this,
-      [this, status, warning] {
-        if (phase_ == Phase::Capturing)
+      [this, status, warning, generation] {
+        if (!released_ && generation == captureGeneration_ &&
+            phase_ == Phase::Capturing)
           setStatus(status, warning);
       });
 }
@@ -324,6 +334,7 @@ void ScrollCapturePanel::startCapture(Mode mode, stitch::Axis axis) {
       QRect(QPoint(), worker->output.bufferSize()));
   worker->debugDir = qEnvironmentVariable("OMASNAP_SCROLL_DEBUG_DIR");
   worker_ = std::move(worker);
+  autoStalled_ = false;
   phase_ = Phase::Capturing;
   applyInputRegion();
   // The move puck lives inside the region, so the frame on screen right now
@@ -337,44 +348,79 @@ void ScrollCapturePanel::startCapture(Mode mode, stitch::Axis axis) {
   setKeyboardGrab(false);
   stopRequested_ = false;
   if (mode_ == Mode::Manual) {
-    setStatus(QStringLiteral("Scroll the page · Done stitches it"));
-    // A couple of frames after the repaint above, so the compositor has
-    // presented the puck-less frame before the first grab reads it back.
-    QTimer::singleShot(kChromeSettleMs, this, [this] {
-      if (phase_ != Phase::Capturing)
-        return;
-      workerFuture_ = QtConcurrent::run([this] { captureLoop(); });
-    });
+    startManualCapture();
     return;
   }
-  // Automatic: the injection worker scrolls one acknowledged tick at a time.
+  startInjector(false);
+}
+
+void ScrollCapturePanel::startManualCapture() {
+  setStatus(QStringLiteral("Scroll the page · Done stitches it"));
+  // Allow the compositor to present the puck-less frame before the first
+  // grab, but discard this start if Back or a mode change replaces it.
+  const quint64 generation = captureGeneration_;
+  QTimer::singleShot(kChromeSettleMs, this, [this, generation] {
+    if (released_ || generation != captureGeneration_ ||
+        phase_ != Phase::Capturing || mode_ != Mode::Manual)
+      return;
+    workerFuture_ = QtConcurrent::run([this] { captureLoop(); });
+  });
+}
+
+void ScrollCapturePanel::startInjector(bool continuing) {
   injectorStop_ = std::make_shared<std::atomic<bool>>(false);
   handshake_ = std::make_shared<stitch::CaptureHandshake>();
+  const auto stop = injectorStop_;
+  const auto handshake = handshake_;
   const auto [parkX, parkY] = autoScrollParkPoint();
-  setStatus(QStringLiteral("Auto-scrolling… · keep the pointer still · "
-                           "Done stitches it"));
-  // Spawn after this frame's commit so the input-region hole and the released
-  // keyboard land before the pointer warp.
-  QTimer::singleShot(
-      kChromeSettleMs, this,
-      [this, parkX, parkY] {
-        if (phase_ != Phase::Capturing)
-          return;
-        QString spawnError;
-        if (!spawnScrollInjector(injectorStop_, handshake_, parkX, parkY,
-                                 axis_, monitor_.name, spawnError)) {
-          // Fall back to manual capture on the same region and axis.
-          qInfo().noquote()
-              << QStringLiteral("scroll: injector unavailable (%1)").arg(spawnError);
-          mode_ = Mode::Manual;
-          setStatus(QStringLiteral("Auto-scroll unavailable · scroll "
-                                   "manually · Done stitches"),
-                    true);
-          workerFuture_ = QtConcurrent::run([this] { captureLoop(); });
+  setStatus(QStringLiteral("Starting auto-scroll… · keep the pointer still"));
+  // Let the input hole and released keyboard reach the compositor first.
+  // The token also invalidates a pending timer when Back/Cancel is pressed.
+  QTimer::singleShot(kChromeSettleMs, this,
+                    [this, stop, handshake, parkX, parkY, continuing] {
+    if (released_ || phase_ != Phase::Capturing || injectorStop_ != stop ||
+        stop->load(std::memory_order_acquire))
+      return;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this,
+            [this, watcher, stop, continuing] {
+      const QString error = watcher->result();
+      watcher->deleteLater();
+      // Setup owns only copied values and can outlive this capture. A stale
+      // completion must never start a loop against a replaced Worker.
+      if (released_ || phase_ != Phase::Capturing || injectorStop_ != stop ||
+          stopRequested_)
+        return;
+      if (!error.isEmpty()) {
+        if (continuing) {
+          autoStalled_ = true;
+          applyInputRegion();
+          setStatus(QStringLiteral("Could not start auto-scroll again: %1")
+                        .arg(error), true);
           return;
         }
-        workerFuture_ = QtConcurrent::run([this] { autoCaptureLoop(); });
-      });
+        qInfo().noquote()
+            << QStringLiteral("scroll: injector unavailable (%1)").arg(error);
+        mode_ = Mode::Manual;
+        setStatus(QStringLiteral("Auto-scroll unavailable · scroll "
+                                 "manually · Done stitches"), true);
+        workerFuture_ = QtConcurrent::run([this] { captureLoop(); });
+        return;
+      }
+      setStatus(QStringLiteral("Auto-scrolling… · keep the pointer still · "
+                               "Done stitches it"));
+      workerFuture_ = QtConcurrent::run([this] { autoCaptureLoop(); });
+    });
+    watcher->setFuture(QtConcurrent::run(
+        [starter = injectorStarter_, stop, handshake, parkX, parkY,
+         axis = axis_, output = monitor_.name] {
+      QString error;
+      if (!starter(stop, handshake, parkX, parkY, axis, output, error) &&
+          error.isEmpty())
+        error = QStringLiteral("No scroll injector available");
+      return error;
+    }));
+  });
 }
 
 void ScrollCapturePanel::stopWorker() {
@@ -383,6 +429,9 @@ void ScrollCapturePanel::stopWorker() {
     injectorStop_->store(true, std::memory_order_release);
   if (workerFuture_.isRunning())
     workerFuture_.waitForFinished();
+  // Status/stall notices already queued by the old loop and its deferred
+  // manual start must not attach themselves to the next capture.
+  ++captureGeneration_;
 }
 
 void ScrollCapturePanel::captureLoop() {
@@ -512,7 +561,9 @@ void ScrollCapturePanel::autoCaptureLoop() {
       continue;
     }
     QImage cropped;
-    if (!w.acquireSettledFrame(w.lastCrop, cropped, error)) {
+    if (!w.acquireSettledFrame(w.lastCrop, cropped, error, stopRequested_)) {
+      if (stopRequested_)
+        break;
       // Never acknowledge on a failed grab: the worker holds this cycle and
       // the same stable screen is retried.
       if (w.output.sessionStopped()) {
@@ -577,7 +628,8 @@ void ScrollCapturePanel::autoCaptureLoop() {
                              : w.regionPhysical.width();
       const int fitted = static_cast<int>(
           std::lround(extent * kTargetStepFraction / std::max(perNotch, 1.0)));
-      w.notchesPerTick = std::clamp(fitted, 1, kMaxNotchesPerTick);
+      w.notchesPerTick = std::clamp(fitted, 1, stitch::kMaxNotchesPerTick);
+      w.autoSession.setNotchesPerTick(w.notchesPerTick);
       w.notchesFitted = true;
       qInfo().noquote() << QStringLiteral("auto: %1 px per notch, region %2 px, "
                                           "%3 notches per tick from here")
@@ -679,16 +731,47 @@ void ScrollCapturePanel::finishCapture() {
   setStatus(QStringLiteral("Stitching…"));
   stopWorker();
   Worker &w = *worker_;
-  QString error;
+  const bool autoMode = mode_ == Mode::Auto;
   const bool started =
-      mode_ == Mode::Auto ? w.autoSession.started() : w.session.started();
+      autoMode ? w.autoSession.started() : w.session.started();
   if (!started) {
     cancel();
     return;
   }
-  QImage assembled = mode_ == Mode::Auto ? w.autoSession.finish(error)
-                                        : w.session.finish(error);
-  if (assembled.isNull()) {
+  // Assembling a tall page allocates and copies the whole image, so it runs on
+  // the worker future that stopWorker(), cancel() and release() wait for.
+  const quint64 generation = captureGeneration_;
+  workerFuture_ = QtConcurrent::run([this, &w, autoMode, generation] {
+    QString error;
+    QImage assembled =
+        autoMode ? w.autoSession.finish(error) : w.session.finish(error);
+    QImage result;
+    if (!assembled.isNull())
+      result = assembled.convertToFormat(QImage::Format_ARGB32);
+    if (!result.isNull() && !w.debugDir.isEmpty()) {
+      result.save(w.debugDir + QStringLiteral("/scroll-stitched.png"), "PNG");
+      if (!w.firstCrop.isNull())
+        w.firstCrop.save(w.debugDir + QStringLiteral("/scroll-first-frame.png"), "PNG");
+      if (!w.lastCrop.isNull())
+        w.lastCrop.save(w.debugDir + QStringLiteral("/scroll-last-frame.png"), "PNG");
+    }
+    // Queued even from the UI thread: stopWorker() can run this job inline,
+    // and finishing inside that wait would wait on itself.
+    QMetaObject::invokeMethod(
+        this,
+        [this, result, error, generation] {
+          if (!released_ && generation == captureGeneration_ &&
+              phase_ == Phase::Finishing)
+            finishStitched(result, error);
+        },
+        Qt::QueuedConnection);
+  });
+}
+
+void ScrollCapturePanel::finishStitched(const QImage &result,
+                                        const QString &error) {
+  Worker &w = *worker_;
+  if (result.isNull()) {
     phase_ = Phase::Capturing;
     setStatus(QStringLiteral("Stitch failed: %1").arg(error), true);
     // The worker's state is intact; restart the (manual) loop so the user can
@@ -705,14 +788,6 @@ void ScrollCapturePanel::finishCapture() {
         << QStringLiteral("scroll: capture may contain %1 repeated or missing "
                           "section(s)")
                .arg(w.autoSession.unverifiedSeams());
-  const QImage result = assembled.convertToFormat(QImage::Format_ARGB32);
-  if (!w.debugDir.isEmpty()) {
-    result.save(w.debugDir + QStringLiteral("/scroll-stitched.png"), "PNG");
-    if (!w.firstCrop.isNull())
-      w.firstCrop.save(w.debugDir + QStringLiteral("/scroll-first-frame.png"), "PNG");
-    if (!w.lastCrop.isNull())
-      w.lastCrop.save(w.debugDir + QStringLiteral("/scroll-last-frame.png"), "PNG");
-  }
   const int kept = mode_ == Mode::Auto ? w.autoSession.keptFrames()
                                        : w.session.keptFrames();
   qInfo().noquote() << QStringLiteral("scroll: stitched %1 frames into %2x%3")
@@ -760,8 +835,10 @@ void ScrollCapturePanel::continueCapture() {
   // inside the frame.
   if (phase_ != Phase::Capturing || !worker_ || mode_ != Mode::Auto)
     return;
+  stopWorker();
   autoStalled_ = false;
   stopRequested_ = false;
+  applyInputRegion();
   // Pressing Continue means the pointer was on our chrome, which is where we
   // hold the keyboard, and Hyprland pins pointer focus to a layer that holds
   // it, so the injected wheel would land on us instead of the page. Let it go
@@ -769,22 +846,7 @@ void ScrollCapturePanel::continueCapture() {
   setKeyboardGrab(false);
   worker_->autoSession.resumeFromEnd(); // a stop looks just like an end
   worker_->lastCycle = 0; // a new handshake counts from one again
-  injectorStop_ = std::make_shared<std::atomic<bool>>(false);
-  handshake_ = std::make_shared<stitch::CaptureHandshake>();
-  const auto [parkX, parkY] = autoScrollParkPoint();
-  setStatus(QStringLiteral("Auto-scrolling… · keep the pointer still · "
-                           "Done stitches it"));
-  update();
-  QString spawnError;
-  if (!spawnScrollInjector(injectorStop_, handshake_, parkX, parkY, axis_,
-                           monitor_.name, spawnError)) {
-    autoStalled_ = true;
-    setStatus(QStringLiteral("Could not start auto-scroll again: %1")
-                  .arg(spawnError),
-              true);
-    return;
-  }
-  workerFuture_ = QtConcurrent::run([this] { autoCaptureLoop(); });
+  startInjector(true);
 }
 
 void ScrollCapturePanel::returnToModeChoice() {
@@ -792,6 +854,7 @@ void ScrollCapturePanel::returnToModeChoice() {
   if (phase_ != Phase::Capturing)
     return;
   stopWorker();
+  autoStalled_ = false;
   worker_.reset();
   injectorStop_.reset();
   handshake_.reset();
@@ -1142,6 +1205,11 @@ void ScrollCapturePanel::mousePressEvent(QMouseEvent *event) {
     else if (cancelButtonRect().contains(point))
       cancel();
     return; // clicks elsewhere in the chrome do nothing
+  }
+  if (phase_ == Phase::Finishing) {
+    if (cancelButtonRect().contains(event->position().toPoint()))
+      cancel();
+    return;
   }
   if (phase_ == Phase::Selected) {
     const QPoint point = event->position().toPoint();

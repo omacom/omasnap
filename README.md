@@ -1,6 +1,6 @@
 # Omasnap
 
-See the [changelog](CHANGELOG.md) for release highlights and unreleased changes.
+See the [releases](https://github.com/omacom/omasnap/releases) for what changed in each version.
 
 A native Wayland screenshot and annotation overlay designed for Omarchy and Hyprland.
 It captures the focused monitor before mapping an exclusive layer-shell surface, so the
@@ -9,7 +9,7 @@ resizable vector layers and preserves the monitor's native pixels on scaled disp
 
 Select a capture and it copies straight to the clipboard, with a floating preview for
 copying again, dragging into another app, or opening the editor on demand.
-The preview fades after 10 seconds of idle time. Hovering and unfinished actions
+The preview fades after 7 seconds of idle time. Hovering and unfinished actions
 pause its countdown. The pin button, `Ctrl+P`, `T` while hovered, or dragging the
 preview keeps it on screen.
 
@@ -20,10 +20,10 @@ preview keeps it on screen.
 - Smart selection by default: drag a freeform region, click a window to crop
   it, or click open monitor space for the full monitor. Explicit region,
   window, fullscreen, and scrolling-region modes remain available.
-- Fresh captures copy immediately and show a floating preview for 10 seconds
+- Fresh captures save, copy to the clipboard, and show a floating preview for 7 seconds
   without taking keyboard focus. Hover for Pin, Edit, Copy, file drag, and Close
   controls. Use the pin button, `Ctrl+P`, `T` while hovered, or drag the preview to
-  keep it on screen.
+  keep it on screen. Edit opens on the preview's current monitor.
 - A pointer-side readout that turns any drag into a ruler: the pointer position
   while the crosshair is idle, then the frame size in native export pixels while a
   region, a hovered window, or a crop handle is being sized. Crosshair guides
@@ -63,8 +63,14 @@ preview keeps it on screen.
   and drag handles for precise placement. They return on release or cancellation.
 - A subtle dotted image boundary stays visible with every tool. Select mode
   brightens it and shows crop handles when no annotation is selected.
-- Cut tool: drag across a band of the image to remove it and collapse the gap, with a
-  live preview and dashed seam marker while dragging; annotations shift to follow.
+- Drag the Cut tool across a band of the image to remove it and close the gap.
+  The preview marks the seam with a dashed line. Annotations inside the band
+  disappear and layers past the cut move with the image. Cuts through a
+  pixelated redaction keep the surviving mosaic tiles in place. Text and
+  numbered markers go with their anchor points. One undo restores the image
+  and its layers.
+  Hold **Ctrl** (or **Ctrl+X**) to insert a transparent band instead. The toolbar
+  icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.
 - Pin a finished capture as a bottom-right floating compositor window, launched
@@ -81,9 +87,10 @@ preview keeps it on screen.
 - Verified PNG clipboard output through `wl-copy`/`wl-paste`, plus timestamped files
   under `~/Pictures/Screenshots` by default.
 - Open an image already on the clipboard directly in the annotation editor.
-- A recents shelf: the select overlay stacks small cards of the last five captures
-  along the right edge; hover to fan them out, click one to reopen it in the editor
-  with its layers still editable instead of taking a new screenshot.
+- An opt-in recents shelf: press `Space` in the select overlay to stack small cards
+  of the last five captures along the right edge; hover to fan them out, click one
+  to reopen it in the editor with its layers still editable instead of taking a new
+  screenshot. The shelf stays on until `Space` hides it again.
 - Correct native-pixel export on fractional or integer-scaled monitors.
 - Pins, editor controls, tooltips, and selection outlines follow the current
   Omarchy theme, including live theme changes. Screenshot pixels, annotation
@@ -110,17 +117,7 @@ Runtime commands used by the application:
 
 ## Install on Omarchy
 
-Clone the repository and run the Omarchy installer:
-
-```bash
-git clone https://github.com/tobi/omasnap.git
-cd omasnap
-./install-omarchy
-```
-
-The installer uses Omarchy's package helper for missing dependencies, builds in
-`~/.cache/omasnap`, and installs under `~/.local`. It does not modify
-Hyprland configuration.
+Omarchy installs Omasnap as a package, built by `pkgbuilds/omasnap` in [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) from each release. Installing it does not modify Hyprland configuration.
 
 Pinned-window placement uses the Lua dispatcher on Omarchy’s Hyprland.
 
@@ -141,9 +138,15 @@ hl.layer_rule({
   match = { namespace = "^omasnap$" },
   no_anim = true,
   animation = "none",
-  no_screen_share = true,
 })
 ```
+
+Do not add `no_screen_share = true` to the Omasnap layer rule. Hyprland
+replaces an excluded layer's entire rectangle with black in captures, including
+transparent areas. Because the scrolling overlay covers the monitor, that rule
+blacks out the live region and prevents stitching. If you used an earlier version
+of these instructions, remove that property and reload Hyprland before capturing
+again. Ordinary captures already grab the screen before the overlay appears.
 
 Each of these keys toggles: the first press opens the overlay, the next press dismisses it.
 
@@ -159,48 +162,9 @@ hyprctl binds -j | jq -c \
 `omarchy plugin add` is intentionally not used. Omarchy plugins are Quickshell QML
 extensions; they do not install native executables or system packages.
 
-Set `OMASNAP_PREFIX` before running `install-omarchy` to use a prefix other than
-`~/.local`.
+### Building by hand
 
-### Manual Arch Linux build
-
-Install the complete build/runtime dependency set:
-
-```bash
-sudo pacman -S --needed \
-  base-devel cmake ninja pkgconf qt6-base layer-shell-qt \
-  wayland wayland-protocols hyprland wl-clipboard xdg-utils \
-  tesseract tesseract-data-eng
-```
-
-Build and install:
-
-```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build build --parallel
-cmake --install build
-```
-
-The install step places:
-
-- `~/.local/bin/omasnap`
-- `~/.local/share/applications/omasnap.desktop`
-- `~/.local/share/licenses/omasnap/Neucha-OFL.txt`
-- `~/.local/share/licenses/omasnap/JetBrainsMono-OFL.txt`
-- `~/.local/share/licenses/omasnap/Inter-OFL.txt`
-- `~/.local/share/licenses/omasnap/Lucide-ISC.txt`
-
-Launch Omasnap from the application launcher by searching for its name, or use
-the screenshot keybindings above.
-
-Ensure `~/.local/bin` is on `PATH`, then verify the installed CLI:
-
-```bash
-omasnap --version
-omasnap --help
-```
+The dependencies are the `depends` and `makedepends` in that PKGBUILD. `bin/build` builds into `build/`, so `build/omasnap` runs without installing, and `cmake --install build --prefix ~/.local` installs the binary, desktop entry, icon and font licenses under `~/.local`.
 
 ## CLI capture modes
 
@@ -242,8 +206,8 @@ omasnap fullscreen
 omasnap smart
 ```
 
-These options choose what is initially selected. Completing a selection copies it
-and shows a preview that fades after 10 seconds of idle time unless kept. Existing
+These options choose what is initially selected. Completing a selection saves it, copies it,
+and shows a preview that fades after 7 seconds of idle time unless kept. Existing
 previews and pins are ordinary compositor windows and remain visible in later
 screen captures; close or move them aside when they cover the next capture area.
 
@@ -252,10 +216,23 @@ You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
 the annotator open after the capture. Press either key again to turn it off.
 The editor then controls whether the result is copied, saved, or both.
 
+Fresh captures automatically save as well as copying to the clipboard and
+showing a preview. Set `[output] autosave = false` to opt out. Preview expiry leaves the saved PNG intact. Explicit
+`--copy` remains copy-only; annotation before output still waits for your chosen
+Copy or Save action.
+
 Quick output skips the preview as well as the annotation editor. Add `--copy` to copy
 only, `--save` to save only, or both flags to copy and save. Region and window captures output after selection;
 fullscreen captures output immediately. Quick output cannot be combined with `--file`,
 `--clipboard`, or `--pin`.
+
+Add `--notify` to announce every saved capture in a notification instead of a preview,
+like Omarchy's saved screen recordings: the capture's thumbnail and size, with **Open**
+to view the saved PNG and **Edit** to annotate it, worded in Omarchy's language through
+`omarchy-i18n`. Omarchy passes it once its `omarchy-notification-send` takes `--action`
+buttons. Pins and editors opened from that
+capture keep the option. Copy-only captures still show their preview, since there is
+no file to open.
 
 ### One instance, toggled by the same hotkey
 
@@ -296,6 +273,18 @@ omasnap ~/Pictures/Screenshots/screenshot-2026-08-11_10-00-00.png
 omasnap --file /path/to/capture.png
 ```
 
+New PNG exports retain their logical display size, so reopening a 2× capture
+from Omaroll or a file browser keeps its original size in the annotator while
+preserving every native pixel. This also covers cropped, framed, and scrolling
+captures. Images without this metadata use their pixel dimensions; print DPI
+alone is not treated as a screenshot's display scale.
+
+Omasnap is also listed under Open With for images in a file manager, such as
+Folio, without becoming the default image viewer. After a manual install into
+`~/.local`, run `update-desktop-database ~/.local/share/applications` once so
+the list picks it up (it comes with `desktop-file-utils`, which GTK already
+pulls in); a packaged install does this on its own.
+
 To open the image currently on the Wayland clipboard:
 
 ```bash
@@ -303,7 +292,8 @@ omasnap --clipboard
 ```
 
 The clipboard must offer readable image data. Text-only clipboard contents return an
-error instead of opening an empty editor.
+error instead of opening an empty editor. Reading an image format stops as soon as it
+passes 256 MiB, and the next offered format is tried; the image is refused if none fits.
 
 File URLs are accepted too. A saved capture notification's "Click to edit" action launches
 `omasnap` on the finished screenshot, so it can be reopened and re-annotated. The action is
@@ -314,13 +304,17 @@ words after a trailing `--exec`, which the shell runs directly without shell par
 
 Every completed capture keeps its working document, source plus operation log,
 on a shelf of the five most recent under
-`~/.local/state/omasnap/recent/` (`OMASNAP_RECENT_DIR` overrides). The select
-overlay shows them as a small stack of cards on the right; hovering fans them out
-and clicking one reopens that capture in the editor, undo history intact, in place
-of a new screenshot. No annotation, Copy, Save, or pin action is required: the
+`~/.local/state/omasnap/recent/` (`OMASNAP_RECENT_DIR` overrides). The shelf is
+hidden by default: press `Space` in the select overlay to show them as a small
+stack of cards on the right; hovering fans them out and clicking one reopens that
+capture in the editor, undo history intact, in place of a new screenshot. Later
+captures keep the shelf shown until `Space` hides it again. No annotation, Copy, Save, or pin action is required: the
 shot remains available after its floating preview expires or closes. Dismissing
 the editor with `Esc` also remembers its current edits. Editing the same shot
 updates its existing entry; cancelling before selecting a capture adds nothing.
+If retaining a recent fails after Copy or Save, the worker keeps the existing
+recovery document and attempts to update it with the final source and history.
+The output still completes immediately. Persistence errors are logged.
 
 ### Theme
 
@@ -355,6 +349,9 @@ window = floating
 backdrop = opaque
 
 [output]
+# Save fresh captures while still copying and showing the timed preview.
+# Default: true. Set false to opt out.
+autosave = true
 # Where saved screenshots go. Default: ~/Pictures/Screenshots
 directory = ~/Pictures/Captures
 # Filename pattern, without extension (.png is appended).
@@ -426,10 +423,11 @@ cannot be combined with an image file, `--clipboard`, or `--pin`.
 
 ## Controls
 
-The capture picker and fullscreen annotator show a readable shortcuts card in
-the lower left. Press `?` or click its **Shortcuts** header to collapse or expand
-it. The card scrolls on shorter screens; `?` still types normally in a text
-annotation. The windowed editor keeps its guide above the toolbar.
+Press `?` in the capture picker or fullscreen annotator for a readable shortcuts
+card in the lower left. It is off by default; once opened it stays open for later
+captures until `?` or a click on its **Shortcuts** header closes it. The card scrolls on shorter screens; `?` still types normally in a text
+annotation. The windowed editor shares this choice and shows its guide above
+the toolbar, giving that space back to the capture when hidden.
 
 ### Capture selection
 
@@ -450,12 +448,14 @@ controls to return focus from the live page.
 |---|---|
 | Click | In smart mode, capture the window under the pointer, or the full monitor outside any window |
 | Drag | Select a region, with its native pixel size shown at the pointer |
+| `Tab` / `Shift+Tab` | Cycle the region's shape: free (default), square, 3:4, 16:9; works mid-drag |
 | `S` | Toggle scrolling-region mode |
 | `E` / `A` | Toggle annotation after capture; the capture guide shows on/off, and the choice also applies to scrolling captures |
 | `R` | Restore the last drawn region, including from a previous Omasnap launch in this login session (same monitor and overlay size) |
 | `SUPER + Arrow` | Move among windows in window mode |
 | `Enter` | Capture the highlighted window |
 | `Ctrl+A` | Select the full focused monitor |
+| `Space` | Show or hide the recent captures (hidden by default); the choice is remembered |
 | Hover the right-edge stack | Fan out the five most recent captures; click one to reopen it |
 | `Esc` | Dismiss; cancel a selection drag if one is in progress |
 
@@ -480,7 +480,7 @@ region after changing the display layout.
 | `R` | Rectangle; hover the shape button for rectangle, ellipse, and fill controls; `Alt`+wheel rounds corners |
 | `E` | Ellipse; shares the shape submenu and filled/hollow toggle |
 | `D` | Redact; press again to toggle randomized pixelation or solid redaction |
-| `X` | Cut out a band; drag to preview the crossed-out strip, then release to remove and collapse it |
+| `X` | Cut out a band; drag to preview the crossed-out strip, then release to remove and collapse it. **Ctrl** (with Cut armed, or **Ctrl+X**) inserts a band instead; the cut icon becomes a split-plus |
 | `T` | Text on a cream readability pill, with Neucha as the default. Click for a one-line label, or drag a box to give it room for several lines: Enter moves to the next line while there is room and commits on the last one; `Shift+Enter` always adds a line; `Esc` commits the text and dismisses the annotator; long text wraps at the current canvas edge by default, while moving it or dragging its width handle beyond that edge expands the canvas; clicking away keeps the text; press T again to toggle the pill |
 | `Shift+T` | Cycle the next or selected text through Neucha, JetBrains Mono, and Inter Display |
 | `O` | Recognize and copy all text in the current image |
@@ -503,14 +503,22 @@ region after changing the display layout.
 | `Ctrl+Shift+Z`, `Ctrl+Y` | Redo |
 | `Ctrl+C` | Copy PNG only |
 | `Ctrl+S` | Save PNG only |
+| `Ctrl+Shift+S` | Save As: choose a PNG destination (`.png` is added when omitted; other formats are rejected) |
 | `Enter` | Copy and save (with a text layer selected: edit it) |
 | `Ctrl+P` / `P` | Keep the capture pinned on screen and close the editor |
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
 
+Save As opens a centered file chooser. Saving from the editor with Save, Save As,
+or Copy + Save closes it and shows an unpinned preview in the lower-right stack,
+replacing an originating preview or pin. The preview has the usual 7-second idle
+timeout; its folder and Copy path buttons refer to the exact PNG you saved.
+Cancel or a failed save keeps the editor open. Recent captures retain the editable
+layers and undo history.
+
 ### Capture previews and pins
 
-Normal captures show a preview that fades after 10 seconds of idle time, replacing
+Normal captures show a preview that fades after 7 seconds of idle time, replacing
 the completion notification. Hovering the stack and in-progress
 actions pause the countdown; it resumes when the preview is idle again. Clicking,
 scrolling, copying, or editing does not pin the preview. The pin button,
@@ -519,7 +527,7 @@ Dragging the preview also pins it, even if the drag only reorders the stack.
 `T` remains the Text shortcut in the editor. Kept shots show a
 pin icon in the active window-border color, even when the other controls are
 hidden. Unpinning starts a fresh
-10-second countdown.
+7-second countdown.
 New captures always go in front of the existing stack, including kept shots.
 Opening Edit leaves the preview's expiry policy unchanged; pin it first to keep
 the preview available throughout annotation.
@@ -541,6 +549,9 @@ monitor origins, scaling and rotation, respecting bars on any edge and leaving
 a 14-pixel gap inside the usable area. It reserves each new target while the
 compositor animates it. If no on-screen slot fits, automatic packing leaves the window
 where the compositor placed it.
+
+Captures use fast lossless PNG encoding. The corner card loads a separate small
+display image; the clipboard, saved files, and editor retain every original pixel.
 
 The preview is 200 logical pixels wide with the display's aspect ratio (height
 clamped to 50–400 pixels). It fills that frame with a top-anchored cover crop;
@@ -617,8 +628,16 @@ original source frame.
 ## Development and verification
 
 ```bash
-make check
+bin/test
 ```
+
+`bin/test` builds and runs ctest offscreen: the smoke suite (`omasnap_tests`) and, when `run-clang-tidy` is installed, the clang-tidy checks in `.clang-tidy` (`omasnap_lint`), which fail on any finding. Pass ctest arguments through, as in `bin/test -R omasnap_tests`.
+
+Smoke screenshots, fixtures, and saved captures go in `build/smoke-output/`,
+including when the executable is launched directly from the repository root.
+For a custom build directory, output lives in `smoke-output/` beside the executable.
+Use `--output-dir <directory>` to choose another artifact directory; positional
+paths and unknown flags are rejected.
 
 The smoke executable exercises smart/region/window/fullscreen startup modes, capture selection,
 working-document persistence (source plus op-log JSON), annotation tools, undo/redo
@@ -639,9 +658,7 @@ The trace also breaks native capture into Wayland registry, buffer allocation, f
 and pixel handoff stages, and marks output readiness separately from subsequent
 recent-history persistence. It is completely silent by default.
 
-`.github/workflows/build-linux.yml` runs the same `make check` build, interaction smoke,
-and available static-analysis checks in an Arch Linux container, stages the CMake installation, and uploads a versioned Linux
-artifact. A `v*` tag also attaches that artifact to the corresponding GitHub release.
+`.github/workflows/test.yml` runs `bin/build` and `bin/test` in an Arch Linux container on every push and pull request, with the dependencies read from omarchy-pkgs' PKGBUILD. A `v*` tag runs `.github/workflows/release.yml`, which attaches a staged Linux build to the GitHub release.
 
 ## Acknowledgements
 
