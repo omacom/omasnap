@@ -1,6 +1,7 @@
 /** @fileoverview Fast, bounded PNG encoding for ordinary 8-bit captures. */
 #include "png.hpp"
 
+#include <QBuffer>
 #include <QByteArray>
 #include <QChar>
 #include <QColorSpace>
@@ -25,6 +26,89 @@
 
 namespace {
 constexpr QLatin1StringView kLogicalSizeKey("Omasnap logical size");
+constexpr qsizetype kMinIccProfileBytes = 132; // 128-byte header + 4-byte tag count
+
+bool hasConsistentIccLength(const QByteArray &icc) {
+  if (icc.size() < kMinIccProfileBytes)
+    return false;
+  return qFromBigEndian<quint32>(icc.constData()) ==
+         static_cast<quint64>(icc.size());
+}
+
+QImage withColorSpace(const QImage &image, const QColorSpace &colorSpace) {
+  QImage copy = image;
+  // QImage::setColorSpace treats equal transforms as a no-op even when the
+  // replacement carries different raw ICC profile bytes.
+  copy.setColorSpace(QColorSpace());
+  if (colorSpace.isValid())
+    copy.setColorSpace(colorSpace);
+  return copy;
+}
+
+bool pngAcceptsColorSpace(const QImage &probe) {
+  QByteArray encoded;
+  QBuffer buffer(&encoded);
+  if (!buffer.open(QIODevice::WriteOnly))
+    return false;
+  QImageWriter writer(&buffer, "PNG");
+  writer.setCompression(11);
+  return writer.write(probe);
+}
+
+QImage preparePngColorSpace(const QImage &image) {
+  const QColorSpace original = image.colorSpace();
+  const QByteArray icc = original.iccProfile();
+  if (icc.isEmpty())
+    return image;
+
+  const QImage probe = image.copy(0, 0, 1, 1);
+  if (probe.isNull())
+    return image;
+  if (hasConsistentIccLength(icc) && pngAcceptsColorSpace(probe))
+    return image;
+
+  // Qt can retain ICC bytes even when it cannot interpret the color space.
+  if (!original.isValid())
+    return withColorSpace(image, QColorSpace());
+
+  // Bounded trim: some JPEGs carry trailing bytes past the ICC header's
+  // declared length, which Qt retains verbatim and libpng rejects in iCCP.
+  if (icc.size() >= kMinIccProfileBytes) {
+    const quint32 declared = qFromBigEndian<quint32>(icc.constData());
+    if (declared >= static_cast<quint32>(kMinIccProfileBytes) &&
+        static_cast<quint64>(declared) < static_cast<quint64>(icc.size())) {
+      const QColorSpace trimmed = QColorSpace::fromIccProfile(
+          icc.left(static_cast<qsizetype>(declared)));
+      if (trimmed.isValid() && trimmed == original &&
+          hasConsistentIccLength(trimmed.iccProfile()) &&
+          pngAcceptsColorSpace(withColorSpace(probe, trimmed))) {
+        return withColorSpace(image, trimmed);
+      }
+    }
+  }
+
+  // Fallback: ask Qt to re-encode the same parsed color space as a clean ICC
+  // profile (e.g. when the declared length is not 4-byte aligned or libpng
+  // rejects the original raw profile).
+  QColorSpace regenerated = original;
+  regenerated.setDescription(original.description());
+  QByteArray regeneratedIcc = regenerated.iccProfile();
+  if (regeneratedIcc == icc) {
+    regenerated.setDescription(original.description() + QLatin1Char(' '));
+    regenerated.setDescription(original.description());
+    regeneratedIcc = regenerated.iccProfile();
+  }
+  if (regenerated.isValid() && regenerated == original &&
+      !regeneratedIcc.isEmpty() && regeneratedIcc != icc &&
+      hasConsistentIccLength(regeneratedIcc) &&
+      pngAcceptsColorSpace(withColorSpace(probe, regenerated))) {
+    return withColorSpace(image, regenerated);
+  }
+
+  // Last resort: drop only the unwritable profile rather than failing save or
+  // altering pixels.
+  return withColorSpace(image, QColorSpace());
+}
 
 QString logicalSizeText(const QSize &size) {
   return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
@@ -101,7 +185,7 @@ bool writePng(const QImage &image, QIODevice &device) {
       !image.offset().isNull()) {
     QImageWriter writer(&device, "PNG");
     writer.setCompression(11); // Qt's 0..100 scale maps this to zlib level 1.
-    return writer.write(image);
+    return writer.write(preparePngColorSpace(image));
   }
 
   const QImage::Format targetFormat =
