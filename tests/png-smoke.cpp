@@ -262,126 +262,68 @@ bool runPngLogicalSizeBoundsSmoke(QString &error) {
     return false;
   }
 
-  // Fresh captures use a consistent 72 DPI baseline across all display scales
-  // (2835 px/m at 1x, 5669 px/m at 2x) so identical logical regions export at
-  // the same physical print size.
-  const auto encodeAndReload = [](const QImage &src, QImage &out) {
+  const auto checkDensity = [&](const CaptureData &input,
+                                const QVector<Annotation> &annotations,
+                                int expected, const QString &name) {
+    const QImage rendered = renderCapture(
+        input, QRectF(QPointF(), input.previewSize), annotations,
+        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
     QByteArray encoded;
     QBuffer buffer(&encoded);
     buffer.open(QIODevice::WriteOnly);
-    if (!writePng(src, buffer))
+    if (!writePng(rendered, buffer)) {
+      error = QStringLiteral("Could not encode %1").arg(name);
       return false;
-    out = QImage::fromData(encoded, "PNG");
-    return !out.isNull();
+    }
+    const QImage decoded = QImage::fromData(encoded, "PNG");
+    if (decoded.isNull() || decoded.dotsPerMeterX() != expected ||
+        decoded.dotsPerMeterY() != expected) {
+      error = QStringLiteral("%1 density was %2x%3 px/m, expected %4")
+                  .arg(name).arg(decoded.dotsPerMeterX())
+                  .arg(decoded.dotsPerMeterY()).arg(expected);
+      return false;
+    }
+    return true;
   };
-  {
-    constexpr int k72Dpi = 2835;  // round(72 / 0.0254)
-    constexpr int k144Dpi = 5669; // round(144 / 0.0254)
 
-    CaptureData fresh1x;
-    fresh1x.previewSize = QSize(720, 480);
-    fresh1x.monitor.scale = 1.0;
-    fresh1x.monitor.geometry = QRect(QPoint(0, 0), fresh1x.previewSize);
-    fresh1x.monitor.pixelSize = QSize(720, 480);
-    fresh1x.source = QImage(720, 480, QImage::Format_ARGB32_Premultiplied);
-    fresh1x.source.fill(Qt::white);
-    QImage reloaded1x;
-    const QImage rendered1x = renderCapture(
-        fresh1x, QRectF(QPointF(), fresh1x.previewSize), {},
-        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
-    if (!encodeAndReload(rendered1x, reloaded1x) ||
-        reloaded1x.dotsPerMeterX() != k72Dpi ||
-        reloaded1x.dotsPerMeterY() != k72Dpi) {
-      error = QStringLiteral("Fresh 1x capture had unexpected density: %1x%2")
-                  .arg(reloaded1x.dotsPerMeterX())
-                  .arg(reloaded1x.dotsPerMeterY());
+  // Fresh captures use a consistent 72 DPI baseline across all display scales
+  // (2835 px/m at 1x, 5669 px/m at 2x) so identical logical regions export at
+  // the same physical print size.
+  for (const int scale : {1, 2}) {
+    CaptureData fresh;
+    fresh.previewSize = QSize(720, 480);
+    fresh.monitor.scale = scale;
+    fresh.monitor.geometry = QRect(QPoint(), fresh.previewSize);
+    fresh.monitor.pixelSize = fresh.previewSize * scale;
+    fresh.source = QImage(fresh.monitor.pixelSize, QImage::Format_ARGB32_Premultiplied);
+    fresh.source.fill(Qt::white);
+    if (!checkDensity(fresh, {}, scale == 1 ? 2835 : 5669,
+                      QStringLiteral("Fresh %1x capture").arg(scale)))
       return false;
-    }
-
-    CaptureData fresh2x;
-    fresh2x.previewSize = QSize(720, 480);
-    fresh2x.monitor.scale = 2.0;
-    fresh2x.monitor.geometry = QRect(QPointF(0, 0).toPoint(), fresh2x.previewSize);
-    fresh2x.monitor.pixelSize = QSize(1440, 960);
-    fresh2x.source = QImage(1440, 960, QImage::Format_ARGB32_Premultiplied);
-    fresh2x.source.fill(Qt::white);
-    QImage reloaded2x;
-    const QImage rendered2x = renderCapture(
-        fresh2x, QRectF(QPointF(), fresh2x.previewSize), {},
-        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
-    if (!encodeAndReload(rendered2x, reloaded2x) ||
-        reloaded2x.dotsPerMeterX() != k144Dpi ||
-        reloaded2x.dotsPerMeterY() != k144Dpi) {
-      error = QStringLiteral("Fresh 2x capture had unexpected density: %1x%2")
-                  .arg(reloaded2x.dotsPerMeterX())
-                  .arg(reloaded2x.dotsPerMeterY());
-      return false;
-    }
   }
 
   // Opening a 300 DPI PNG without an Omasnap logical size tag and saving it
   // back out (both unedited and edited, including canvas-growing annotations)
   // must preserve its original print DPI.
-  {
-    constexpr int k300Dpi = 11811; // 300 / 0.0254
-    QImage printPng(64, 48, QImage::Format_ARGB32);
-    printPng.fill(Qt::white);
-    printPng.setDotsPerMeterX(k300Dpi);
-    printPng.setDotsPerMeterY(k300Dpi);
-    CaptureData printCapture;
-    describeFileCapture(printCapture, printPng, {});
+  constexpr int k300Dpi = 11811; // 300 / 0.0254
+  QImage printPng(64, 48, QImage::Format_ARGB32);
+  printPng.fill(Qt::white);
+  printPng.setDotsPerMeterX(k300Dpi);
+  printPng.setDotsPerMeterY(k300Dpi);
+  CaptureData printCapture;
+  describeFileCapture(printCapture, printPng, {});
 
-    QImage reloadedUnedited;
-    const QImage unedited = renderCapture(
-        printCapture, QRectF(QPointF(), printCapture.previewSize), {},
-        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
-    if (!encodeAndReload(unedited, reloadedUnedited) ||
-        reloadedUnedited.dotsPerMeterX() != k300Dpi ||
-        reloadedUnedited.dotsPerMeterY() != k300Dpi) {
-      error = QStringLiteral("Unedited 300 DPI PNG lost its print density: %1x%2")
-                  .arg(reloadedUnedited.dotsPerMeterX())
-                  .arg(reloadedUnedited.dotsPerMeterY());
-      return false;
-    }
-
-    Annotation inside;
-    inside.kind = Annotation::Kind::Rectangle;
-    inside.start = QPointF(8, 8);
-    inside.end = QPointF(40, 32);
-    inside.color = Qt::red;
-    inside.size = 2.0;
-    QImage reloadedEdited;
-    const QImage edited = renderCapture(
-        printCapture, QRectF(QPointF(), printCapture.previewSize), {inside},
-        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
-    if (!encodeAndReload(edited, reloadedEdited) ||
-        reloadedEdited.dotsPerMeterX() != k300Dpi ||
-        reloadedEdited.dotsPerMeterY() != k300Dpi) {
-      error = QStringLiteral("Edited 300 DPI PNG lost its print density: %1x%2")
-                  .arg(reloadedEdited.dotsPerMeterX())
-                  .arg(reloadedEdited.dotsPerMeterY());
-      return false;
-    }
-
-    Annotation outside;
-    outside.kind = Annotation::Kind::Rectangle;
-    outside.start = QPointF(-10, -10);
-    outside.end = QPointF(74, 58);
-    outside.color = Qt::blue;
-    outside.size = 2.0;
-    QImage reloadedGrown;
-    const QImage grown = renderCapture(
-        printCapture, QRectF(QPointF(), printCapture.previewSize), {outside},
-        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
-    if (!encodeAndReload(grown, reloadedGrown) ||
-        reloadedGrown.dotsPerMeterX() != k300Dpi ||
-        reloadedGrown.dotsPerMeterY() != k300Dpi) {
-      error = QStringLiteral("Canvas-grown 300 DPI PNG lost its print density: %1x%2")
-                  .arg(reloadedGrown.dotsPerMeterX())
-                  .arg(reloadedGrown.dotsPerMeterY());
-      return false;
-    }
-  }
-
-  return true;
+  Annotation inside;
+  inside.kind = Annotation::Kind::Rectangle;
+  inside.start = QPointF(8, 8);
+  inside.end = QPointF(40, 32);
+  inside.color = Qt::red;
+  inside.size = 2.0;
+  Annotation outside = inside;
+  outside.start = QPointF(-10, -10);
+  outside.end = QPointF(74, 58);
+  outside.color = Qt::blue;
+  return checkDensity(printCapture, {}, k300Dpi, QStringLiteral("Unedited import")) &&
+         checkDensity(printCapture, {inside}, k300Dpi, QStringLiteral("Edited import")) &&
+         checkDensity(printCapture, {outside}, k300Dpi, QStringLiteral("Canvas-grown import"));
 }
