@@ -12,14 +12,24 @@
 #include <QVector>
 #include <QTransform>
 
-/// The frame a pin fills: the display's aspect at a fixed width, clamped
-/// so a tall pivot or an ultrawide still yields a pin rather than a line;
-/// 16:9 when the display cannot be asked.
-[[nodiscard]] QSize pinFrameSize(const QSize &screenSize);
+inline constexpr int kDefaultPinWidth = 200;
+inline constexpr int kMinPinWidth = 150;
+inline constexpr int kMaxPinWidth = 800;
 
-/// Bounded pixels for displaying any pin frame, including tall scroll captures.
+/// The frame a pin fills: the display's aspect at `width` (default 200,
+/// positive values clamped to [150, 800]), clamped in height so a tall pivot
+/// or an ultrawide still yields a pin with usable controls rather than a line;
+/// 16:9 when the display cannot be asked.
+[[nodiscard]] QSize pinFrameSize(const QSize &screenSize,
+                                 int width = kDefaultPinWidth);
+
+/// Bounded pixels for displaying a pin of `previewWidth` logical pixels
+/// (default 200, positive values clamped to [150, 800]), including tall scroll
+/// captures. Keeps up to four device pixels per logical pixel without
+/// upscaling, capped at 2400x3200 so wide cards stay bounded in memory.
 /// Call on a worker; never use this image for output or editing.
-[[nodiscard]] QImage pinDisplayImage(const QImage &image);
+[[nodiscard]] QImage pinDisplayImage(const QImage &image,
+                                     int previewWidth = kDefaultPinWidth);
 
 /// Keep a freely dropped pin inside a monitor's work area with the stack's
 /// edge inset. If it is smaller than the pin, keep the top-left controls visible.

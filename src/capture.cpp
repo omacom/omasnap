@@ -2225,8 +2225,9 @@ QString launchPinnedCapture(
   };
   // The child only needs card-sized pixels to map its first frame. Its
   // clipboard, file sharing, and editor still use the full-resolution PNG.
-  if (!saveTemporarySnapshot(pinDisplayImage(image),
-                             PinSnapshotFile::thumbnailPath(path), error)) {
+  if (!saveTemporarySnapshot(
+          pinDisplayImage(image, loadPreviewWidth(defaultConfigPath())),
+          PinSnapshotFile::thumbnailPath(path), error)) {
     cleanup();
     return {};
   }
