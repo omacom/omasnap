@@ -550,6 +550,9 @@ int main(int argc, char **argv) {
     return result;
   }
   editor.setGeometry(targetScreen->geometry());
+  if (captureMode == CaptureEditor::CaptureMode::Fullscreen &&
+      editorModeArg == QStringLiteral("overlay"))
+    editor.setFullscreenOverlay();
   editor.winId();
   QWindow *window = editor.windowHandle();
   LayerShellQt::Window *layerWindow = LayerShellQt::Window::get(window);

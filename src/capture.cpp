@@ -1603,6 +1603,22 @@ bool captureFocusedMonitor(CaptureData &capture, bool includeWindows,
   return captureMonitorPixels(capture.monitor, capture, includeWindows, error);
 }
 
+QSize renderedSelectionSize(const CaptureData &capture, const QRectF &selection,
+                            bool plain) {
+  if (selection.isEmpty() || capture.previewSize.isEmpty())
+    return {0, 0};
+  // Loaded documents keep their own density. A fresh monitor buffer can
+  // differ by one pixel because its logical dimensions are rounded.
+  const qreal scale = capture.monitor.scale;
+  if (scale <= 1.0 || capture.preserveSourceResolution)
+    return pixelSelection(capture, selection).size();
+  const QSize nativeSize = capture.previewSize * scale;
+  if (plain && std::abs(capture.source.width() - nativeSize.width()) <= 1 &&
+      std::abs(capture.source.height() - nativeSize.height()) <= 1)
+    return pixelSelection(capture, selection).size();
+  return (selection.size() * scale).toSize().expandedTo({1, 1});
+}
+
 QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      const QVector<Annotation> &annotations,
                      BackgroundStyle backgroundStyle, bool imageShadow,
@@ -1618,22 +1634,11 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       capture.source.width() / static_cast<qreal>(capture.previewSize.width());
   const qreal sourceScaleY =
       capture.source.height() / static_cast<qreal>(capture.previewSize.height());
-  // Loaded documents keep their own density; fresh buffers may differ by
-  // one pixel because the monitor's logical dimensions are rounded.
-  const bool highDpi =
-      capture.monitor.scale > 1.0 && !capture.preserveSourceResolution;
-  const QSize nativeSize(
-      qRound(capture.previewSize.width() * capture.monitor.scale),
-      qRound(capture.previewSize.height() * capture.monitor.scale));
-  const bool nativeDensity =
-      !highDpi ||
-      (std::abs(capture.source.width() - nativeSize.width()) <= 1 &&
-       std::abs(capture.source.height() - nativeSize.height()) <= 1);
-  // Keep an unedited native crop intact instead of resampling its rounded
-  // edges. Other source densities retain the existing normalization path.
-  if (nativeDensity && annotations.isEmpty() &&
-      (backgroundStyle == BackgroundStyle::None ||
-       backgroundStyle == BackgroundStyle::Off)) {
+  const bool plain = annotations.isEmpty() &&
+                     (backgroundStyle == BackgroundStyle::None ||
+                      backgroundStyle == BackgroundStyle::Off);
+  const QSize target = renderedSelectionSize(capture, selection, plain);
+  if (plain && target == cropped.size()) {
     setPngLogicalSize(cropped,
                       renderedCaptureLogicalSize(capture, cropped.size()));
     return cropped;
@@ -1644,20 +1649,15 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   const QPointF sourceOriginOffset(
       selection.left() * sourceScaleX - pixels.left(),
       selection.top() * sourceScaleY - pixels.top());
-  bool resized = false;
-  if (highDpi) {
-    const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
-                            std::max(1, qRound(selection.height() * scaleY)));
-    if (cropped.size() != impliedSize) {
-      // Remove sensitive source pixels before SmoothTransformation can blend
-      // them outside the final redaction boundary. The crop may begin between
-      // native pixels, so preserve that fractional origin in local coordinates.
-      applyRedactions(cropped, annotations, sourceScaleX, sourceScaleY,
-                      sourceOriginOffset);
-      cropped = cropped.scaled(impliedSize, Qt::IgnoreAspectRatio,
-                               Qt::SmoothTransformation);
-      resized = true;
-    }
+  const bool resized = cropped.size() != target;
+  if (resized) {
+    // Remove sensitive source pixels before SmoothTransformation can blend
+    // them outside the final redaction boundary. The crop may begin between
+    // native pixels, so preserve that fractional origin in local coordinates.
+    applyRedactions(cropped, annotations, sourceScaleX, sourceScaleY,
+                    sourceOriginOffset);
+    cropped = cropped.scaled(target, Qt::IgnoreAspectRatio,
+                             Qt::SmoothTransformation);
   }
   applyRedactions(cropped, annotations, resized ? scaleX : sourceScaleX,
                   resized ? scaleY : sourceScaleY,

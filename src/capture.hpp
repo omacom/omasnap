@@ -297,6 +297,10 @@ void describeFileCapture(CaptureData &capture, QImage image,
 /** Returns an upright image for captured Wayland buffer contents. */
 [[nodiscard]] QImage normalizeWaylandCapture(const QImage &image,
                                              std::uint32_t transform);
+/** Pixel dimensions of the source frame before canvas growth and margins.
+ *  Plain crops have no annotations or backdrop. */
+[[nodiscard]] QSize renderedSelectionSize(const CaptureData &capture,
+                                           const QRectF &selection, bool plain);
 /** `customBackdrop` is the image drawn for `BackgroundStyle::Custom`; unused
  *  (and safe to omit) for every other style. */
 [[nodiscard]] QImage renderCapture(const CaptureData &capture,
