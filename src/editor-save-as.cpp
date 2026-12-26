@@ -196,10 +196,10 @@ void CaptureEditor::saveAsToPath(const QString &path) {
        boundary = canvasBoundaryMode_, backdrop = customBackdrop_,
        source = pristineSource_, log = currentOperationLog(),
        previous = editingRecent_, document = pinDocument_,
-       launcher = processLauncher_, path](QPromise<QString> &completion) {
+       launcher = processLauncher_, torn = tornEdge_, path](QPromise<QString> &completion) {
     RecentSnapWriter recent(log.recentId);
     const QImage image = renderCapture(capture, selection, annotations,
-                                       background, shadow, boundary, backdrop);
+                                       background, shadow, boundary, backdrop, torn);
     QString error;
     const bool saved = savePngFile(image, path, error);
     if (saved) {

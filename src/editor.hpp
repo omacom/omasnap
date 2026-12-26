@@ -254,6 +254,7 @@ private:
     QVector<Annotation> annotations;
     BackgroundStyle backgroundStyle = BackgroundStyle::None;
     bool imageShadow = true;
+    TornEdge tornEdge = TornEdge::Off;
     CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
     QRectF selection;
     int selectedAnnotation = -1;
@@ -656,6 +657,7 @@ private:
   void commitCut(CutOp cut);
   [[nodiscard]] bool cutInsertHint() const;
   void commitBackground(BackgroundStyle style, bool imageShadow);
+  void cycleTornEdge();
   void commitCanvasBoundary(CanvasBoundaryMode mode);
   void cycleCanvasBoundary(bool reverse);
   void cycleBackground();
@@ -846,6 +848,7 @@ private:
   int regionAspect_ = 0;
   BackgroundStyle backgroundStyle_ = BackgroundStyle::None;
   bool imageShadow_ = true;
+  TornEdge tornEdge_ = TornEdge::Off;
   CanvasBoundaryMode canvasBoundaryMode_ = CanvasBoundaryMode::Framed;
   /** `[background]` config: custom image path and the style a fresh capture
    *  starts with. Loaded once in the constructor. */
