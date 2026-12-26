@@ -2,6 +2,7 @@
 #include <QTextLayout>
 #include <QTextOption>
 #include "capture.hpp"
+#include "output-image.hpp"
 #include "pin-file.hpp"
 #include "pin-layout.hpp"
 #include "png.hpp"
@@ -1542,6 +1543,7 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   StartupTimingScope timing("monitor pixels + window discovery");
   capture.monitor = monitor;
   capture.preserveSourceResolution = false;
+  capture.originalScale = 0;
   const QRect geometry = capture.monitor.geometry;
   if (geometry.size().isEmpty()) {
     error = QStringLiteral("Focused monitor reported an empty geometry");
@@ -1947,6 +1949,8 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   QString recentError;
   if (!recordRecentSnap(image, log, image, recentError))
     qWarning().noquote() << recentError;
+  image = prepareOutputImage(image, log.previewSize,
+                             loadOutputConfig(defaultConfigPath()).logicalSize);
   if (mode == QuickOutputMode::Copy) {
     if (!copyImageToClipboard(image, error))
       return false;
@@ -2174,7 +2178,10 @@ QSize editorWindowSize(const QSize &preview, const QSize &available,
 bool savePinnedSnapshot(QImage image, const QString &path,
                         const QSize &logicalSize, QString &error,
                         const QString &recentId, const QString &savedPath) {
-  if (savedPath.isEmpty()) {
+  // A logical-size export may be smaller than its native preview. Keep
+  // the saved path for Reveal, but only reuse a matching PNG for the pin.
+  if (savedPath.isEmpty() ||
+      (image.size() != logicalSize && QImageReader(savedPath).size() != image.size())) {
     setPngLogicalSize(image, logicalSize);
     if (!saveTemporarySnapshot(image, path, error))
       return false;
@@ -2774,6 +2781,8 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
     root.insert(QStringLiteral("recentId"), log.recentId);
   if (!log.savedPath.isEmpty())
     root.insert(QStringLiteral("savedPath"), log.savedPath);
+  if (log.captureScale > 1.0)
+    root.insert(QStringLiteral("captureScale"), log.captureScale);
   if (log.previewSize.isValid()) {
     root.insert(QStringLiteral("previewWidth"), log.previewSize.width());
     root.insert(QStringLiteral("previewHeight"), log.previewSize.height());
@@ -2840,6 +2849,7 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
   loaded.nextMarker = root.value(QStringLiteral("nextMarker")).toInt(1);
   loaded.recentId = root.value(QStringLiteral("recentId")).toString();
   loaded.savedPath = root.value(QStringLiteral("savedPath")).toString();
+  loaded.captureScale = root.value(QStringLiteral("captureScale")).toDouble();
   loaded.previewSize =
       QSize(root.value(QStringLiteral("previewWidth")).toInt(),
             root.value(QStringLiteral("previewHeight")).toInt());
@@ -3048,6 +3058,11 @@ void describeFileCapture(CaptureData &capture, QImage image,
   if (log.previewSize.isValid() &&
       logicalScaleAllowed(image.size(), log.previewSize)) {
     logicalSize = log.previewSize;
+    // A sidecar is untrusted. Accept the scale only if both source axes
+    // round back to the recorded logical canvas.
+    if (log.captureScale > 1.0 && log.captureScale <= 4.0 &&
+        (QSizeF(image.size()) / log.captureScale).toSize() == logicalSize)
+      capture.originalScale = log.captureScale;
   }
   if (!logicalSize.isEmpty()) {
     capture.previewSize = logicalSize;

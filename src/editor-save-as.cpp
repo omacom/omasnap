@@ -1,6 +1,8 @@
 /** @fileoverview Nonblocking Save As for overlay and windowed editors. */
 #include "editor.hpp"
 #include "capture.hpp"
+#include "output-image.hpp"
+#include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "pin.hpp"
 #include "recent-snaps.hpp"
@@ -198,10 +200,14 @@ void CaptureEditor::saveAsToPath(const QString &path) {
        previous = editingRecent_, document = pinDocument_,
        launcher = processLauncher_, path](QPromise<QString> &completion) {
     RecentSnapWriter recent(log.recentId);
-    const QImage image = renderCapture(capture, selection, annotations,
+    const bool logical = loadOutputConfig(defaultConfigPath()).logicalSize;
+    const CaptureData target = captureForOutput(capture, logical);
+    const QImage image = renderCapture(target, selection, annotations,
                                        background, shadow, boundary, backdrop);
+    const QSize logicalSize = renderedCaptureLogicalSize(target, image.size());
+    const QImage output = prepareOutputImage(image, logicalSize, logical);
     QString error;
-    const bool saved = savePngFile(image, path, error);
+    const bool saved = savePngFile(output, path, error);
     if (saved) {
       // Without --notify, the saved file keeps its timed preview.
       bool announced = true;
@@ -209,7 +215,7 @@ void CaptureEditor::saveAsToPath(const QString &path) {
         sendCaptureNotification(QStringLiteral("Screenshot saved"), path,
                                 log.recentId, launcher);
       } else if (launchPinnedCapture(
-                     image, renderedCaptureLogicalSize(capture, image.size()), false,
+                     image, logicalSize, false,
                      PinLifetime::Timed, error, launcher, log.recentId, path)
                      .isEmpty()) {
         announced = false;
