@@ -160,6 +160,10 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// Folder of the image file this document was opened from: Save writes
+  /// there and Save As starts there, in place of the screenshots folder.
+  /// Empty for a capture, the clipboard, or a file Omasnap made itself.
+  QString saveDirectory = {};
 
   bool operator==(const OperationLog &) const = default;
 };
@@ -429,21 +433,24 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
  */
 [[nodiscard]] QString dominantAppClass(const QVector<WindowTarget> &windows,
                                        const QRectF &selection);
-/** Suggested PNG destination from output config, without creating files.
+/** Suggested PNG destination from output config, without creating files,
+ * in `directory` when one is given (an opened image's own folder).
  * Reads config: call on a worker. */
-[[nodiscard]] QString suggestedScreenshotPath(const QString &appSlug = {});
+[[nodiscard]] QString suggestedScreenshotPath(const QString &appSlug = {},
+                                              const QString &directory = {});
 /** Atomically saves flattened PNG pixels, preserving an existing file on
  * failure. PNG encoding and disk I/O must run on a worker. */
 [[nodiscard]] bool savePngFile(const QImage &image, const QString &path,
                               QString &error);
 /**
- * Moves a finished export into the screenshots directory as
- * `screenshot-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`. The date leads so the
- * folder always sorts chronologically.
+ * Moves a finished export into the screenshots directory, or `directory`
+ * when one is given, as `screenshot-<yyyy-MM-dd_HH-mm-ss>[-<appSlug>].png`.
+ * The date leads so the folder always sorts chronologically.
  */
 [[nodiscard]] QString moveSnapshotToScreenshots(const QString &sourcePath,
                                                 QString &error,
-                                                const QString &appSlug = {});
+                                                const QString &appSlug = {},
+                                                const QString &directory = {});
 /** Saves an already-rendered PNG without consuming the live pin's source. */
 [[nodiscard]] QString copySnapshotToScreenshots(const QString &sourcePath,
                                                 QString &error);

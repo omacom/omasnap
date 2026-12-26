@@ -12979,6 +12979,10 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return EXIT_FAILURE;
   }
+  if (!runOpenedFileSaveSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
   if (!runPinLayoutSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 77;
