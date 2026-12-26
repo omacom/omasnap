@@ -14,6 +14,9 @@ namespace LayerShellQt {
 class Window;
 }
 
+/// Returns null if the captured output has since disappeared.
+[[nodiscard]] QScreen *screenForMonitor(const QString &name);
+
 /// Puts `widget` on a full-output layer surface on `screen`: Omasnap's
 /// scope, the overlay layer, anchored to every edge and ignoring exclusive
 /// zones, so a frozen frame painted into it lines up with the output. Only

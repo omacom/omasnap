@@ -20,6 +20,14 @@
 
 #include <utility>
 
+QScreen *screenForMonitor(const QString &name) {
+  for (QScreen *screen : QGuiApplication::screens()) {
+    if (screen->name() == name)
+      return screen;
+  }
+  return nullptr;
+}
+
 LayerShellQt::Window *configureOverlayLayer(QWidget &widget, QScreen *screen,
                                             bool takesKeyboard) {
   widget.setGeometry(screen->geometry());
@@ -29,8 +37,7 @@ LayerShellQt::Window *configureOverlayLayer(QWidget &widget, QScreen *screen,
       window ? LayerShellQt::Window::get(window) : nullptr;
   if (!layer)
     return nullptr;
-  // Omarchy's layer rule matches this scope: no map animation, and kept out
-  // of screen shares.
+  // Omarchy disables map animations for this scope.
   layer->setScope(QStringLiteral("omasnap"));
   layer->setScreen(screen);
   layer->setLayer(LayerShellQt::Window::LayerOverlay);
@@ -58,13 +65,7 @@ MonitorVeil::MonitorVeil(CaptureData capture, QColor scrim)
 }
 
 bool MonitorVeil::present() {
-  QScreen *target = nullptr;
-  for (QScreen *screen : QGuiApplication::screens()) {
-    if (screen->name() == capture_.monitor.name) {
-      target = screen;
-      break;
-    }
-  }
+  QScreen *target = screenForMonitor(capture_.monitor.name);
   if (!target)
     return false;
   setScreen(target);

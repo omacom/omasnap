@@ -867,12 +867,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   setMouseTracking(true);
   shortcutGuide_ = new ShortcutGuide(this);
 
-  for (QScreen *screen : QGuiApplication::screens()) {
-    if (screen->name() == capture_.monitor.name) {
-      setGeometry(screen->geometry());
-      break;
-    }
-  }
+  if (QScreen *screen = screenForMonitor(capture_.monitor.name))
+    setGeometry(screen->geometry());
   if (geometry().isEmpty())
     setGeometry(QGuiApplication::primaryScreen()->geometry());
   cursor_ = mapFromGlobal(QCursor::pos());
@@ -5444,17 +5440,12 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
       !QRectF(rect()).contains(event->position())) {
     if (const MonitorVeil *veil = monitorVeilAt(event->position())) {
       cursor_ = event->position();
-      const QString target = veil->capture().monitor.name;
       // A deferred crossing still removes the old crosshair from this
       // surface. It may remain mapped until its outgoing veil paints.
       queuePointerRepaint(oldPointerVisual | pointerMotionRegion(cursor_));
-      followPointerTo(target);
+      followPointerTo(veil->capture().monitor.name);
       return;
     }
-  } else if (!pendingMonitor_.isEmpty()) {
-    // Back before the veil being waited for painted: it will stack above
-    // this overlay, so the move becomes a remap on this monitor.
-    pendingMonitor_ = capture_.monitor.name;
   }
   const QRectF oldSelection = selection_;
   const int oldHoveredWindow = hoveredWindow_;
@@ -7031,11 +7022,10 @@ void CaptureEditor::adoptScreen(CaptureData capture) {
 }
 
 void CaptureEditor::offerOtherMonitors() {
-  if (monitorsOffered_ || !layer_ || windowedPresentation_ ||
+  if (veilsReleased_ || !layer_ || windowedPresentation_ ||
       phase_ != Phase::Select || !hasLiveScreen() || handedImage_ ||
       capture_.source.isNull() || QGuiApplication::screens().size() < 2)
     return;
-  monitorsOffered_ = true;
   // The overlay is already up, so this monitor's grab is done; the rest are
   // grabbed now, each veil mapping as soon as its frame lands. Grabbing one
   // output never photographs a veil or the overlay on another.
@@ -7074,7 +7064,7 @@ MonitorVeil *CaptureEditor::newMonitorVeil(CaptureData capture) {
             queuePointerRepaint(oldPointer | pointerMotionRegion(cursor_));
             // A veil underneath the picker may still receive queued input.
             // Only a held remap needs to raise this monitor's picker again.
-            if (name != capture_.monitor.name || !pendingMonitor_.isEmpty())
+            if (name != capture_.monitor.name || monitorMovePending_)
               followPointerTo(name);
           });
   // Queued: the frame reaches the compositor after paintEvent returns.
@@ -7120,9 +7110,8 @@ const MonitorVeil *CaptureEditor::monitorVeilAt(const QPointF &point) const {
   return nullptr;
 }
 
-// By value: the deferred call passes pendingMonitor_ itself, cleared here.
-void CaptureEditor::followPointerTo(QString name) {
-  pendingMonitor_.clear();
+void CaptureEditor::followPointerTo(const QString &name) {
+  monitorMovePending_ = false;
   // A capture in flight, or anything but the frozen screen, stays on the
   // monitor it began on.
   if (veilsReleased_ || phase_ != Phase::Select || capturePending_ || busy_ ||
@@ -7132,7 +7121,7 @@ void CaptureEditor::followPointerTo(QString name) {
   // but a remap it held up still has to happen: the veil it waited for now
   // covers the overlay.
   if (dragging_ || pendingSelectedCapture_) {
-    pendingMonitor_ = std::move(name);
+    monitorMovePending_ = true;
     return;
   }
   const MonitorVeil *target = monitorVeil(name);
@@ -7142,7 +7131,7 @@ void CaptureEditor::followPointerTo(QString name) {
   // desktop flashes there between the overlay unmapping and a veil mapping.
   const MonitorVeil *left = monitorVeil(capture_.monitor.name);
   if (!left || !left->painted()) {
-    pendingMonitor_ = std::move(name);
+    monitorMovePending_ = true;
     if (!left)
       presentMonitorVeil(capture_);
     return;
@@ -7153,19 +7142,14 @@ void CaptureEditor::followPointerTo(QString name) {
 void CaptureEditor::retryMonitorMove() {
   if (phase_ != Phase::Select || veilsReleased_)
     return;
-  if (!pendingMonitor_.isEmpty()) {
-    QString name = pendingMonitor_;
-    if (!dragging_ && !pendingSelectedCapture_) {
-      // The pointer may have crossed again while a veil or backdrop was
-      // loading. An old held target must never win over its latest position.
-      const MonitorVeil *latest = monitorVeilAt(cursor_);
-      name = latest ? latest->capture().monitor.name : capture_.monitor.name;
-    }
-    followPointerTo(std::move(name));
-  } else if (!dragging_ && !QRectF(rect()).contains(cursor_)) {
-    if (const MonitorVeil *latest = monitorVeilAt(cursor_))
-      followPointerTo(latest->capture().monitor.name);
-  }
+  if (!monitorMovePending_ && (dragging_ || QRectF(rect()).contains(cursor_)))
+    return;
+  // Retry at the latest pointer position. A return to the original monitor
+  // still needs a remap above its outgoing veil.
+  if (const MonitorVeil *latest = monitorVeilAt(cursor_))
+    followPointerTo(latest->capture().monitor.name);
+  else if (monitorMovePending_)
+    followPointerTo(capture_.monitor.name);
 }
 
 void CaptureEditor::resumeMonitorMove() {
@@ -7173,13 +7157,7 @@ void CaptureEditor::resumeMonitorMove() {
 }
 
 void CaptureEditor::moveToMonitor(CaptureData capture) {
-  QScreen *target = nullptr;
-  for (QScreen *screen : QGuiApplication::screens()) {
-    if (screen->name() == capture.monitor.name) {
-      target = screen;
-      break;
-    }
-  }
+  QScreen *target = screenForMonitor(capture.monitor.name);
   if (layer_ && !target) {
     // A disconnected output's frozen frame must not replace the current
     // capture. Its veil may have migrated here, and the outgoing veil may
@@ -7223,7 +7201,7 @@ void CaptureEditor::moveToMonitor(CaptureData capture) {
 
 void CaptureEditor::releaseMonitorVeils() {
   veilsReleased_ = true;
-  pendingMonitor_.clear();
+  monitorMovePending_ = false;
   monitorsWatcher_.cancel();
   qDeleteAll(std::exchange(veils_, {}));
 }

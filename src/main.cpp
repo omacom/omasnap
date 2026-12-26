@@ -419,13 +419,9 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  QScreen *targetScreen = QGuiApplication::primaryScreen();
-  for (QScreen *screen : QGuiApplication::screens()) {
-    if (screen->name() == capture.monitor.name) {
-      targetScreen = screen;
-      break;
-    }
-  }
+  QScreen *targetScreen = screenForMonitor(capture.monitor.name);
+  if (!targetScreen)
+    targetScreen = QGuiApplication::primaryScreen();
 
   if (!editingImage) {
     qInfo().noquote() << QStringLiteral(

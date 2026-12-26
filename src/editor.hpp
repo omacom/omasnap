@@ -603,7 +603,7 @@ private:
   [[nodiscard]] const MonitorVeil *monitorVeilAt(const QPointF &point) const;
   /// The pointer reached monitor `name`: move the overlay there, once the
   /// monitor being left shows its own veil.
-  void followPointerTo(QString name);
+  void followPointerTo(const QString &name);
   /// Retries using the latest pointer position once a veil or drag is ready.
   void retryMonitorMove();
   /// Completes, once the event loop is back, a move a drag held up.
@@ -962,11 +962,9 @@ private:
   /// Frozen captures of the monitors the overlay is not on, one per veil.
   QFutureWatcher<CaptureData> monitorsWatcher_;
   QVector<MonitorVeil *> veils_;
-  bool monitorsOffered_ = false;
   bool veilsReleased_ = false;
-  /// Monitor the pointer went to while the one being left had no veil yet,
-  /// or while a drag was in flight.
-  QString pendingMonitor_;
+  /// A newly painted veil can cover the picker even if the pointer came back.
+  bool monitorMovePending_ = false;
   // Background render for --pin.
   /// Path on success, empty + error set on failure. The render and the PNG
   /// write and process launch happen in the worker; the GUI only handles
