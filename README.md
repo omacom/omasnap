@@ -490,10 +490,9 @@ region after changing the display layout.
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
 
-If the Fcitx 5 Pinyin candidate list disappears when you hover over it in the
-fullscreen editor, press `Space` to select the highlighted candidate before
-moving the pointer. To select candidates by mouse, use `omasnap --editor window`
-or try Qt's Wayland input method for a single fullscreen session.
+If the Fcitx 5 Pinyin candidate list disappears when you hover over it in the fullscreen editor, press `Space` to select the highlighted candidate before moving the pointer.
+
+To select candidates by mouse on your next capture, finish your edits and close the current editor first. Then run `omasnap --editor window` or try Qt's Wayland input method for a single fullscreen session.
 
 ```bash
 env -u QT_IM_MODULES QT_IM_MODULE=wayland omasnap --editor overlay
