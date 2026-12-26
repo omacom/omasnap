@@ -2039,12 +2039,8 @@ void CaptureEditor::endNudgeRun() {
   nudgeTimer_.invalidate();
   if (nudgePersistTimer_.isActive())
     nudgePersistTimer_.stop();
-  if (hadRun) {
-    // Replay raises patched layers in order. Keep the group's stacking
-    // order even if Ctrl-click selected it from front to back.
-    std::ranges::sort(selectedAnnotations_);
-    commitPatch(selectedAnnotations_);
-  }
+  if (hadRun)
+    commitPatch(selectedAnnotations_, /*keepLayerOrder=*/true);
 }
 
 QRectF CaptureEditor::colorPaletteRect() const {
@@ -2995,9 +2991,11 @@ void CaptureEditor::commitAnnotate(Annotation annotation) {
   commitOp(std::move(op));
 }
 
-void CaptureEditor::commitPatch(const QVector<int> &indices) {
+void CaptureEditor::commitPatch(const QVector<int> &indices,
+                                bool keepLayerOrder) {
   Operation op;
   op.type = Operation::Type::Patch;
+  op.keepLayerOrder = keepLayerOrder;
   for (const int index : indices) {
     if (index < 0 || index >= annotations_.size())
       continue;
@@ -3221,8 +3219,8 @@ void CaptureEditor::replayLog() {
         annotations.push_back(annotation);
       break;
     case Operation::Type::Patch:
-      // A patch is a pick-up: the layer you just changed comes to the top,
-      // same as raiseAnnotation(), so a click-to-raise survives replay.
+      // Picking up a layer raises it. Keyboard nudges only translate the
+      // selection, preserving even the layers between selected ones.
       for (const Annotation &annotation : op.annotations) {
         const auto match = std::ranges::find_if(
             annotations, [&](const Annotation &current) {
@@ -3235,8 +3233,12 @@ void CaptureEditor::replayLog() {
           if (updated.start == match->start && updated.end == match->end &&
               updated.redactionSeed == match->redactionSeed)
             updated.redactionMosaic = match->redactionMosaic;
-          annotations.erase(match);
-          annotations.push_back(std::move(updated));
+          if (op.keepLayerOrder) {
+            *match = std::move(updated);
+          } else {
+            annotations.erase(match);
+            annotations.push_back(std::move(updated));
+          }
         }
       }
       break;

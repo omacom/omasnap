@@ -2652,6 +2652,8 @@ QJsonObject operationToJson(const Operation &operation) {
     for (const Annotation &annotation : operation.annotations)
       annotations.push_back(annotationToJson(annotation));
     object.insert(QStringLiteral("annotations"), annotations);
+    if (operation.keepLayerOrder)
+      object.insert(QStringLiteral("keepLayerOrder"), true);
     break;
   }
   case Operation::Type::Delete: {
@@ -2725,6 +2727,7 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
         return false;
       operation.annotations.push_back(annotation);
     }
+    operation.keepLayerOrder = object.value(QStringLiteral("keepLayerOrder")).toBool();
     return true;
   }
   if (type == QStringLiteral("delete")) {

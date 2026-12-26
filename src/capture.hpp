@@ -142,6 +142,7 @@ struct Operation {
   QVector<Annotation> annotations;
   QVector<quint64> ids;
   CutOp cut;
+  bool keepLayerOrder = false;
 
   bool operator==(const Operation &) const = default;
 };
