@@ -3591,12 +3591,14 @@ bool runSpotlightAndSampleChecks(QString &error) {
 
   lens.magnification = 1.0;
   lens.dimOutside = false;
+  lens.start = {10, 8};
+  lens.end = {70, 32};
   lens.size = 0;
   capture.source.fill(QColor(30, 60, 90, 128));
   const QImage outline = renderCapture(capture, QRectF(0, 0, 80, 40), {lens},
                                        BackgroundStyle::None);
   if (qAlpha(outline.pixel(40, 20)) != 128 ||
-      qAlpha(outline.pixel(1, 1)) != 128 || outline == capture.source) {
+      qAlpha(outline.pixel(1, 1)) != 128 || qAlpha(outline.pixel(40, 8)) <= 128) {
     error = QStringLiteral("Undimmed outline changed transparency or disappeared");
     return false;
   }
