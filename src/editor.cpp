@@ -2209,7 +2209,22 @@ qreal CaptureEditor::contentBandTop() const {
   return toolbarTop() + 36;
 }
 
+void CaptureEditor::setFullscreenOverlay() {
+  fullscreenOverlay_ = true;
+  setStatus(QStringLiteral("Annotate screen · K to crop · − to zoom out"));
+}
+
+bool CaptureEditor::showsFullMonitor() const {
+  // Only the untouched monitor geometry maps directly onto the overlay.
+  // A crop, cut or mat goes back to fit, and undo restores the alignment.
+  return fullscreenOverlay_ && !windowedPresentation_ && cuts_.isEmpty() &&
+         capture_.previewSize == size() && selection_ == QRectF(rect()) &&
+         canvasRect_ == selection_ && !hasCaptureBackground();
+}
+
 QRectF CaptureEditor::baseImageRect() const {
+  if (showsFullMonitor())
+    return rect();
   if (selection_.isEmpty() || canvasRect_.isEmpty())
     return {};
   // A windowed editor stacks the key guide above the toolbar, so its top
@@ -2265,6 +2280,8 @@ QRectF CaptureEditor::editImageRect() const {
 }
 
 QRectF CaptureEditor::editViewportRect() const {
+  if (showsFullMonitor())
+    return rect();
   const qreal top = windowedPresentation_ ? contentBandTop() : imageTopMargin();
   const qreal bottom = windowedPresentation_ ? 64 : 58;
   return {0, top, static_cast<qreal>(width()),
@@ -2311,7 +2328,7 @@ void CaptureEditor::clampViewOffset() {
     return;
   const QSizeF shown = base.size() * viewZoom_;
   QRectF available = editViewportRect();
-  if (!windowedPresentation_)
+  if (!windowedPresentation_ && !showsFullMonitor())
     available.adjust(30, 0, -30, 0);
   const QRectF unpanned(base.center() - QPointF(shown.width(), shown.height()) / 2.0, shown);
   const auto clampAxis = [](qreal start, qreal end, qreal low, qreal high, qreal &offset) {
@@ -7009,6 +7026,7 @@ void CaptureEditor::adoptStitched(const QImage &image) {
 
 void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
                                const QString &status) {
+  fullscreenOverlay_ = false;
   pinDocument_.reset();
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
@@ -7059,6 +7077,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
 }
 
 void CaptureEditor::returnToSelect() {
+  fullscreenOverlay_ = false;
   pinDocument_.reset();
   editingRecent_.reset();
   recentId_ = QUuid::createUuid().toString(QUuid::Id128);
@@ -7126,6 +7145,10 @@ QRectF CaptureEditor::scrollPillRect() const {
   qreal y = image.bottom() + 14;
   if (y + height > this->height() - 60)
     y = image.bottom() - height - 10;
+  // At screen size the status pill occupies the bottom of the image.
+  if (showsFullMonitor())
+    return {(this->width() - width) / 2,
+            std::min(y, this->height() - 60 - height), width, height};
   return QRectF(image.center().x() - width / 2.0, y, width, height);
 }
 

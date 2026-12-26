@@ -216,6 +216,13 @@ You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
 the annotator open after the capture. Press either key again to turn it off.
 The editor then controls whether the result is copied, saved, or both.
 
+To annotate first, bind `omasnap --capture-fullscreen --editor overlay`.
+The frozen monitor fills the screen at 1:1 with the toolbar floating over it.
+Draw your annotations, press `K` and drag the region to keep. The cropped image
+fits below the toolbar. Undo the crop to return to the full monitor.
+Use `-` to reach pixels under the controls or reveal the outer handles,
+and `0` to reset the view.
+
 Fresh captures automatically save as well as copying to the clipboard and
 showing a preview. Set `[output] autosave = false` to opt out. Preview expiry leaves the saved PNG intact. Explicit
 `--copy` remains copy-only; annotation before output still waits for your chosen

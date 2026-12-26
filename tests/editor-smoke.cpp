@@ -13,6 +13,7 @@
 #include "cut-mapping-smoke.hpp"
 #include "cut-smoke.hpp"
 #include "editor.hpp"
+#include "fullscreen-overlay-smoke.hpp"
 #include "shortcut-guide.hpp"
 #include "windowed-shortcut-guide-smoke.hpp"
 #include "selection-repaint-smoke.hpp"
@@ -13365,7 +13366,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 84;
   }
-  if (!runCropDragKeepsContentStill(application, snapshotError) ||
+  if (!runFullscreenOverlaySmoke(application, snapshotError) ||
+      !runCropDragKeepsContentStill(application, snapshotError) ||
       !runCropKeepsAnnotationsAnchored(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 125;
