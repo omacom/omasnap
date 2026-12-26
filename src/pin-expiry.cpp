@@ -6,7 +6,10 @@
 
 #include <algorithm>
 
-PinExpiry::PinExpiry(bool kept, QObject *parent) : QObject(parent), kept_(kept) {
+PinExpiry::PinExpiry(bool kept, int durationMs, QObject *parent)
+    : QObject(parent),
+      durationMs_(durationMs > 0 ? durationMs : kDefaultDurationMs),
+      remainingMs_(durationMs_), kept_(kept) {
   timer_.setSingleShot(true);
   timer_.setTimerType(Qt::PreciseTimer);
   fade_.setDuration(250);
@@ -38,7 +41,7 @@ void PinExpiry::setKept(bool kept) {
   kept_ = kept;
   timer_.stop();
   fade_.stop();
-  remainingMs_ = 7000;
+  remainingMs_ = durationMs_;
   emit opacityChanged(1.0);
   updateCountdown();
 }

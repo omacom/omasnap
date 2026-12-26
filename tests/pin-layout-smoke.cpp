@@ -176,7 +176,14 @@ bool runPinLayoutSmoke(QString &error) {
   }
   if (tips.size() != 5 || !pinControlTip(1).isEmpty() ||
       !pinControlTip(3).isEmpty() || !pinControlTip(7).isEmpty() ||
-      !pinControlTip(-1).isEmpty() || pinControlTip(5, true) == pinControlTip(5, false)) {
+      !pinControlTip(-1).isEmpty() || pinControlTip(5, true) == pinControlTip(5, false) ||
+      pinDurationLabel(7000) != QStringLiteral("7 seconds") ||
+      pinDurationLabel(3000) != QStringLiteral("3 seconds") ||
+      pinDurationLabel(1000) != QStringLiteral("1 second") ||
+      pinDurationLabel(2500) != QStringLiteral("2.5 seconds") ||
+      pinDurationLabel(0) != QStringLiteral("7 seconds") ||
+      !pinControlTip(5, true, 3000).contains(QStringLiteral("3 seconds")) ||
+      !pinControlTip(5, true, 1000).contains(QStringLiteral("1 second"))) {
     error = QStringLiteral("Pin control tooltips repeat or overflow");
     return false;
   }

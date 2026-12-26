@@ -358,6 +358,10 @@ directory = ~/Pictures/Captures
 # Default: screenshot-{date}_{time}-{app}
 filename = screenshot-{date}_{time}-{app}
 
+[preview]
+# Seconds of idle time before the preview fades. Default: 7
+seconds = 7
+
 [colors]
 # Up to eight preset colors for the palette, and the initial custom color.
 palette = #ff375f, #ff9f0a, #ffd60a, #30d158, #0a84ff, #bf5af2, #000000, #ffffff
@@ -499,7 +503,8 @@ layers and undo history.
 
 ### Capture previews and pins
 
-Normal captures show a preview that fades after 7 seconds of idle time, replacing
+Normal captures show a preview that fades after 7 seconds of idle time by
+default (configurable with `[preview] seconds` in `omasnap.conf`), replacing
 the completion notification. Hovering the stack and in-progress
 actions pause the countdown; it resumes when the preview is idle again. Clicking,
 scrolling, copying, or editing does not pin the preview. The pin button,
@@ -507,8 +512,7 @@ scrolling, copying, or editing does not pin the preview. The pin button,
 Dragging the preview also pins it, even if the drag only reorders the stack.
 `T` remains the Text shortcut in the editor. Kept shots show a
 pin icon in the active window-border color, even when the other controls are
-hidden. Unpinning starts a fresh
-7-second countdown.
+hidden. Unpinning starts a fresh countdown.
 New captures always go in front of the existing stack, including kept shots.
 Opening Edit leaves the preview's expiry policy unchanged; pin it first to keep
 the preview available throughout annotation.

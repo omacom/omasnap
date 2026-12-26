@@ -357,7 +357,22 @@ QRectF pinControlRect(const QSize &frame, int index) {
   }
 }
 
-QString pinControlTip(int index, bool kept) {
+QString pinDurationLabel(int durationMs) {
+  const int safeMs = durationMs > 0 ? durationMs : 7000;
+  if (safeMs % 1000 == 0) {
+    const int seconds = safeMs / 1000;
+    return seconds == 1 ? QStringLiteral("1 second")
+                        : QStringLiteral("%1 seconds").arg(seconds);
+  }
+  QString formatted = QString::number(safeMs / 1000.0, 'f', 3);
+  while (formatted.endsWith(QLatin1Char('0')))
+    formatted.chop(1);
+  if (formatted.endsWith(QLatin1Char('.')))
+    formatted.chop(1);
+  return QStringLiteral("%1 seconds").arg(formatted);
+}
+
+QString pinControlTip(int index, bool kept, int durationMs) {
   switch (index) {
   case 0:
     return QStringLiteral("Close · X / Super+W / Esc / middle-click");
@@ -368,8 +383,9 @@ QString pinControlTip(int index, bool kept) {
   case 4:
     return QStringLiteral("Drag this image out");
   case 5:
-    return kept ? QStringLiteral("Unpin · T / Ctrl+P · fade after 7 seconds")
-                 : QStringLiteral("Keep on screen · T / Ctrl+P");
+    return kept ? QStringLiteral("Unpin · T / Ctrl+P · fade after %1")
+                      .arg(pinDurationLabel(durationMs))
+                : QStringLiteral("Keep on screen · T / Ctrl+P");
   default:
     return {};
   }

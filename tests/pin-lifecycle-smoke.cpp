@@ -2,6 +2,7 @@
 #include "pin-lifecycle-smoke.hpp"
 
 #include "capture.hpp"
+#include "output-config.hpp"
 #include "pin-file.hpp"
 #include "pin-expiry.hpp"
 
@@ -23,6 +24,107 @@
 #include <unistd.h>
 
 bool runPinExpirySmoke(QString &error) {
+  QTemporaryDir configDir;
+  if (!configDir.isValid()) {
+    error = QStringLiteral("Could not create preview config fixture directory");
+    return false;
+  }
+  const auto writeConfig = [&](const QString &name, const QByteArray &contents) {
+    const QString path = configDir.filePath(name);
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+           file.write(contents) == contents.size();
+  };
+  if (loadPreviewDurationMs(configDir.filePath(QStringLiteral("missing.conf"))) !=
+      kDefaultPreviewDurationMs) {
+    error = QStringLiteral("Missing config did not use the 7-second preview default");
+    return false;
+  }
+  const struct {
+    const char *label;
+    const char *body;
+    int expectedMs;
+  } durationCases[] = {
+      {"absent section", "[output]\nautosave = true\n", kDefaultPreviewDurationMs},
+      {"empty value", "[preview]\nseconds =\n", kDefaultPreviewDurationMs},
+      {"default 7s", "[preview]\nseconds = 7\n", 7000},
+      {"custom 3s", "[preview]\nseconds = 3\n", 3000},
+      {"custom 1s", "[preview]\nseconds = 1\n", 1000},
+      {"fractional 2.5s", "[preview]\nseconds = 2.5\n", 2500},
+      {"fractional 0.4s", "[preview]\nseconds = 0.4\n", 400},
+      {"zero", "[preview]\nseconds = 0\n", kDefaultPreviewDurationMs},
+      {"negative integer", "[preview]\nseconds = -3\n", kDefaultPreviewDurationMs},
+      {"negative fraction", "[preview]\nseconds = -0.5\n", kDefaultPreviewDurationMs},
+      {"invalid text", "[preview]\nseconds = invalid\n", kDefaultPreviewDurationMs},
+      {"trailing suffix", "[preview]\nseconds = 3s\n", kDefaultPreviewDurationMs},
+      {"nan", "[preview]\nseconds = nan\n", kDefaultPreviewDurationMs},
+      {"inf", "[preview]\nseconds = inf\n", kDefaultPreviewDurationMs},
+      {"tiny positive", "[preview]\nseconds = 0.0001\n", 1},
+      {"clamped upper bound", "[preview]\nseconds = 999999999\n", 86400000},
+  };
+  int caseIndex = 0;
+  for (const auto &entry : durationCases) {
+    const QString name = QStringLiteral("preview-%1.conf").arg(caseIndex++);
+    if (!writeConfig(name, entry.body)) {
+      error = QStringLiteral("Could not write preview config case: %1")
+                  .arg(QString::fromLatin1(entry.label));
+      return false;
+    }
+    const int actual = loadPreviewDurationMs(configDir.filePath(name));
+    if (actual != entry.expectedMs) {
+      error = QStringLiteral("Preview duration config '%1' returned %2 ms, expected %3 ms")
+                  .arg(QString::fromLatin1(entry.label))
+                  .arg(actual)
+                  .arg(entry.expectedMs);
+      return false;
+    }
+  }
+
+  const QString customConfigName = QStringLiteral("preview-custom-expiry.conf");
+  if (!writeConfig(customConfigName, "[preview]\nseconds = 0.4\n")) {
+    error = QStringLiteral("Could not write custom preview duration config");
+    return false;
+  }
+  const int customDurationMs =
+      loadPreviewDurationMs(configDir.filePath(customConfigName));
+  PinExpiry customTimed(false, customDurationMs),
+      customUnpinned(true, customDurationMs),
+      invalidZero(false, 0), invalidNegative(false, -500);
+  if (customTimed.durationMs() != 400 ||
+      invalidZero.durationMs() != PinExpiry::kDefaultDurationMs ||
+      invalidNegative.durationMs() != PinExpiry::kDefaultDurationMs) {
+    error = QStringLiteral("PinExpiry did not apply custom duration or invalid-duration fallback");
+    return false;
+  }
+  QSignalSpy customClosed(&customTimed, &PinExpiry::expired);
+  QSignalSpy customUnpinnedClosed(&customUnpinned, &PinExpiry::expired);
+  bool customFaded = false;
+  QElapsedTimer customElapsed, customUnpinnedElapsed;
+  qint64 customAt = 0, customUnpinnedAt = 0;
+  QObject::connect(&customTimed, &PinExpiry::opacityChanged, &customTimed,
+                   [&](qreal opacity) {
+    customFaded = customFaded || (opacity > 0.0 && opacity < 1.0);
+  });
+  QObject::connect(&customTimed, &PinExpiry::expired, &customTimed,
+                   [&] { customAt = customElapsed.elapsed(); });
+  QObject::connect(&customUnpinned, &PinExpiry::expired, &customUnpinned,
+                   [&] { customUnpinnedAt = customUnpinnedElapsed.elapsed(); });
+  customElapsed.start();
+  customTimed.start();
+  customUnpinned.start();
+  QTest::qWait(100);
+  customUnpinnedElapsed.start();
+  customUnpinned.setKept(false);
+  while ((customClosed.isEmpty() || customUnpinnedClosed.isEmpty()) &&
+         customElapsed.elapsed() < 4000)
+    QTest::qWait(20);
+  if (customClosed.size() != 1 || customUnpinnedClosed.size() != 1 ||
+      !customFaded || customAt < 400 || customAt >= 3500 ||
+      customUnpinnedAt < 400 || customUnpinnedAt >= 3500) {
+    error = QStringLiteral("PinExpiry did not honor the configured preview duration");
+    return false;
+  }
+
   PinExpiry timed(false), kept(true), pinnedLater(false), paused(false),
       unpinned(true), keptDuringFade(false), hoveredDuringFade(false);
   QSignalSpy timedClosed(&timed, &PinExpiry::expired);
