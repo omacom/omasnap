@@ -207,9 +207,8 @@ omasnap smart
 ```
 
 These options choose what is initially selected. Completing a selection saves it, copies it,
-and shows a preview that fades after 7 seconds of idle time unless kept. Existing
-previews and pins are ordinary compositor windows and remain visible in later
-screen captures; close or move them aside when they cover the next capture area.
+and shows a preview that fades after 7 seconds of idle time unless kept. Timed
+previews briefly hide for the initial screen grab. Kept pins stay visible.
 
 For annotation before any output, add `--editor overlay` or `--editor window`.
 You can also press `E` (edit) or `A` (annotate) in the capture picker to keep

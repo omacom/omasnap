@@ -190,6 +190,11 @@ processes (`tesseract`, `wl-copy`/`wl-paste`, `hyprctl`) these workers spawn.
 
 ## Floating pins
 
+For the initial screen grab, the capture path waits up to 150 ms for timed
+previews to acknowledge that they have repainted transparent. The wait runs
+before the capture overlay maps or on its capture worker. Previews stay mapped
+and acknowledge the compositor asynchronously, preserving the stack order.
+
 The output worker encodes the full-resolution PNG with `writePng`, verifies
 clipboard output, and prepares a bounded display thumbnail before launching
 the pin process. Its first frame decodes only that thumbnail, avoiding a full

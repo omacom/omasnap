@@ -588,3 +588,77 @@ bool runPinInteractionSmoke(QString &error) {
   QToolTip::hideText();
   return true;
 }
+
+// A capture taken while the previous capture's timed preview card is still on
+// screen must not contain that card. The card stops drawing for the grab and
+// comes back afterwards; a preview the user kept stays in the picture.
+bool runPinGrabHideSmoke(QString &error) {
+  const QTemporaryDir runtime;
+  if (!runtime.isValid()) {
+    error = QStringLiteral("Could not isolate the grab-hide fixture");
+    return false;
+  }
+  const QByteArray previousRuntime = qgetenv("XDG_RUNTIME_DIR");
+  const auto restoreRuntime = qScopeGuard([&] {
+    pinPool().waitForDone();
+    if (previousRuntime.isNull())
+      qunsetenv("XDG_RUNTIME_DIR");
+    else
+      qputenv("XDG_RUNTIME_DIR", previousRuntime);
+  });
+  qputenv("XDG_RUNTIME_DIR", runtime.path().toUtf8());
+  const QString root = secureRuntimeDirectory();
+  const QString cardPath = runtime.filePath(QStringLiteral("card.png"));
+  QImage card(200, 113, QImage::Format_RGB32);
+  card.fill(QColor(QStringLiteral("#d04040")));
+  if (root.isEmpty() || !card.save(cardPath)) {
+    error = QStringLiteral("Could not save the grab-hide fixture");
+    return false;
+  }
+
+  const qint64 pid = QCoreApplication::applicationPid();
+  const QString marker = timedPreviewMarkerPath(root, pid);
+  const QString ack = grabAckPath(root, pid);
+  const QString requestPath = QDir(root).filePath(QStringLiteral("grab-request"));
+  const auto writeRequest = [&] {
+    QSaveFile request(requestPath);
+    const QByteArray requester = QByteArray::number(pid);
+    return request.open(QIODevice::WriteOnly) &&
+           request.write(requester) == requester.size() && request.commit();
+  };
+  PinWindow pin(card, cardPath, card.size(), PinLifetime::Timed);
+  pin.show();
+  const auto cardVisible = [&] {
+    const QImage image = pin.grab().toImage();
+    return image.pixelColor(image.rect().center()).alpha() > 0;
+  };
+  if (!QTest::qWaitFor([&] { return QFile::exists(marker) && cardVisible(); }, 3000) ||
+      !writeRequest() ||
+      !QTest::qWaitFor([&] { return QFile::exists(ack) && !cardVisible(); }, 3000)) {
+    error = QStringLiteral("A timed preview did not hide and acknowledge the grab");
+    return false;
+  }
+
+  QFileSystemWatcher ackWatch({ack});
+  QTest::qWait(2200);
+  if (!ackWatch.files().contains(ack) || cardVisible()) {
+    error = QStringLiteral("A timed preview reappeared while the grab was still active");
+    return false;
+  }
+  if (!QFile::remove(requestPath) || !QTest::qWaitFor(cardVisible, 3000)) {
+    error = QStringLiteral("The timed preview did not reappear after the grab");
+    return false;
+  }
+
+  QTest::keyClick(&pin, Qt::Key_P, Qt::ControlModifier);
+  if (QFile::exists(marker) || !writeRequest()) {
+    error = QStringLiteral("A kept pin still advertised itself as timed");
+    return false;
+  }
+  QTest::qWait(100);
+  if (QFile::exists(ack) || !cardVisible()) {
+    error = QStringLiteral("A kept pin hid during the grab");
+    return false;
+  }
+  return true;
+}
