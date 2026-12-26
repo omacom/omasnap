@@ -236,39 +236,39 @@ QString storedCaptureRegionPath() {
 }
 
 QString formatStoredRegion(const QString &monitor, const QSize &surface,
-                           const QRect &region) {
+                           const QRectF &region) {
   return QStringLiteral("%1 %2 %3 %4 %5 %6 %7")
       .arg(monitor.isEmpty() ? QStringLiteral("?") : monitor)
       .arg(surface.width())
       .arg(surface.height())
-      .arg(region.x())
-      .arg(region.y())
-      .arg(region.width())
-      .arg(region.height());
+      .arg(region.x(), 0, 'g', 17)
+      .arg(region.y(), 0, 'g', 17)
+      .arg(region.width(), 0, 'g', 17)
+      .arg(region.height(), 0, 'g', 17);
 }
 
 /// The region in `line`, or a null rect when it was written for a different
 /// monitor or surface size, does not fit, or is not what we wrote. Anything
 /// unreadable is simply not offered; there is nothing to migrate.
-QRect parseStoredRegion(const QString &line, const QString &monitor,
-                        const QSize &surface) {
+QRectF parseStoredRegion(const QString &line, const QString &monitor,
+                         const QSize &surface) {
   const QStringList fields = line.trimmed().split(QLatin1Char(' '));
   if (fields.size() != 7)
     return {};
   if (fields.at(0) != (monitor.isEmpty() ? QStringLiteral("?") : monitor))
     return {};
   bool ok = true;
-  int values[6] = {};
+  qreal values[6] = {};
   for (int index = 0; index < 6; ++index) {
     bool field = false;
-    values[index] = fields.at(index + 1).toInt(&field);
-    ok = ok && field;
+    values[index] = fields.at(index + 1).toDouble(&field);
+    ok = ok && field && std::isfinite(values[index]);
   }
-  if (!ok || QSize(values[0], values[1]) != surface)
+  if (!ok || values[0] != surface.width() || values[1] != surface.height())
     return {};
-  const QRect region(values[2], values[3], values[4], values[5]);
+  const QRectF region(values[2], values[3], values[4], values[5]);
   if (region.width() < 32 || region.height() < 32 ||
-      !QRect(QPoint(), surface).contains(region))
+      !QRectF(QPointF(), surface).contains(region))
     return {};
   return region;
 }
@@ -2610,8 +2610,12 @@ QString CaptureEditor::measurementText() const {
     }
     // A fresh drag reads 0 × 0 rather than falling back to the pointer
     // position: the number must track the frame the moment it starts.
-    if (dragging_ || !selection_.isEmpty())
-      return formatPixelSize(sourceRect(selection_).size());
+    if (dragging_ || !selection_.isEmpty()) {
+      const QRectF region = scrollMode_ || selection_.isEmpty()
+                                ? selection_
+                                : alignedCaptureRegion(capture_, selection_);
+      return formatPixelSize(sourceRect(region).size());
+    }
     return formatPixelPoint(sourcePoint(cursor_));
   }
   if (tool_ == Tool::Select && dragging_ &&
@@ -4646,11 +4650,11 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       if (!path.isEmpty()) {
         QFile file(path);
         if (file.open(QIODevice::ReadOnly)) {
-          const QRect region =
+          const QRectF region =
               parseStoredRegion(QString::fromUtf8(file.readLine(256)),
                                 capture_.monitor.name, size());
           if (!region.isEmpty()) {
-            commitRegion(QRectF(region),
+            commitRegion(region,
                          QStringLiteral("Last area restored · Select moves "
                                         "layers · Ctrl+wheel zooms · outer handles "
                                         "crop"));
@@ -6224,8 +6228,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       if (!path.isEmpty()) {
         QFile file(path);
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-          file.write(formatStoredRegion(capture_.monitor.name, size(),
-                                        selection_.toRect())
+          file.write(formatStoredRegion(capture_.monitor.name, size(), selection_)
                          .toUtf8());
       }
       commitRegion(selection_,
@@ -7614,7 +7617,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
         committedRedactions.isEmpty()
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    selection_, QSizeF(targetSize));
+                                    selection_, capture_);
   }
 
   QImage redactionLayer = redactionLayerCache_;
@@ -7636,15 +7639,19 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                               selection_, {});
     redactionLayer = applyRedactionsScaled(redactionLayerCache_,
                                            {committedRedactions.constLast()},
-                                           selection_, QSizeF(targetSize));
+                                           selection_, capture_);
   }
 
   painter.save();
   painter.setClipPath(clip, Qt::IntersectClip);
-  if (!redactionLayer.isNull())
+  if (!redactionLayer.isNull()) {
+    // The cache is already scaled to the nearest device pixel. Filtering
+    // again blends adjacent pixels even for subpixel rounding noise.
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
     painter.drawImage(sourceImage, redactionLayer);
-  else
+  } else {
     painter.drawImage(sourceImage, capture_.source, sourceRect(selection_));
+  }
 
   painter.restore();
 

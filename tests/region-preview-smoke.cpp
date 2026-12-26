@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QtTest/qtestkeyboard.h>
 
 bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
   CaptureData capture;
@@ -17,6 +18,8 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
   QPainter painter(&capture.source);
   for (int x = 0; x < capture.source.width(); x += 3)
     painter.drawLine(x, 0, x, capture.source.height());
+  for (int y = 0; y < capture.source.height(); y += 5)
+    painter.drawLine(0, y, capture.source.width(), y);
   painter.end();
 
   CaptureEditor editor(capture, CaptureEditor::CaptureMode::Region);
@@ -25,19 +28,26 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
   editor.show();
   QApplication::processEvents();
   const auto send = [&editor](QEvent::Type type, QPointF point) {
-    QMouseEvent event(type, point, editor.mapToGlobal(point), Qt::LeftButton,
-                      type == QEvent::MouseButtonPress ? Qt::LeftButton
-                                                       : Qt::NoButton,
+    QMouseEvent event(type, point, editor.mapToGlobal(point),
+                      type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                      type == QEvent::MouseButtonRelease ? Qt::NoButton
+                                                         : Qt::LeftButton,
                       Qt::NoModifier);
     QApplication::sendEvent(&editor, &event);
   };
-  send(QEvent::MouseButtonPress, {100.375, 160.375});
-  send(QEvent::MouseButtonRelease, {500.125, 360.125});
+  // At 1.25× the right edge of the aligned logical rectangle can map
+  // back to 503.00000000000006, pulling in a column beyond the drag.
+  const QPointF start(101.375, 160.375);
+  const QPointF end(402.125, 360.125);
+  send(QEvent::MouseButtonPress, start);
+  send(QEvent::MouseMove, end);
+  const QString readout = editor.measurementText();
+  send(QEvent::MouseButtonRelease, end);
   const QImage ui = editor.grab().toImage();
   const QImage output = editor.renderCurrentOutput();
   const qreal scale = capture.monitor.scale;
   // The drag starts inside the first pixel and ends inside the last.
-  const QRect crop(QPoint(100, 160) * scale, QPoint(500, 360) * scale);
+  const QRect crop = QRectF(start * scale, end * scale).toAlignedRect();
   const QRect interior = output.rect().adjusted(12, 12, -12, -12);
   const QPoint origin =
       (editor.sourceFrameWidgetRectForTest().topLeft() * scale).toPoint();
@@ -49,6 +59,52 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
           output.copy(interior).convertToFormat(QImage::Format_RGB32)) {
     error =
         QStringLiteral("Fractional drag resampled native pixels in the editor");
+    return false;
+  }
+  if (readout !=
+      QStringLiteral("%1 × %2").arg(crop.width()).arg(crop.height())) {
+    error = QStringLiteral("Drag badge differs from exported pixel count");
+    return false;
+  }
+  CaptureEditor recalled(capture, CaptureEditor::CaptureMode::Region);
+  recalled.setSuppressSnapshots(true);
+  recalled.resize(capture.previewSize);
+  recalled.show();
+  QApplication::processEvents();
+  QTest::keyClick(&recalled, Qt::Key_R);
+  if (!recalled.editingForTest() || recalled.renderCurrentOutput() != output) {
+    error = QStringLiteral("Last region lost fractional drag edges");
+    return false;
+  }
+  // A mask ending on an exact pixel boundary must leave the same adjacent
+  // strip visible in the editor and export.
+  Annotation mask;
+  mask.id = 1;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.redactionStyle = RedactionStyle::Solid;
+  mask.start = {40, 40};
+  mask.end = {80, 80};
+  Operation annotate;
+  annotate.type = Operation::Type::Annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.ops = editor.operationLog();
+  log.ops.append(annotate);
+  log.index = log.ops.size();
+  log.previewSize = capture.previewSize;
+  CaptureEditor masked(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  masked.setSuppressSnapshots(true);
+  masked.resize(capture.previewSize);
+  masked.show();
+  QApplication::processEvents();
+  const QImage covered = masked.renderCurrentOutput();
+  const QImage preview = masked.grab().toImage();
+  if (covered == output ||
+      preview.copy(interior.translated(origin))
+              .convertToFormat(QImage::Format_RGB32) !=
+          covered.copy(interior).convertToFormat(QImage::Format_RGB32)) {
+    error = QStringLiteral("Redaction edges differ from exported pixels");
     return false;
   }
   // Fitting the same crop into a shorter viewport must keep its outer
