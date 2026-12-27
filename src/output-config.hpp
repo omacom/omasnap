@@ -2,6 +2,8 @@
  *  INI config. Every key is optional; defaults match the built-in behavior. */
 #pragma once
 
+#include "pin-layout.hpp"
+
 #include <QDateTime>
 #include <QString>
 
@@ -43,6 +45,12 @@ struct OutputConfig {
 /** True unless [editor] backdrop = translucent: a windowed editor paints a
  *  solid backdrop instead of the overlay's see-through dim. */
 [[nodiscard]] bool loadEditorWindowBackdropOpaque(const QString &filePath);
+
+/** Corner where floating previews and pinned captures stack from
+ *  [preview] corner: bottom-right (default), bottom-left, top-right, or
+ *  top-left. Missing files, sections, keys, or unrecognized values fall
+ *  back to bottom-right. */
+[[nodiscard]] PinCorner loadPreviewCorner(const QString &filePath);
 
 /** ~/.config/omasnap/omasnap.conf (XDG config location). */
 [[nodiscard]] QString defaultConfigPath();

@@ -55,24 +55,65 @@ QRect pinVisibleRect(const QRect &rect, const QRect &screen, int margin) {
                  std::clamp(rect.y(), top, bottom)), rect.size()};
 }
 
+namespace {
+
+constexpr bool pinCornerLeft(PinCorner corner) {
+  return corner == PinCorner::BottomLeft || corner == PinCorner::TopLeft;
+}
+
+constexpr bool pinCornerTop(PinCorner corner) {
+  return corner == PinCorner::TopRight || corner == PinCorner::TopLeft;
+}
+
+// Mirror coordinates into (and back out of) the canonical bottom-right corner
+// so packing, folding, column membership, and insertion stay exact reflections.
+QRect mirrorRectForCorner(const QRect &rect, const QSize &screenSize,
+                          PinCorner corner) {
+  if (corner == PinCorner::BottomRight)
+    return rect;
+  const int x = pinCornerLeft(corner)
+                    ? screenSize.width() - rect.x() - rect.width()
+                    : rect.x();
+  const int y = pinCornerTop(corner)
+                    ? screenSize.height() - rect.y() - rect.height()
+                    : rect.y();
+  return {x, y, rect.width(), rect.height()};
+}
+
+QVector<QRect> mirrorRectsForCorner(const QVector<QRect> &rects,
+                                    const QSize &screenSize,
+                                    PinCorner corner) {
+  if (corner == PinCorner::BottomRight)
+    return rects;
+  QVector<QRect> mirrored;
+  mirrored.reserve(rects.size());
+  for (const QRect &rect : rects)
+    mirrored.push_back(mirrorRectForCorner(rect, screenSize, corner));
+  return mirrored;
+}
+
+} // namespace
+
 std::optional<QPoint> pinPackedPosition(const QVector<QRect> &blockers,
                          const QSize &screenSize, const QSize &frame, int gap,
-                         int margin) {
-  int x = screenSize.width() - margin - frame.width();
+                         int margin, PinCorner corner) {
   if (frame.isEmpty() || gap < 0 || margin < 0)
     return std::nullopt;
+  const QVector<QRect> localBlockers =
+      mirrorRectsForCorner(blockers, screenSize, corner);
+  int x = screenSize.width() - margin - frame.width();
   while (x >= margin) {
     int y = screenSize.height() - margin - frame.height();
     while (y >= margin) {
       const QRect candidate(x, y, frame.width(), frame.height());
       std::optional<int> lowestTop;
-      for (const QRect &blocker : blockers) {
+      for (const QRect &blocker : localBlockers) {
         if (candidate.intersects(blocker))
           lowestTop = lowestTop ? std::max(*lowestTop, blocker.top())
                                 : blocker.top();
       }
       if (!lowestTop)
-        return QPoint(x, y);
+        return mirrorRectForCorner(candidate, screenSize, corner).topLeft();
       // Climb to one gap above the lowest pin in the way, then look again:
       // the spot up there may graze another one.
       y = *lowestTop - gap - frame.height();
@@ -85,9 +126,12 @@ std::optional<QPoint> pinPackedPosition(const QVector<QRect> &blockers,
 QVector<QPair<QString, QRect>>
 pinStackLayout(const QVector<QPair<QString, QRect>> &ordered,
                const QVector<QRect> &blockers, const QSize &screenSize,
-               int gap, int margin, bool expanded) {
-  QVector<QRect> occupied = blockers;
+               int gap, int margin, bool expanded, PinCorner corner) {
+  const QVector<QRect> localBlockers =
+      mirrorRectsForCorner(blockers, screenSize, corner);
+  QVector<QRect> occupied = localBlockers;
   QVector<QPair<QString, QRect>> layout;
+  layout.reserve(ordered.size());
   for (const auto &[title, rect] : ordered) {
     const auto at = pinPackedPosition(occupied, screenSize, rect.size(), gap, margin);
     if (!at)
@@ -96,32 +140,35 @@ pinStackLayout(const QVector<QPair<QString, QRect>> &ordered,
     layout.push_back({title, seat});
     occupied.push_back(seat);
   }
-  if (expanded)
-    return layout;
-
-  // Compress each column independently, preserving order and the front
-  // card's position. A free pin in the deck's footprint keeps that column
-  // exposed instead of covering the free pin when it folds.
-  for (qsizetype first = 0; first < layout.size();) {
-    qsizetype end = first + 1;
-    while (end < layout.size() &&
-           layout.at(end).second.right() == layout.at(first).second.right())
-      ++end;
-    QVector<QRect> deck;
-    bool blocked = false;
-    for (qsizetype index = first; index < end; ++index) {
-      QRect card = layout.at(index).second;
-      card.moveBottom(layout.at(first).second.bottom() -
-                       static_cast<int>(12 * (index - first)));
-      for (const QRect &blocker : blockers)
-        blocked = blocked || card.intersects(blocker);
-      deck.push_back(card);
+  if (!expanded) {
+    // Compress each column independently, preserving order and the front
+    // card's position. A free pin in the deck's footprint keeps that column
+    // exposed instead of covering the free pin when it folds.
+    for (qsizetype first = 0; first < layout.size();) {
+      qsizetype end = first + 1;
+      while (end < layout.size() &&
+             layout.at(end).second.right() == layout.at(first).second.right())
+        ++end;
+      QVector<QRect> deck;
+      bool blocked = false;
+      for (qsizetype index = first; index < end; ++index) {
+        QRect card = layout.at(index).second;
+        card.moveBottom(layout.at(first).second.bottom() -
+                         static_cast<int>(12 * (index - first)));
+        for (const QRect &blocker : localBlockers)
+          blocked = blocked || card.intersects(blocker);
+        deck.push_back(card);
+      }
+      if (!blocked) {
+        for (qsizetype index = first; index < end; ++index)
+          layout[index].second = deck.at(index - first);
+      }
+      first = end;
     }
-    if (!blocked) {
-      for (qsizetype index = first; index < end; ++index)
-        layout[index].second = deck.at(index - first);
-    }
-    first = end;
+  }
+  if (corner != PinCorner::BottomRight) {
+    for (auto &entry : layout)
+      entry.second = mirrorRectForCorner(entry.second, screenSize, corner);
   }
   return layout;
 }
@@ -155,7 +202,15 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
                                   const QVector<QRect> &blockers,
                                   const QRect &dragged,
                                   const QSize &screenSize, int gap,
-                                  int margin) {
+                                  int margin, PinCorner corner) {
+  if (corner != PinCorner::BottomRight) {
+    for (auto &entry : column)
+      entry.second = mirrorRectForCorner(entry.second, screenSize, corner);
+  }
+  const QVector<QRect> localBlockers =
+      mirrorRectsForCorner(blockers, screenSize, corner);
+  const QRect localDragged = mirrorRectForCorner(dragged, screenSize, corner);
+
   PinInsertionPlan plan;
   std::sort(column.begin(), column.end(),
             [screenSize, gap, margin](const auto &a, const auto &b) {
@@ -171,7 +226,7 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
   // The dragged pin's place in the order comes from its center against the
   // column as it would pack, not against the possibly already-spread live
   // positions, so the preview does not chase its own moves.
-  QVector<QRect> seed = blockers;
+  QVector<QRect> seed = localBlockers;
   QVector<QRect> packed;
   for (const auto &pair : column) {
     const auto at =
@@ -187,30 +242,31 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
   // dragged fully past where it would sit. For an empty column that spot
   // is the corner itself.
   QVector<QRect> stack = packed;
-  const auto vacant = pinPackedPosition(seed, screenSize, dragged.size(), gap, margin);
+  const auto vacant =
+      pinPackedPosition(seed, screenSize, localDragged.size(), gap, margin);
   if (vacant)
-    stack.push_back(QRect(*vacant, dragged.size()));
+    stack.push_back(QRect(*vacant, localDragged.size()));
   // The pins' live positions count too: a stack that has not packed down
   // yet is still the stack the user sees and aims for.
   for (const auto &pair : column)
     stack.push_back(pair.second);
   // The region a drag folds back into is the whole column band: the
-  // bounding box of every pin and seat, which always reaches the bottom
+  // bounding box of every pin and seat, which always reaches the anchor
   // corner because packing anchors there. Anywhere inside it is where some
   // pin would live, not just the dragged pin's own former spot; only fully
   // outside it stays out.
   QRect band;
   for (const QRect &rect : stack)
     band |= rect;
-  if (!dragged.intersects(band))
+  if (!localDragged.intersects(band))
     return plan;
   // Choose the column with the largest horizontal overlap, then order
   // vertically within it. Earlier columns remain ahead of the insertion.
   int columnRight = screenSize.width() - margin - 1;
   int overlap = 0;
   for (const QRect &seat : stack) {
-    const int width = std::max(0, std::min(seat.right(), dragged.right()) -
-                                     std::max(seat.left(), dragged.left()) + 1);
+    const int width = std::max(0, std::min(seat.right(), localDragged.right()) -
+                                     std::max(seat.left(), localDragged.left()) + 1);
     if (width > overlap) {
       overlap = width;
       columnRight = seat.right();
@@ -220,19 +276,19 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
   for (const QRect &seat : packed)
     if (seat.right() > columnRight + 6 ||
         (std::abs(seat.right() - columnRight) <= 6 &&
-         seat.center().y() > dragged.center().y()))
+         seat.center().y() > localDragged.center().y()))
       ++index;
   plan.index = index;
 
   // Pack again with a dragged-sized hole at the insertion point.
-  seed = blockers;
+  seed = localBlockers;
   for (int position = 0; position < column.size(); ++position) {
     if (position == index) {
       const auto at =
-          pinPackedPosition(seed, screenSize, dragged.size(), gap, margin);
+          pinPackedPosition(seed, screenSize, localDragged.size(), gap, margin);
       if (!at)
         return {};
-      plan.spot = QRect(*at, dragged.size());
+      plan.spot = QRect(*at, localDragged.size());
       seed.push_back(plan.spot);
     }
     const auto &pair = column.at(position);
@@ -245,20 +301,27 @@ PinInsertionPlan pinInsertionPlan(QVector<QPair<QString, QRect>> column,
   }
   if (index == column.size()) {
     const auto at =
-        pinPackedPosition(seed, screenSize, dragged.size(), gap, margin);
+        pinPackedPosition(seed, screenSize, localDragged.size(), gap, margin);
     if (!at)
       return {};
-    plan.spot = QRect(*at, dragged.size());
+    plan.spot = QRect(*at, localDragged.size());
+  }
+  if (corner != PinCorner::BottomRight) {
+    plan.spot = mirrorRectForCorner(plan.spot, screenSize, corner);
+    for (auto &entry : plan.spread)
+      entry.second = mirrorRectForCorner(entry.second, screenSize, corner);
   }
   return plan;
 }
 
-bool pinInColumn(const QRect &rect, const QSize &screenSize, int margin, int gap) {
+bool pinInColumn(const QRect &rect, const QSize &screenSize, int margin, int gap,
+                 PinCorner corner) {
   constexpr int tolerance = 6;
-  const int stride = rect.width() + gap;
-  if (stride <= 0 || rect.left() < margin - tolerance)
+  const QRect local = mirrorRectForCorner(rect, screenSize, corner);
+  const int stride = local.width() + gap;
+  if (stride <= 0 || local.left() < margin - tolerance)
     return false;
-  const int offset = screenSize.width() - margin - rect.right() - 1;
+  const int offset = screenSize.width() - margin - local.right() - 1;
   const int column = std::max(0, qRound(qreal(offset) / stride));
   return std::abs(offset - column * stride) <= tolerance;
 }

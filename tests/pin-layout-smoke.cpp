@@ -2,13 +2,16 @@
 #include "pin-layout-smoke.hpp"
 
 #include "card-stack.hpp"
+#include "output-config.hpp"
 #include "pin-layout.hpp"
 #include "cli-path.hpp"
 #include <QCommandLineParser>
+#include <QFile>
 #include <QJsonArray>
 #include <QImage>
 #include <QRectF>
 #include <QPainter>
+#include <QTemporaryDir>
 #include <QTransform>
 #include <QtTypes>
 #include <Qt>
@@ -513,6 +516,226 @@ bool runPinLayoutSmoke(QString &error) {
   if (pinMonitorWorkArea(rotated) != QRect(-1040, 230, 1020, 1880)) {
     error = QStringLiteral("Reserved edges were scaled or rotated a second time");
     return false;
+  }
+
+  // [preview] corner config parsing: all four corners, case/whitespace
+  // tolerance, comment lines, and fallback to bottom-right for absent or
+  // unrecognized inputs.
+  QTemporaryDir configDir;
+  if (!configDir.isValid()) {
+    error = QStringLiteral("Could not create temporary directory for preview config test");
+    return false;
+  }
+  const QString configPath = configDir.filePath(QStringLiteral("omasnap.conf"));
+  if (loadPreviewCorner(configPath) != PinCorner::BottomRight) {
+    error = QStringLiteral("Missing config file did not default to bottom-right");
+    return false;
+  }
+  const auto writeConfig = [&](const QByteArray &contents) {
+    QFile file(configPath);
+    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+           file.write(contents) == contents.size();
+  };
+  const QList<QPair<QByteArray, PinCorner>> configCases{
+      {"[output]\ndirectory = /tmp\n", PinCorner::BottomRight},
+      {"[preview]\n", PinCorner::BottomRight},
+      {"[preview]\ncorner = bottom-right\n", PinCorner::BottomRight},
+      {"[preview]\n# bottom-right (default), bottom-left, top-right, top-left\ncorner = bottom-left\n",
+       PinCorner::BottomLeft},
+      {"[preview]\ncorner = top-right\n", PinCorner::TopRight},
+      {"[preview]\ncorner = top-left\n", PinCorner::TopLeft},
+      {"[preview]\ncorner =   Bottom-Left  \n", PinCorner::BottomLeft},
+      {"[preview]\ncorner = TOP-RIGHT\n", PinCorner::TopRight},
+      {"[preview]\ncorner = \"  Top-Left  \"\n", PinCorner::TopLeft},
+      {"[preview]\ncorner = BOTTOM-RIGHT\n", PinCorner::BottomRight},
+      {"[preview]\ncorner = center\n", PinCorner::BottomRight},
+      {"[preview]\ncorner = left\n", PinCorner::BottomRight},
+      {"[preview]\ncorner = \n", PinCorner::BottomRight}};
+  for (const auto &[contents, expected] : configCases) {
+    if (!writeConfig(contents)) {
+      error = QStringLiteral("Could not write temporary preview config");
+      return false;
+    }
+    if (loadPreviewCorner(configPath) != expected) {
+      error = QStringLiteral("[preview] corner parsed unexpectedly for: %1")
+                  .arg(QString::fromUtf8(contents).trimmed());
+      return false;
+    }
+  }
+
+  // Packing, folding, fan-out, column wrapping, column membership, insertion
+  // plans, and reserved bar insets mirror cleanly to all four corners.
+  struct CornerCase {
+    const char *name;
+    PinCorner corner;
+    QPoint slot0;
+    QPoint slot1;
+    QPoint slot2;
+    QPoint wrap0;
+    QPoint wrap1;
+    QPoint folded1;
+    QPoint folded2;
+    QRect oddBlocker;
+    QPoint oddNext;
+    QRect freePin;
+    QRect oddWidthInColumn;
+    QRect offColumn;
+    QRect oppositeEdge;
+    QRect betweenDrag;
+    QRect cornerDrag;
+    QRect grazingDrag;
+    QRect clearDrag;
+    QRect emptyHit;
+    QRect emptyMiss;
+    QRect wrappedDrag;
+    QPoint barPacked;
+  };
+  const QList<CornerCase> cornerCases{
+      {"bottom-right", PinCorner::BottomRight,
+       {286, 206}, {286, 116}, {286, 26}, {176, 206}, {176, 116},
+       {286, 194}, {286, 182},
+       {280, 150, 110, 130}, {286, 60}, {260, 195, 40, 20},
+       {282, 140, 104, 120}, {200, 26, 100, 80}, {14, 26, 100, 80},
+       {286, 140, 100, 80}, {286, 216, 100, 80},
+       {200, 140, 100, 80}, {120, 140, 100, 80},
+       {240, 180, 100, 80}, {60, 60, 100, 80},
+       {176, 110, 100, 80}, {2828, 1561}},
+      {"bottom-left", PinCorner::BottomLeft,
+       {14, 206}, {14, 116}, {14, 26}, {124, 206}, {124, 116},
+       {14, 194}, {14, 182},
+       {10, 150, 110, 130}, {14, 60}, {100, 195, 40, 20},
+       {14, 140, 104, 120}, {100, 26, 100, 80}, {286, 26, 100, 80},
+       {14, 140, 100, 80}, {14, 216, 100, 80},
+       {100, 140, 100, 80}, {180, 140, 100, 80},
+       {60, 180, 100, 80}, {240, 60, 100, 80},
+       {124, 110, 100, 80}, {50, 1561}},
+      {"top-right", PinCorner::TopRight,
+       {286, 14}, {286, 104}, {286, 194}, {176, 14}, {176, 104},
+       {286, 26}, {286, 38},
+       {280, 20, 110, 130}, {286, 160}, {260, 85, 40, 20},
+       {282, 40, 104, 120}, {200, 194, 100, 80}, {14, 194, 100, 80},
+       {286, 80, 100, 80}, {286, 4, 100, 80},
+       {200, 80, 100, 80}, {120, 80, 100, 80},
+       {240, 40, 100, 80}, {60, 160, 100, 80},
+       {176, 110, 100, 80}, {2828, 40}},
+      {"top-left", PinCorner::TopLeft,
+       {14, 14}, {14, 104}, {14, 194}, {124, 14}, {124, 104},
+       {14, 26}, {14, 38},
+       {10, 20, 110, 130}, {14, 160}, {100, 85, 40, 20},
+       {14, 40, 104, 120}, {100, 194, 100, 80}, {286, 194, 100, 80},
+       {14, 80, 100, 80}, {14, 4, 100, 80},
+       {100, 80, 100, 80}, {180, 80, 100, 80},
+       {60, 40, 100, 80}, {240, 160, 100, 80},
+       {124, 110, 100, 80}, {50, 40}}};
+  monitor.insert(QStringLiteral("reserved"), QJsonArray{36, 26, 30, 40});
+  const QRect barArea = pinMonitorWorkArea(monitor);
+  for (const auto &c : cornerCases) {
+    const QString label = QString::fromLatin1(c.name);
+    if (pinPackedPosition({}, screen, pin, 10, 14, c.corner) != c.slot0 ||
+        pinPackedPosition({QRect(c.slot0, pin)}, screen, pin, 10, 14, c.corner) != c.slot1 ||
+        pinPackedPosition({c.oddBlocker}, screen, pin, 10, 14, c.corner) != c.oddNext ||
+        pinPackedPosition({QRect(c.slot0, pin), QRect(c.slot1, pin), QRect(c.slot2, pin)},
+                          screen, pin, 10, 14, c.corner) != c.wrap0) {
+      error = QStringLiteral("Packing failed for corner %1").arg(label);
+      return false;
+    }
+    const auto barPos = pinPackedPosition({}, barArea.size(), preview, 10, 14, c.corner);
+    if (!barPos || *barPos + barArea.topLeft() != c.barPacked) {
+      error = QStringLiteral("Bar-inset corner packing failed for %1").arg(label);
+      return false;
+    }
+
+    const auto cornerFolded = pinStackLayout(deck, {}, screen, 10, 14, false, c.corner);
+    const auto cornerFanned = pinStackLayout(deck, {}, screen, 10, 14, true, c.corner);
+    if (cornerFolded.size() != 3 || cornerFanned.size() != 3 ||
+        cornerFolded.at(0).second != QRect(c.slot0, pin) ||
+        cornerFolded.at(1).second != QRect(c.folded1, pin) ||
+        cornerFolded.at(2).second != QRect(c.folded2, pin) ||
+        cornerFanned.at(0).second != QRect(c.slot0, pin) ||
+        cornerFanned.at(1).second != QRect(c.slot1, pin) ||
+        cornerFanned.at(2).second != QRect(c.slot2, pin) ||
+        pinStackLayout(cornerFanned, {}, screen, 10, 14, false, c.corner) != cornerFolded ||
+        pinStackLayout(cornerFolded, {}, screen, 10, 14, true, c.corner) != cornerFanned) {
+      error = QStringLiteral("Deck fold/fan layout failed for corner %1").arg(label);
+      return false;
+    }
+
+    const auto cornerWrappedFan = pinStackLayout(wrappedDeck, {}, screen, 10, 14, true, c.corner);
+    const auto cornerWrappedFold = pinStackLayout(wrappedDeck, {}, screen, 10, 14, false, c.corner);
+    if (cornerWrappedFan.size() != 4 || cornerWrappedFold.size() != 4 ||
+        cornerWrappedFan.at(3).second != QRect(c.wrap0, pin) ||
+        cornerWrappedFold.at(3).second != QRect(c.wrap0, pin)) {
+      error = QStringLiteral("Wrapped column layout failed for corner %1").arg(label);
+      return false;
+    }
+
+    for (const bool expanded : {false, true}) {
+      const auto beside = pinStackLayout(deck, {c.freePin}, screen, 10, 14, expanded, c.corner);
+      if (beside.size() != 3) {
+        error = QStringLiteral("Free pin blocked deck layout for corner %1").arg(label);
+        return false;
+      }
+      for (const auto &card : beside) {
+        if (card.second.intersects(c.freePin)) {
+          error = QStringLiteral("Deck covered free pin for corner %1").arg(label);
+          return false;
+        }
+      }
+    }
+
+    if (!pinInColumn(QRect(c.slot0, pin), screen, 14, 10, c.corner) ||
+        !pinInColumn(QRect(c.wrap0, pin), screen, 14, 10, c.corner) ||
+        !pinInColumn(c.oddWidthInColumn, screen, 14, 10, c.corner) ||
+        pinInColumn(c.offColumn, screen, 14, 10, c.corner) ||
+        pinInColumn(c.oppositeEdge, screen, 14, 10, c.corner)) {
+      error = QStringLiteral("Column membership failed for corner %1").arg(label);
+      return false;
+    }
+
+    const QVector<QPair<QString, QRect>> twoCards{
+        {QStringLiteral("first"), QRect(c.slot0, pin)},
+        {QStringLiteral("second"), QRect(c.slot1, pin)}};
+    const auto insBetween =
+        pinInsertionPlan(twoCards, {}, c.betweenDrag, screen, 10, 14, c.corner);
+    if (insBetween.index != 1 || insBetween.spot != QRect(c.slot1, pin) ||
+        insBetween.spread.size() != 2 ||
+        insBetween.spread.at(0) != QPair(QStringLiteral("first"), QRect(c.slot0, pin)) ||
+        insBetween.spread.at(1) != QPair(QStringLiteral("second"), QRect(c.slot2, pin))) {
+      error = QStringLiteral("Between-card insertion failed for corner %1").arg(label);
+      return false;
+    }
+    const auto insCorner =
+        pinInsertionPlan(twoCards, {}, c.cornerDrag, screen, 10, 14, c.corner);
+    if (insCorner.index != 0 || insCorner.spot != QRect(c.slot0, pin) ||
+        insCorner.spread.size() != 2 ||
+        insCorner.spread.at(0) != QPair(QStringLiteral("first"), QRect(c.slot1, pin)) ||
+        insCorner.spread.at(1) != QPair(QStringLiteral("second"), QRect(c.slot2, pin))) {
+      error = QStringLiteral("Corner-slot insertion failed for corner %1").arg(label);
+      return false;
+    }
+    if (pinInsertionPlan(twoCards, {}, c.grazingDrag, screen, 10, 14, c.corner).index != 1 ||
+        pinInsertionPlan(twoCards, {}, c.clearDrag, screen, 10, 14, c.corner).index != -1) {
+      error = QStringLiteral("Insertion snap zone failed for corner %1").arg(label);
+      return false;
+    }
+    const auto insEmpty =
+        pinInsertionPlan(emptyColumn, {}, c.emptyHit, screen, 10, 14, c.corner);
+    if (insEmpty.index != 0 || insEmpty.spot != QRect(c.slot0, pin) ||
+        pinInsertionPlan(emptyColumn, {}, c.emptyMiss, screen, 10, 14, c.corner).index != -1) {
+      error = QStringLiteral("Empty-stack insertion failed for corner %1").arg(label);
+      return false;
+    }
+    const QVector<QPair<QString, QRect>> fourCards{
+        {QStringLiteral("a"), QRect(c.slot0, pin)},
+        {QStringLiteral("b"), QRect(c.slot1, pin)},
+        {QStringLiteral("c"), QRect(c.slot2, pin)},
+        {QStringLiteral("d"), QRect(c.wrap0, pin)}};
+    const auto insWrapped =
+        pinInsertionPlan(fourCards, {}, c.wrappedDrag, screen, 10, 14, c.corner);
+    if (insWrapped.index != 4 || insWrapped.spot != QRect(c.wrap1, pin)) {
+      error = QStringLiteral("Wrapped-column insertion failed for corner %1").arg(label);
+      return false;
+    }
   }
   return true;
 }
