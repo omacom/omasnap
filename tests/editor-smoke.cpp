@@ -12971,10 +12971,10 @@ int main(int argc, char **argv) {
     application.processEvents();
     QVector<QRectF> seen;
     for (const char *action :
-         {"undo", "redo", "background", "palette", "tool-select", "tool-line",
-          "tool-freehand", "tool-highlighter", "tool-marker", "tool-rectangle",
-          "tool-spotlight", "tool-redact", "tool-cut", "tool-text", "tool-ocr",
-          "pin", "copy", "both", "save", "close"}) {
+         {"undo", "redo", "background", "palette", "tool-select", "tool-arrow",
+          "tool-line", "tool-freehand", "tool-highlighter", "tool-marker",
+          "tool-rectangle", "tool-spotlight", "tool-redact", "tool-cut",
+          "tool-text", "tool-ocr", "pin", "copy", "both", "save", "close"}) {
       const QRectF button =
           editor.toolbarButtonRectForTest(QString::fromLatin1(action));
       bool clear = button.width() >= 24 && button.height() >= 24 &&
