@@ -2087,6 +2087,8 @@ QRectF CaptureEditor::toolbarTooltipAnchor(const QRectF &button) const {
   qreal bottom = toolbarTop() + toolbarHeight(width());
   if (colorPaletteOpen_)
     bottom = std::max(bottom, colorPaletteRect().bottom());
+  if (customColorPickerOpen_)
+    bottom = std::max(bottom, customColorPanelRect().bottom());
   if (shapeMenuOpen_)
     bottom = std::max(bottom, shapeMenuRect().bottom());
   if (textSizeMenuOpen_)
