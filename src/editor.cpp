@@ -9,6 +9,7 @@
 #include "stitch.hpp"
 #include "icons.hpp"
 #include "eyedropper.hpp"
+#include "monitor-span.hpp"
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-layer.hpp"
@@ -700,38 +701,6 @@ QString formatPixelPoint(const QPointF &point) {
   return QStringLiteral("%1, %2").arg(qRound(point.x())).arg(qRound(point.y()));
 }
 
-/**
- * Draws the measurement readout below-right of the pointer, flipping to the
- * opposite side instead of clipping at an overlay edge. Digits use the fixed
- * font so a live drag does not jitter the pill width per frame.
- */
-void drawMeasureBadge(QPainter &painter, const QRect &bounds,
-                      const QPointF &cursor, const QString &text) {
-  if (text.isEmpty())
-    return;
-  painter.setFont(chromeMonoFont(12, true));
-  const qreal width = painter.fontMetrics().horizontalAdvance(text) + 16;
-  constexpr qreal height = 22;
-  constexpr qreal gap = 15;
-  constexpr qreal margin = 6;
-  qreal x = cursor.x() + gap;
-  if (x + width > bounds.width() - margin)
-    x = cursor.x() - gap - width;
-  qreal y = cursor.y() + gap;
-  if (y + height > bounds.height() - margin)
-    y = cursor.y() - gap - height;
-  const QRectF pill(
-      std::clamp(x, margin, std::max(margin, bounds.width() - width - margin)),
-      std::clamp(y, margin,
-                 std::max(margin, bounds.height() - height - margin)),
-      width, height);
-  painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
-  painter.setBrush(chromeTheme().surface);
-  painter.drawRoundedRect(pill, 6, 6);
-  painter.setPen(chromeTheme().foreground);
-  painter.drawText(pill, Qt::AlignCenter, text);
-}
-
 QString backgroundName(BackgroundStyle style) {
   switch (style) {
   case BackgroundStyle::None:
@@ -1028,6 +997,10 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
               presentMonitorVeil(monitorsWatcher_.resultAt(index));
           });
 
+  connect(&spanCompositeWatcher_,
+          &QFutureWatcher<MonitorSpanComposite>::finished, this,
+          [this] { completeSpanComposite(); });
+
   captureMode_ = mode;
   smartMode_ = mode == CaptureMode::Smart;
   liveMonitor_ = capture_.monitor;
@@ -1124,8 +1097,10 @@ CaptureEditor::~CaptureEditor() {
   disconnect(&finishWatcher_, nullptr, this, nullptr);
   disconnect(&pinWatcher_, nullptr, this, nullptr);
   disconnect(&clipboardCopyWatcher_, nullptr, this, nullptr);
+  disconnect(&spanCompositeWatcher_, nullptr, this, nullptr);
   finishWatcher_.waitForFinished();
   pinWatcher_.waitForFinished();
+  spanCompositeWatcher_.waitForFinished();
   dismissFuture_.waitForFinished();
   clipboardCopyWatcher_.waitForFinished();
   if (!pendingClipboardHex_.isEmpty()) {
@@ -2112,7 +2087,7 @@ constexpr std::array<RegionAspect, 4> kRegionAspects{{
 
 QRectF CaptureEditor::normalizedSelection(const QPointF &first,
                                           const QPointF &second) const {
-  const QRectF bounds(QPointF(), QSizeF(width(), height()));
+  const QRectF bounds = selectionBounds();
   const QPointF a(std::clamp(first.x(), bounds.left(), bounds.right()),
                   std::clamp(first.y(), bounds.top(), bounds.bottom()));
   const RegionAspect &aspect = kRegionAspects.at(regionAspect_);
@@ -2143,8 +2118,10 @@ QString CaptureEditor::regionAspectLabel() const {
 void CaptureEditor::cycleRegionAspect(bool forward) {
   const int count = static_cast<int>(kRegionAspects.size());
   regionAspect_ = (regionAspect_ + (forward ? 1 : count - 1)) % count;
-  if (dragging_)
+  if (dragging_) {
     selection_ = normalizedSelection(dragStart_, cursor_);
+    syncVeilSelectionOverlay();
+  }
   setStatus(regionAspect_ == 0
                 ? QStringLiteral("Free area · Tab locks an aspect ratio")
                 : QStringLiteral("%1 area · Tab cycles aspect ratios")
@@ -2604,8 +2581,19 @@ QString CaptureEditor::measurementText() const {
     }
     // A fresh drag reads 0 × 0 rather than falling back to the pointer
     // position: the number must track the frame the moment it starts.
-    if (dragging_ || !selection_.isEmpty())
+    if (dragging_ || !selection_.isEmpty()) {
+      const QRectF localBounds(QPointF(), QSizeF(width(), height()));
+      if (!scrollMode_ && !selection_.isEmpty() &&
+          !localBounds.contains(selection_) &&
+          !capture_.monitor.geometry.isEmpty()) {
+        const QSize spanPixels = monitorSpanPixelSize(
+            capturedMonitors(),
+            selection_.translated(capture_.monitor.geometry.topLeft()));
+        if (!spanPixels.isEmpty())
+          return formatPixelSize(QSizeF(spanPixels));
+      }
       return formatPixelSize(sourceRect(selection_).size());
+    }
     return formatPixelPoint(sourcePoint(cursor_));
   }
   if (tool_ == Tool::Select && dragging_ &&
@@ -3672,6 +3660,7 @@ void CaptureEditor::handleEscape() {
     }
     dragging_ = false;
     selection_ = {};
+    clearVeilSelectionOverlays();
     resumeMonitorMove();
     if (smartMode_)
       hoveredWindow_ = windowAt(cursor_);
@@ -5475,6 +5464,8 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
       hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
     else if (dragging_)
       selection_ = normalizedSelection(dragStart_, cursor_);
+    if (dragging_)
+      syncVeilSelectionOverlay();
     if (!dragging_)
       updatePointerCursor();
   } else {
@@ -5822,6 +5813,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       if (dragging_) {
         dragging_ = false;
         selection_ = {};
+        clearVeilSelectionOverlays();
         resumeMonitorMove();
         if (smartMode_)
           hoveredWindow_ = windowAt(cursor_);
@@ -6221,11 +6213,12 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
   if (phase_ == Phase::Select) {
     selection_ = normalizedSelection(dragStart_, event->position());
     dragging_ = false;
-    resumeMonitorMove();
     const qreal selectedArea = selection_.width() * selection_.height();
     if (smartMode_ && (selectedArea < 20.0 || selection_.width() < 2.0 ||
                        selection_.height() < 2.0)) {
       selection_ = {};
+      clearVeilSelectionOverlays();
+      resumeMonitorMove();
       const int window = windowAt(event->position());
       if (window >= 0)
         chooseWindow(window);
@@ -6236,6 +6229,59 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       return;
     }
     if (selection_.width() >= 2 && selection_.height() >= 2) {
+      const QRectF localBounds(QPointF(), QSizeF(width(), height()));
+      const bool extendsOutside =
+          !scrollMode_ && !localBounds.contains(selection_) &&
+          !capture_.monitor.geometry.isEmpty();
+      if (extendsOutside) {
+        const QVector<CaptureData> monitors = capturedMonitors();
+        const QRectF globalSelection =
+            selection_.translated(capture_.monitor.geometry.topLeft());
+        const QVector<const CaptureData *> hits =
+            intersectingMonitors(monitors, globalSelection);
+        if (hits.isEmpty()) {
+          selection_ = {};
+          clearVeilSelectionOverlays();
+          resumeMonitorMove();
+          updatePointerCursor();
+          update();
+          return;
+        }
+        if (hits.size() == 1) {
+          const CaptureData target = *hits.first();
+          clearVeilSelectionOverlays();
+          if (target.monitor.name != capture_.monitor.name)
+            adoptScreen(target);
+          const QRectF localRegion =
+              globalSelection.translated(-target.monitor.geometry.topLeft())
+                  .intersected(QRectF(QPointF(), target.previewSize));
+          if (localRegion.width() >= 2 && localRegion.height() >= 2) {
+            resumeMonitorMove();
+            commitRegion(localRegion,
+                         QStringLiteral("Area selected · Select moves layers · "
+                                        "wheel zooms · outer handles crop"));
+          } else {
+            selection_ = {};
+            resumeMonitorMove();
+          }
+          updatePointerCursor();
+          update();
+          return;
+        }
+        // Selection spans two or more monitors: composite off the UI thread
+        // while keeping the frozen veils up until the editor or export starts.
+        busy_ = true;
+        setStatus(QStringLiteral("Compositing selection…"));
+        spanCompositeWatcher_.setFuture(QtConcurrent::run(
+            [monitors, globalSelection] {
+              return compositeMonitorSpan(monitors, globalSelection);
+            }));
+        updatePointerCursor();
+        update();
+        return;
+      }
+      clearVeilSelectionOverlays();
+      resumeMonitorMove();
       // Remember the drawn region for this session, so R can bring it back
       // on the next capture. A convenience, so failing to write is no error.
       const QString path = storedCaptureRegionPath();
@@ -6249,6 +6295,9 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       commitRegion(selection_,
                    QStringLiteral("Area selected · Select moves layers · wheel "
                                   "zooms · outer handles crop"));
+    } else {
+      clearVeilSelectionOverlays();
+      resumeMonitorMove();
     }
     updatePointerCursor();
     update();
@@ -6880,6 +6929,7 @@ void CaptureEditor::setScrollMode(bool enabled) {
     windowMode_ = false;
   dragging_ = false;
   selection_ = {};
+  clearVeilSelectionOverlays();
   resumeMonitorMove();
   hoveredWindow_ = -1;
   setStatus(enabled ? QStringLiteral("Drag to select a scrolling region · the "
@@ -6971,7 +7021,8 @@ void CaptureEditor::adoptStitched(const QImage &image) {
 }
 
 void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
-                               const QString &status) {
+                               const QString &status,
+                               QVector<WindowTarget> windows) {
   pinDocument_.reset();
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
@@ -6993,6 +7044,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   const MonitorInfo live = liveMonitor_;
   describeFileCapture(capture_, std::move(image), log);
   capture_.monitor.name = live.name;
+  capture_.windows = std::move(windows);
   liveMonitor_ = live;
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
@@ -7100,6 +7152,8 @@ void CaptureEditor::presentMonitorVeil(CaptureData capture) {
     return;
   }
   veils_.push_back(veil);
+  if (phase_ == Phase::Select && dragging_)
+    syncVeilSelectionOverlay();
 }
 
 const MonitorVeil *CaptureEditor::monitorVeil(const QString &name) const {
@@ -7213,6 +7267,76 @@ void CaptureEditor::releaseMonitorVeils() {
   monitorMovePending_ = false;
   monitorsWatcher_.cancel();
   qDeleteAll(std::exchange(veils_, {}));
+}
+
+QVector<CaptureData> CaptureEditor::capturedMonitors() const {
+  QVector<CaptureData> monitors;
+  monitors.reserve(veils_.size() + 1);
+  if (!capture_.source.isNull() && !capture_.monitor.geometry.isEmpty())
+    monitors.push_back(capture_);
+  for (const MonitorVeil *veil : veils_) {
+    const CaptureData &other = veil->capture();
+    if (other.monitor.name == capture_.monitor.name)
+      continue;
+    if (!other.source.isNull() && !other.monitor.geometry.isEmpty())
+      monitors.push_back(other);
+  }
+  return monitors;
+}
+
+QRectF CaptureEditor::selectionBounds() const {
+  const QRectF localBounds(QPointF(), QSizeF(width(), height()));
+  if (scrollMode_ || capture_.monitor.geometry.isEmpty())
+    return localBounds;
+  const QVector<CaptureData> monitors = capturedMonitors();
+  if (monitors.size() < 2)
+    return localBounds;
+  const QRectF desktop = capturedDesktopBounds(monitors);
+  if (desktop.isEmpty())
+    return localBounds;
+  return desktop.translated(-capture_.monitor.geometry.topLeft());
+}
+
+void CaptureEditor::syncVeilSelectionOverlay() {
+  if (veils_.isEmpty() || capture_.monitor.geometry.isEmpty())
+    return;
+  const QPoint origin = capture_.monitor.geometry.topLeft();
+  const QRectF globalSelection =
+      selection_.isEmpty() ? QRectF() : selection_.translated(origin);
+  const QPointF globalCursor = cursor_ + QPointF(origin);
+  const QString badge = measurementText();
+  for (MonitorVeil *veil : veils_) {
+    if (veil->capture().monitor.name == capture_.monitor.name)
+      continue;
+    veil->setSelectionOverlay(globalSelection, globalCursor, badge);
+  }
+}
+
+void CaptureEditor::clearVeilSelectionOverlays() {
+  for (MonitorVeil *veil : veils_)
+    veil->clearSelectionOverlay();
+}
+
+void CaptureEditor::completeSpanComposite() {
+  busy_ = false;
+  clearVeilSelectionOverlays();
+  if (phase_ != Phase::Select)
+    return;
+  MonitorSpanComposite result = spanCompositeWatcher_.result();
+  if (result.image.isNull()) {
+    selection_ = {};
+    resumeMonitorMove();
+    setStatus(QStringLiteral("Drag to select an area"));
+    updatePointerCursor();
+    update();
+    return;
+  }
+  OperationLog log;
+  log.previewSize = result.previewSize;
+  adoptImage(std::move(result.image), std::move(log), CaptureMode::Region,
+             QStringLiteral("Area selected · Select moves layers · wheel "
+                            "zooms · outer handles crop"),
+             std::move(result.windows));
 }
 
 void CaptureEditor::returnToSelect() {
@@ -7624,10 +7748,17 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     const QRectF destHole = previewCoordinates
                                 ? mapPreviewToWidget(previewHole)
                                 : selection_;
-    painter.save();
-    painter.setClipRect(destHole, Qt::IntersectClip);
-    painter.drawImage(destHole, capture_.source, sourceRect(previewHole));
-    painter.restore();
+    const QRectF visibleDest = destHole.intersected(QRectF(rect()));
+    if (!visibleDest.isEmpty()) {
+      const QRectF visiblePreview =
+          visibleDest == destHole ? previewHole
+                                  : mapWidgetToPreview(visibleDest);
+      painter.save();
+      painter.setClipRect(visibleDest, Qt::IntersectClip);
+      painter.drawImage(visibleDest, capture_.source,
+                        sourceRect(visiblePreview));
+      painter.restore();
+    }
   }
 
   if (windowMode_) {
@@ -7663,7 +7794,10 @@ void CaptureEditor::paintSelect(QPainter &painter) {
   if (!exporting)
     paintRecents(painter);
   drawStatusPill(painter, rect(), status_);
-  if (!exporting)
+  const bool cursorOnOtherVeil =
+      dragging_ && !QRectF(rect()).contains(cursor_) &&
+      monitorVeilAt(cursor_) != nullptr;
+  if (!exporting && !cursorOnOtherVeil)
     drawMeasureBadge(painter, rect(), cursor_, measurementText());
 }
 

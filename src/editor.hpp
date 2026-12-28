@@ -4,6 +4,7 @@
 #include "background-config.hpp"
 #include "capture.hpp"
 #include "cut.hpp"
+#include "monitor-span.hpp"
 #include "overlay-chrome.hpp"
 #include "palette-config.hpp"
 #include "recent-snaps.hpp"
@@ -610,6 +611,18 @@ private:
   void moveToMonitor(CaptureData capture);
   /// Selection is over: every other monitor goes live again.
   void releaseMonitorVeils();
+  /// Deduplicated frozen captures across the overlay and sibling veils.
+  [[nodiscard]] QVector<CaptureData> capturedMonitors() const;
+  /// Selection drag bounds in overlay-local coordinates: the captured desktop
+  /// union when other monitors are frozen (except in scroll mode), else this
+  /// overlay's bounds.
+  [[nodiscard]] QRectF selectionBounds() const;
+  /// Projects the active drag selection and readout onto every sibling veil.
+  void syncVeilSelectionOverlay();
+  /// Clears any projected cross-monitor selection chrome from sibling veils.
+  void clearVeilSelectionOverlays();
+  /// Completes an off-thread multi-monitor composite when its watcher finishes.
+  void completeSpanComposite();
   /// Back from the editor to the select phase: the op log is dropped and the
   /// frozen screen is offered again for a new region or window.
   void returnToSelect();
@@ -624,9 +637,10 @@ private:
   void adoptStitched(const QImage &image);
   /// The editor's other mode of working: not a region of the frozen screen
   /// but an image handed to it, with the op log it was last edited with.
-  /// `kind` records which coordinate space produced it.
+  /// `kind` records which coordinate space produced it; `windows`, when
+  /// supplied, stays available for dominant-app export filenames.
   void adoptImage(QImage image, OperationLog log, CaptureMode kind,
-                  const QString &status);
+                  const QString &status, QVector<WindowTarget> windows = {});
   /// Leaves the select phase with a drawn region: edit it, or scroll it.
   void commitRegion(const QRectF &region, const QString &editStatus);
   /// Whether there is a live screen behind this capture to re-select from
@@ -960,6 +974,7 @@ private:
   CaptureMode pendingMode_ = CaptureMode::Region;
   /// Frozen captures of the monitors the overlay is not on, one per veil.
   QFutureWatcher<CaptureData> monitorsWatcher_;
+  QFutureWatcher<MonitorSpanComposite> spanCompositeWatcher_;
   QVector<MonitorVeil *> veils_;
   bool veilsReleased_ = false;
   /// A newly painted veil can cover the picker even if the pointer came back.

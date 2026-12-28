@@ -34,6 +34,7 @@
 #include "png.hpp"
 #include "overlay-dismissal.hpp"
 #include "overlay-layer.hpp"
+#include "monitor-span.hpp"
 #include "text-band.hpp"
 #include "transform-smoke.hpp"
 #include "eyedropper.hpp"
@@ -1261,6 +1262,276 @@ bool runDeferredCrosshairRepaintSmoke(QApplication &application, QString &error)
   return true;
 }
 
+/** Verifies pure virtual-desktop geometry and pixel compositing across same-
+ *  scale, mixed-DPI, negative-offset, and non-rectangular monitor layouts. */
+bool runCrossMonitorCompositeSmoke(QApplication &application, QString &error) {
+  Q_UNUSED(application);
+  // 1. Horizontal seam, mixed 1x + 2x HiDPI scaling, and window merging.
+  CaptureData left = monitorMoveFixture(
+      QStringLiteral("LEFT"), QRect(0, 0, 400, 300), QColor(20, 80, 200));
+  left.windows = {{QRect(100, 40, 300, 200), QStringLiteral("w-left"),
+                   QStringLiteral("Left"), QStringLiteral("left-app")}};
+
+  CaptureData right;
+  right.monitor.name = QStringLiteral("RIGHT");
+  right.monitor.geometry = QRect(400, 0, 400, 300);
+  right.monitor.pixelSize = QSize(800, 600);
+  right.monitor.scale = 2.0;
+  right.previewSize = QSize(400, 300);
+  right.source = QImage(800, 600, QImage::Format_ARGB32_Premultiplied);
+  right.source.fill(QColor(220, 90, 30));
+  right.windows = {{QRect(0, 40, 200, 200), QStringLiteral("w-right"),
+                    QStringLiteral("Right"), QStringLiteral("right-app")}};
+
+  const QVector<CaptureData> pair{left, right};
+  if (capturedDesktopBounds(pair) != QRectF(0, 0, 800, 300)) {
+    error = QStringLiteral("capturedDesktopBounds returned the wrong union");
+    return false;
+  }
+  const QRectF mixedRegion(250, 50, 300, 100);
+  if (monitorSpanPixelSize(pair, mixedRegion) != QSize(600, 200)) {
+    error = QStringLiteral(
+        "Mixed 1x/2x span size was not scaled to the highest monitor scale");
+    return false;
+  }
+  const MonitorSpanComposite mixed = compositeMonitorSpan(pair, mixedRegion);
+  if (mixed.image.size() != QSize(600, 200) ||
+      mixed.previewSize != QSize(300, 100)) {
+    error = QStringLiteral(
+        "Mixed 1x/2x composite returned unexpected pixel or logical dimensions");
+    return false;
+  }
+  if (!colorNear(mixed.image.pixelColor(299, 100), QColor(20, 80, 200), 2) ||
+      !colorNear(mixed.image.pixelColor(300, 100), QColor(220, 90, 30), 2)) {
+    error = QStringLiteral(
+        "Mixed 1x/2x composite seam pixels did not align across monitor boundary");
+    return false;
+  }
+  if (dominantAppClass(mixed.windows, QRectF(QPointF(), mixed.previewSize)) !=
+      QStringLiteral("left-app")) {
+    // Both windows cover 150x100; left appears first so tie-breaking favors it.
+    // Verify with a right-heavy crop below as well.
+    error = QStringLiteral("Composite did not preserve intersecting window metadata");
+    return false;
+  }
+  const MonitorSpanComposite rightHeavy =
+      compositeMonitorSpan(pair, QRectF(350, 50, 250, 100));
+  if (dominantAppClass(rightHeavy.windows,
+                       QRectF(QPointF(), rightHeavy.previewSize)) !=
+      QStringLiteral("right-app")) {
+    error = QStringLiteral(
+        "Composite dominant app class did not pick the larger overlapping window");
+    return false;
+  }
+
+  // 2. Negative offset + vertical offset with non-rectangular transparent gap.
+  const CaptureData negLeft = monitorMoveFixture(
+      QStringLiteral("NEG"), QRect(-400, 0, 400, 300), QColor(30, 170, 80));
+  const CaptureData tallRight = monitorMoveFixture(
+      QStringLiteral("TALL"), QRect(0, -100, 300, 500), QColor(180, 40, 160));
+  const QVector<CaptureData> staggered{negLeft, tallRight};
+  const MonitorSpanComposite gap =
+      compositeMonitorSpan(staggered, QRectF(-100, -50, 200, 150));
+  if (gap.image.size() != QSize(200, 150)) {
+    error = QStringLiteral("Staggered composite had unexpected dimensions");
+    return false;
+  }
+  // Top-left (-100..-1, -50..-1) sits in dead space above NEG: transparent.
+  if (gap.image.pixelColor(20, 20).alpha() != 0) {
+    error = QStringLiteral("Uncovered dead space in staggered composite was not transparent");
+    return false;
+  }
+  if (!colorNear(gap.image.pixelColor(20, 100), QColor(30, 170, 80), 2) ||
+      !colorNear(gap.image.pixelColor(150, 20), QColor(180, 40, 160), 2)) {
+    error = QStringLiteral("Staggered composite misplaced monitor pixels");
+    return false;
+  }
+  // Selection entirely in dead space yields a null composite cleanly.
+  if (!compositeMonitorSpan(staggered, QRectF(-300, -80, 100, 50))
+           .image.isNull()) {
+    error = QStringLiteral("Pure dead-space selection produced a non-null composite");
+    return false;
+  }
+  return true;
+}
+
+/** Dragging a region box across monitor boundaries projects the bright hole
+ *  onto sibling veils and composites both monitors off the UI thread. */
+bool runCrossMonitorDragSmoke(QApplication &application, QString &error) {
+  CaptureData first = monitorMoveFixture(
+      QStringLiteral("TEST"), QRect(0, 0, 800, 600), QColor(40, 100, 200));
+  CaptureData second = monitorMoveFixture(
+      QStringLiteral("TEST-2"), QRect(800, 0, 400, 300), QColor(200, 110, 40));
+
+  CaptureEditor editor(first, CaptureEditor::CaptureMode::Region);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  MonitorVeil *right = editor.addMonitorVeilForTest(second);
+  right->show();
+  if (!QTest::qWaitFor([&] { return right->painted(); }, 2000)) {
+    error = QStringLiteral("Sibling veil never painted before cross-monitor drag");
+    return false;
+  }
+
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(600, 100));
+  QMouseEvent drag(QEvent::MouseMove, QPointF(1000, 250), QPointF(1000, 250),
+                   Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &drag);
+  QTest::qWait(30);
+
+  if (right->projectedSelectionForTest() != QRectF(-200, 100, 400, 150)) {
+    error = QStringLiteral(
+        "Cross-monitor drag did not project the expected selection onto the sibling veil");
+    return false;
+  }
+  const QImage veilUi = right->grab().toImage();
+  const QColor insideVeil = grabLogicalPixel(veilUi, *right, QPointF(100, 175));
+  const QColor outsideVeil = grabLogicalPixel(veilUi, *right, QPointF(300, 175));
+  if (!colorNear(insideVeil, QColor(200, 110, 40), 2) ||
+      outsideVeil.red() >= insideVeil.red() - 20) {
+    error = QStringLiteral(
+        "Sibling veil did not light the selected hole while dimming the rest");
+    return false;
+  }
+  const QImage editorUi = editor.grab().toImage();
+  if (!colorNear(grabLogicalPixel(editorUi, editor, QPointF(700, 175)),
+                 QColor(40, 100, 200), 2)) {
+    error = QStringLiteral(
+        "Origin overlay did not keep its visible half of a spanning selection bright");
+    return false;
+  }
+
+  QMouseEvent release(QEvent::MouseButtonRelease, QPointF(1000, 250),
+                      QPointF(1000, 250), Qt::LeftButton, Qt::NoButton,
+                      Qt::NoModifier);
+  QApplication::sendEvent(&editor, &release);
+  if (!QTest::qWaitFor([&] { return editor.editingForTest(); }, 3000)) {
+    error = QStringLiteral(
+        "Releasing a cross-monitor drag never completed compositing into the editor");
+    return false;
+  }
+  const QImage output = editor.renderCurrentOutput();
+  if (output.size() != QSize(400, 150)) {
+    error = QStringLiteral("Cross-monitor drag output had size %1x%2, expected 400x150")
+                .arg(output.width())
+                .arg(output.height());
+    return false;
+  }
+  if (!colorNear(output.pixelColor(100, 75), QColor(40, 100, 200), 2) ||
+      !colorNear(output.pixelColor(300, 75), QColor(200, 110, 40), 2)) {
+    error = QStringLiteral(
+        "Cross-monitor drag composite did not contain both monitors' pixels");
+    return false;
+  }
+  editor.close();
+  return true;
+}
+
+/** Dragging left onto a negative-offset monitor supports right-click cancel
+ *  (clearing projected veil chrome) and compositing on release. */
+bool runCrossMonitorDragNegativeAndCancelSmoke(QApplication &application,
+                                               QString &error) {
+  const CaptureData center = monitorMoveFixture(
+      QStringLiteral("CENTER"), QRect(0, 0, 800, 600), QColor(50, 90, 180));
+  const CaptureData leftMon = monitorMoveFixture(
+      QStringLiteral("LEFT"), QRect(-400, 0, 400, 300), QColor(60, 180, 90));
+
+  CaptureEditor editor(center, CaptureEditor::CaptureMode::Region);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  MonitorVeil *leftVeil = editor.addMonitorVeilForTest(leftMon);
+  leftVeil->show();
+  if (!QTest::qWaitFor([&] { return leftVeil->painted(); }, 2000)) {
+    error = QStringLiteral("Left veil never painted before leftward drag");
+    return false;
+  }
+
+  // First drag leftward, then cancel with right-click.
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(150, 50));
+  QMouseEvent drag(QEvent::MouseMove, QPointF(-150, 200), QPointF(-150, 200),
+                   Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &drag);
+  QTest::qWait(20);
+  if (leftVeil->projectedSelectionForTest() != QRectF(250, 50, 300, 150)) {
+    error = QStringLiteral("Leftward drag did not project onto the negative-offset veil");
+    return false;
+  }
+  QTest::mouseClick(&editor, Qt::RightButton, Qt::NoModifier, QPoint(150, 50));
+  application.processEvents();
+  if (!leftVeil->projectedSelectionForTest().isEmpty() ||
+      !editor.selectingForTest()) {
+    error = QStringLiteral("Right-click cancel left projected selection on the veil");
+    return false;
+  }
+
+  // Second drag leftward and release to composite.
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(150, 50));
+  QApplication::sendEvent(&editor, &drag);
+  QMouseEvent release(QEvent::MouseButtonRelease, QPointF(-150, 200),
+                      QPointF(-150, 200), Qt::LeftButton, Qt::NoButton,
+                      Qt::NoModifier);
+  QApplication::sendEvent(&editor, &release);
+  if (!QTest::qWaitFor([&] { return editor.editingForTest(); }, 3000)) {
+    error = QStringLiteral("Leftward cross-monitor drag did not finish compositing");
+    return false;
+  }
+  const QImage output = editor.renderCurrentOutput();
+  if (output.size() != QSize(300, 150) ||
+      !colorNear(output.pixelColor(75, 75), QColor(60, 180, 90), 2) ||
+      !colorNear(output.pixelColor(225, 75), QColor(50, 90, 180), 2)) {
+    error = QStringLiteral("Leftward cross-monitor composite pixels did not match");
+    return false;
+  }
+  editor.close();
+  return true;
+}
+
+/** Scrolling capture only records one live output, so its region drag must stay
+ *  clamped to the active monitor even when sibling veils exist. */
+bool runCrossMonitorScrollClampedSmoke(QApplication &application,
+                                       QString &error) {
+  const CaptureData first = monitorMoveFixture(
+      QStringLiteral("TEST"), QRect(0, 0, 800, 600), QColor(64, 96, 128));
+  const CaptureData second = monitorMoveFixture(
+      QStringLiteral("TEST-2"), QRect(800, 0, 400, 300), QColor(128, 96, 64));
+
+  CaptureEditor editor(first, CaptureEditor::CaptureMode::Scroll);
+  editor.setSuppressSnapshots(true);
+  editor.resize(800, 600);
+  editor.show();
+  application.processEvents();
+  MonitorVeil *right = editor.addMonitorVeilForTest(second);
+  right->show();
+  if (!QTest::qWaitFor([&] { return right->painted(); }, 2000)) {
+    error = QStringLiteral("Sibling veil never painted for scroll clamp check");
+    return false;
+  }
+
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(600, 100));
+  QMouseEvent drag(QEvent::MouseMove, QPointF(1000, 250), QPointF(1000, 250),
+                   Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&editor, &drag);
+  QTest::qWait(20);
+  if (editor.currentSelection() != QRectF(600, 100, 200, 150)) {
+    error = QStringLiteral("Scroll-mode drag was not clamped to the active monitor");
+    return false;
+  }
+  if (!right->projectedSelectionForTest().isEmpty() &&
+      !right->projectedSelectionForTest()
+           .intersected(QRectF(right->rect()))
+           .isEmpty()) {
+    error = QStringLiteral("Scroll-mode drag projected a visible hole onto a sibling veil");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Escape);
+  editor.close();
+  return true;
+}
+
 int runMonitorChecks(QApplication &application, bool reportAll) {
   struct Check {
     const char *name;
@@ -1277,6 +1548,11 @@ int runMonitorChecks(QApplication &application, bool reportAll) {
       {"LatestHeldMonitorMove", runLatestHeldMonitorMoveSmoke, 244},
       {"DeferredCrosshairRepaint", runDeferredCrosshairRepaintSmoke, 245},
       {"VeilPointerMove", runVeilPointerMoveSmoke, 246},
+      {"CrossMonitorComposite", runCrossMonitorCompositeSmoke, 247},
+      {"CrossMonitorDrag", runCrossMonitorDragSmoke, 248},
+      {"CrossMonitorDragNegativeAndCancel",
+       runCrossMonitorDragNegativeAndCancelSmoke, 249},
+      {"CrossMonitorScrollClamped", runCrossMonitorScrollClampedSmoke, 250},
   };
   int status = 0;
   for (const auto &check : checks) {

@@ -414,7 +414,7 @@ the toolbar, giving that space back to the capture when hidden.
 
 The default smart picker infers the capture kind from the gesture. Drag for a region, click a window for that window, or click open space for the full monitor. Whatever is lit is what will be captured.
 
-The picker starts on the focused monitor, then freezes and dims the other monitors as their captures finish. Move the pointer to another monitor before starting a selection to capture there. After returning from the editor or canceling a scrolling capture, selection is limited to the current monitor.
+The picker starts on the focused monitor, then freezes and dims the other monitors as their captures finish. Move the pointer to another monitor before starting a selection to capture there, or drag a region box across monitor edges to capture a composite spanning multiple monitors. After returning from the editor or canceling a scrolling capture, selection is limited to the current monitor.
 
 Press `S` before drawing to select a scrolling region; once drawn, the page
 inside it goes live and the scroll controls appear in place. A small **Scroll

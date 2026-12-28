@@ -4,6 +4,12 @@
 #include "capture.hpp"
 
 #include <QColor>
+#include <QPixmap>
+#include <QPointF>
+#include <QRectF>
+#include <QRegion>
+#include <QString>
+#include <QTimer>
 #include <QWidget>
 
 class QPaintEvent;
@@ -30,6 +36,10 @@ configureOverlayLayer(QWidget &widget, QScreen *screen, bool takesKeyboard);
  * waiting for a selection. Keyboard input stays with the picker. Pointer
  * arrival is forwarded too: newer Hyprland versions send motion to the veil
  * instead of keeping it on the picker's exclusive-keyboard surface.
+ *
+ * During a cross-monitor region drag, the picker projects the active global
+ * selection and measurement badge onto each sibling veil so the bright hole,
+ * border, and size readout continue seamlessly across monitor edges.
  */
 class MonitorVeil final : public QWidget {
   Q_OBJECT
@@ -43,6 +53,18 @@ public:
   /// Whether the frozen frame has been drawn into the surface, so the
   /// overlay can leave this monitor without the live desktop flashing.
   [[nodiscard]] bool painted() const { return painted_; }
+  /// Projects an active cross-monitor drag onto this veil. `globalSelection`
+  /// and `globalCursor` are in global logical desktop coordinates; an empty
+  /// `globalSelection` clears any projected chrome.
+  void setSelectionOverlay(const QRectF &globalSelection,
+                           const QPointF &globalCursor,
+                           const QString &measurementText);
+  /// Clears any projected cross-monitor selection and measurement badge.
+  void clearSelectionOverlay();
+  /// Projected selection in this veil's local coordinates. Test accessor.
+  [[nodiscard]] QRectF projectedSelectionForTest() const {
+    return localSelection_;
+  }
 
 signals:
   void firstPainted();
@@ -54,7 +76,20 @@ protected:
   void enterEvent(QEnterEvent *event) override;
 
 private:
+  void refreshBackdropCache();
+  [[nodiscard]] QRegion overlayDamageFor(const QRectF &selection,
+                                         const QPointF &cursor,
+                                         bool hasBadge) const;
+  void queueRepaint(const QRegion &damage);
+
   CaptureData capture_;
   QColor scrim_;
+  QPixmap dimmedBackdrop_;
+  QSize backdropSize_;
+  QRectF localSelection_;
+  QPointF localCursor_;
+  QString measurementText_;
+  QRegion pendingDamage_;
+  QTimer repaintTimer_;
   bool painted_ = false;
 };
