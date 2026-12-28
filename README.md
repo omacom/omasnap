@@ -407,7 +407,8 @@ Install the corresponding Tesseract language data before adding a language to
 Press `?` in the capture picker or fullscreen annotator for a readable shortcuts
 card in the lower left. It is off by default; once opened it stays open for later
 captures until `?` or a click on its **Shortcuts** header closes it. The card scrolls on shorter screens; `?` still types normally in a text
-annotation. The windowed editor keeps its guide above the toolbar.
+annotation. The windowed editor shares this choice and shows its guide above
+the toolbar, giving that space back to the capture when hidden.
 
 ### Capture selection
 
