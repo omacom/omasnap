@@ -38,6 +38,7 @@ struct WindowTarget {
   /** Hyprland window class (e.g. `firefox`, `org.gnome.Nautilus`). */
   QString appClass;
   bool onSpecialWorkspace = false;
+  bool pinned = false;
 };
 
 struct CaptureData {

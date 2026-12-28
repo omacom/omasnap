@@ -20,12 +20,16 @@
 #include <QRectF>
 #include <QScopeGuard>
 #include <QString>
+#include <QStringList>
 #include <QTemporaryDir>
+#include <QVector>
 #include <Qt>
 #include <QtEnvironmentVariables>
 #include <QtTypes>
+#include <QtTest/qtestkeyboard.h>
 #include <QtTest/qtestmouse.h>
 #include <QtWidgets/qtestsupport_widgets.h>
+#include <utility>
 
 namespace {
 bool writeFixture(const QString &path, const QByteArray &data) {
@@ -168,6 +172,71 @@ bool runSpecialWorkspaceSmoke(const QApplication &application, QString &error) {
         }
         editor.close();
       }
+    }
+  }
+
+  // Super+Arrows must not reach windows completely behind the special workspace.
+  monitor.insert(QStringLiteral("activeWorkspace"), QJsonObject{{QStringLiteral("id"), 7}});
+  monitor.insert(QStringLiteral("specialWorkspace"), activeWorkspace);
+  const QRect coverRect(20, 20, 760, 560);
+  const QJsonObject left = client(7, QStringLiteral("left"), QRect(20, 20, 375, 560));
+  const QJsonObject right = client(7, QStringLiteral("right"), QRect(405, 20, 375, 560));
+  const QJsonObject cover = client(-42, QStringLiteral("cover"), coverRect);
+  QJsonObject pinned = client(7, QStringLiteral("pinned"), QRect(500, 300, 100, 100));
+  pinned.insert(QStringLiteral("pinned"), true);
+  const QJsonObject coverLeft = client(-42, QStringLiteral("cover-left"), QRect(20, 20, 375, 560));
+  const QJsonObject coverRight = client(-42, QStringLiteral("cover-right"), QRect(405, 20, 375, 560));
+  const QJsonObject wide = client(7, QStringLiteral("wide"), coverRect);
+  struct CoverCase {
+    QJsonArray clients;
+    QStringList expected;
+  };
+  for (const CoverCase &coverCase : {
+           CoverCase{{cover, left, right}, {QStringLiteral("cover")}},
+           CoverCase{{left, pinned, right, cover}, {QStringLiteral("pinned"), QStringLiteral("cover")}},
+           CoverCase{{left, right, coverLeft, coverRight},
+                     {QStringLiteral("cover-left"), QStringLiteral("cover-right")}},
+           // The gap between the two special windows still shows this one.
+           CoverCase{{wide, coverLeft, coverRight},
+                     {QStringLiteral("wide"), QStringLiteral("cover-left"), QStringLiteral("cover-right")}}}) {
+    if (!writeFixture(fixtures.filePath(QStringLiteral("monitors.json")),
+                       QJsonDocument(QJsonArray{otherMonitor, monitor}).toJson()) ||
+        !writeFixture(fixtures.filePath(QStringLiteral("clients.json")), QJsonDocument(coverCase.clients).toJson())) {
+      error = QStringLiteral("Could not write covered-window data");
+      return false;
+    }
+    CaptureData capture;
+    if (!probeFocusedMonitor(reusedMonitor, error) ||
+        !captureMonitorPixels(reusedMonitor, capture, true, error))
+      return false;
+    QStringList found;
+    for (const WindowTarget &window : std::as_const(capture.windows))
+      found.push_back(window.stableId);
+    if (found != coverCase.expected) {
+      error = QStringLiteral("Expected selectable windows %1, found %2")
+                  .arg(coverCase.expected.join(QLatin1Char(',')), found.join(QLatin1Char(',')));
+      return false;
+    }
+    if (coverCase.expected.size() != 1)
+      continue;
+    for (const Qt::Key key : {Qt::Key_Left, Qt::Key_Right}) {
+      CaptureEditor editor(capture, CaptureEditor::CaptureMode::Window);
+      editor.setSuppressSnapshots(true);
+      editor.resize(800, 600);
+      editor.show();
+      if (!QTest::qWaitForWindowExposed(&editor)) {
+        error = QStringLiteral("Covered-window editor was not exposed");
+        return false;
+      }
+      QTest::mouseMove(&editor, QPoint(200, 250), 10);
+      QTest::keyClick(&editor, key, Qt::MetaModifier);
+      QTest::keyClick(&editor, Qt::Key_Return);
+      application.processEvents();
+      if (!editor.editingForTest() || editor.currentSelection() != QRectF(coverRect)) {
+        error = QStringLiteral("Super+Arrows selected a window behind the special workspace");
+        return false;
+      }
+      editor.close();
     }
   }
   return true;
