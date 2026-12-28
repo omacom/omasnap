@@ -1894,6 +1894,23 @@ bool runPointerDamageRepaintSmoke(QApplication &application, QString &error) {
     return stale;
   };
 
+  {
+    // Hovering Close replaces the Text hint all the way to the left edge.
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+    editor.resize(360, 720);
+    editor.show();
+    application.processEvents();
+    QTest::mouseMove(&editor, editor.rect().center());
+    QTest::keyClick(&editor, Qt::Key_T);
+    QTest::qWait(40);
+    QTest::mouseMove(&editor,
+                     editor.toolbarButtonCenterForTest(QStringLiteral("close")));
+    if (!QTest::qWaitFor([&] { return stalePixels(editor) <= 0; }, 500)) {
+      error = QStringLiteral("Hovering Close left part of the Text hint visible");
+      return false;
+    }
+  }
+
   for (const Case &test : cases) {
     Operation background;
     background.type = Operation::Type::Background;

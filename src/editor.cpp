@@ -5270,8 +5270,9 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
 
   for (const ToolbarButton &button : toolbarButtons()) {
     if (button.rect.contains(point)) {
-      // Includes the hover button and its longest tooltip above/below it.
-      add(toolbarTooltipAnchor(button.rect).adjusted(-260, -75, 260, 75));
+      // A wrapped tool hint can span both edges even when hovering an end button.
+      const qreal reach = toolbarStacked(width()) ? width() : 260;
+      add(toolbarTooltipAnchor(button.rect).adjusted(-reach, -75, reach, 75));
       break;
     }
   }
