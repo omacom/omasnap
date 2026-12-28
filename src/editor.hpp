@@ -560,8 +560,8 @@ private:
   toolbarButtons(QVector<QPointF> *groupDividers = nullptr,
                  bool includeSubmenus = true) const;
   [[nodiscard]] QRectF toolbarButtonRect(const QString &action) const;
-  /// The button, as tall as both rows when they are stacked, so what opens
-  /// next to it covers neither.
+  /// What a button's tooltip goes next to: the button, or when the rows are
+  /// stacked, both rows and any open menu, so the tooltip covers none of them.
   [[nodiscard]] QRectF toolbarTooltipAnchor(const QRectF &button) const;
   [[nodiscard]] QColor annotationColor() const;
   [[nodiscard]] QLineF creationSpan(const QPointF &rawEnd) const;

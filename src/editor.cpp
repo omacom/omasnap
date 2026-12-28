@@ -2076,18 +2076,22 @@ QRectF CaptureEditor::colorPaletteRect() const {
   const qreal x = std::clamp(anchor.center().x() - paletteWidth / 2.0, 8.0,
                              std::max(8.0, width() - paletteWidth - 8.0));
   // Under both rows of a stacked toolbar, not over the second.
-  return {x, toolbarTooltipAnchor(anchor).bottom() + 4, paletteWidth, 36};
+  const qreal bottom =
+      std::max(anchor.bottom(), toolbarTop() + toolbarHeight(width()));
+  return {x, bottom + 4, paletteWidth, 36};
 }
 
 QRectF CaptureEditor::toolbarTooltipAnchor(const QRectF &button) const {
-  QRectF anchor = button;
-  const qreal bottom = toolbarTop() + toolbarHeight(width());
-  // The palette's and menus' own buttons sit below the rows; leave those be.
-  if (toolbarStacked(width()) && button.top() < bottom) {
-    anchor.setTop(toolbarTop());
-    anchor.setBottom(bottom);
-  }
-  return anchor;
+  if (!toolbarStacked(width()))
+    return button;
+  qreal bottom = toolbarTop() + toolbarHeight(width());
+  if (colorPaletteOpen_)
+    bottom = std::max(bottom, colorPaletteRect().bottom());
+  if (shapeMenuOpen_)
+    bottom = std::max(bottom, shapeMenuRect().bottom());
+  if (textSizeMenuOpen_)
+    bottom = std::max(bottom, textSizePanelRect().bottom());
+  return {button.left(), toolbarTop(), button.width(), bottom - toolbarTop()};
 }
 
 QRectF CaptureEditor::customColorPanelRect() const {
