@@ -2081,9 +2081,11 @@ QRectF CaptureEditor::colorPaletteRect() const {
 
 QRectF CaptureEditor::toolbarTooltipAnchor(const QRectF &button) const {
   QRectF anchor = button;
-  if (toolbarStacked(width())) {
+  const qreal bottom = toolbarTop() + toolbarHeight(width());
+  // The palette's and menus' own buttons sit below the rows; leave those be.
+  if (toolbarStacked(width()) && button.top() < bottom) {
     anchor.setTop(toolbarTop());
-    anchor.setBottom(toolbarTop() + toolbarHeight(width()));
+    anchor.setBottom(bottom);
   }
   return anchor;
 }
