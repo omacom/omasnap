@@ -25,6 +25,7 @@
 #include "pin-layout-smoke.hpp"
 #include "stitch-smoke.hpp"
 #include "scroll-startup-smoke.hpp"
+#include "delayed-capture-smoke.hpp"
 #include "save-as-smoke.hpp"
 #include "stitch.hpp"
 #include "stroke-smoothing-smoke.hpp"
@@ -11772,7 +11773,14 @@ bool runAreaLastRegionSmoke(QApplication &application, QString &error) {
     editor.show();
     application.processEvents();
     QTest::keyClick(&editor, Qt::Key_R);
-    application.processEvents();
+    QElapsedTimer restoreTimer;
+    restoreTimer.start();
+    while (!editor.statusForTest().contains(
+               QStringLiteral("Last area restored")) &&
+           restoreTimer.elapsed() < 1000) {
+      application.processEvents(QEventLoop::AllEvents, 20);
+      QTest::qWait(10);
+    }
     if (!editor.statusForTest().contains(QStringLiteral("Last area restored"))) {
       error = QStringLiteral("R did not restore the last region");
       return false;
@@ -12972,6 +12980,14 @@ int main(int argc, char **argv) {
     return 82;
   }
   if (!runScrollStartupSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runDelayedCaptureSmoke(application, snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
+  if (!runDelayedCaptureCliSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return EXIT_FAILURE;
   }

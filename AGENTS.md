@@ -88,6 +88,8 @@ change that touches the principle, not just this summary.
 | `src/capture.cpp/.hpp` | Capture, render pipeline, output (clipboard/save/notify), source+JSON operation-log persistence, config loading glue |
 | `src/editor.cpp/.hpp` | Annotation editor: tools, vector layers, operation-log undo/redo, the select↔edit phase machine, export |
 | `src/overlay-chrome.cpp/.hpp` | Shared chrome every overlay wears: the capture-kind tab strip, hotkey legend, status pill |
+| `src/delayed-capture.cpp/.hpp` | Click-through delayed-capture countdown overlay, target outline, cursor dodge, and Hyprland layer re-raise |
+| `src/overlay-toast.cpp/.hpp` | Top-center completion toast shown when `omarchy-notifications` is occluded by another overlay layer |
 | `src/scroll-capture.cpp/.hpp` | The scroll-capture panel: region-live page, manual/auto mode, grips, stitched result |
 | `src/scroll-inject.cpp/.hpp` | Auto-scroll wheel injection (uinput / `zwlr_virtual_pointer_v1`) |
 | `src/auto-capture.cpp/.hpp`, `src/stitch.cpp/.hpp` | Pure, offline-testable frame classification and stitching |

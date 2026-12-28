@@ -1,10 +1,8 @@
-#include <QCommandLineParser>
-#include <QCommandLineOption>
 /** @fileoverview Resolves local image targets accepted by the command line. */
 #include "cli-path.hpp"
 
-#include <QCommandLineParser>
 #include <QCommandLineOption>
+#include <QCommandLineParser>
 
 #include <QFileInfo>
 #include <QUrl>
@@ -145,6 +143,13 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
       QStringLiteral("Capture a scrolling region and stitch it into one tall "
                      "image, then copy it and show a timed preview."));
   parser.addOption(scrollOption);
+  const QCommandLineOption delayOption(
+      QStringLiteral("delay"),
+      QStringLiteral("Wait this many seconds (0-60) after selecting a region, "
+                     "window, or screen before capturing live pixels, leaving "
+                     "the desktop interactive during the countdown."),
+      QStringLiteral("seconds"));
+  parser.addOption(delayOption);
   parser.addPositionalArgument(
       QStringLiteral("target"),
       QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll) or the "

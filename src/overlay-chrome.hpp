@@ -11,6 +11,17 @@
 
 class QFont;
 class QPainter;
+class QWidget;
+
+struct OverlaySafeMargins {
+  qreal left = 14.0;
+  qreal top = 38.0;
+  qreal right = 14.0;
+  qreal bottom = 14.0;
+};
+
+/// Safe display insets clearing compositor bars/docks for floating overlay cards.
+[[nodiscard]] OverlaySafeMargins overlaySafeMargins(const QWidget *widget);
 
 /// The typeface for overlay chrome text (toolbar labels, hotkey legend,
 /// tooltips): pinned in code, never the platform theme's system font, so

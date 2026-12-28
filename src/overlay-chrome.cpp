@@ -4,8 +4,11 @@
 
 #include <QFont>
 #include <QFontMetricsF>
-#include <QString>
 #include <QPainter>
+#include <QScreen>
+#include <QString>
+#include <QWidget>
+#include <QWindow>
 
 #include <algorithm>
 
@@ -228,4 +231,39 @@ void drawStatusPill(QPainter &painter, const QRect &bounds,
   painter.drawRoundedRect(pill, 10, 10);
   painter.setPen(chromeTheme().foreground);
   painter.drawText(pill, Qt::AlignCenter, text);
+}
+
+OverlaySafeMargins overlaySafeMargins(const QWidget *widget) {
+  constexpr qreal kEdgeMargin = 14.0;
+  constexpr qreal kTopBarClearance = 38.0;
+  OverlaySafeMargins margins{kEdgeMargin, kTopBarClearance, kEdgeMargin,
+                             kEdgeMargin};
+  if (!widget)
+    return margins;
+  const QWidget *top = widget->window();
+  const QWindow *win = top ? top->windowHandle() : nullptr;
+  const QScreen *scr = (win && win->screen()) ? win->screen() : widget->screen();
+  if (!scr)
+    return margins;
+  const QRect geom = scr->geometry();
+  const QRect avail = scr->availableGeometry();
+  if (geom.isValid() && avail.isValid() && geom.intersects(avail)) {
+    const qreal maxHoriz = std::max<qreal>(0.0, geom.width() * 0.25);
+    const qreal maxVert = std::max<qreal>(0.0, geom.height() * 0.25);
+    const qreal leftInset =
+        std::clamp(static_cast<qreal>(avail.left() - geom.left()), 0.0, maxHoriz);
+    const qreal topInset =
+        std::clamp(static_cast<qreal>(avail.top() - geom.top()), 0.0, maxVert);
+    const qreal rightInset =
+        std::clamp(static_cast<qreal>(geom.right() - avail.right()), 0.0,
+                   maxHoriz);
+    const qreal bottomInset =
+        std::clamp(static_cast<qreal>(geom.bottom() - avail.bottom()), 0.0,
+                   maxVert);
+    margins.left = std::max(margins.left, leftInset + 10.0);
+    margins.top = std::max(margins.top, topInset + 10.0);
+    margins.right = std::max(margins.right, rightInset + 10.0);
+    margins.bottom = std::max(margins.bottom, bottomInset + 10.0);
+  }
+  return margins;
 }
