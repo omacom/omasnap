@@ -12955,6 +12955,40 @@ int main(int argc, char **argv) {
     }
     editor.close();
   }
+  {
+    // On a phone-sized screen the toolbar takes two rows: every button stays
+    // big enough to hit, inside the window, and clear of the others.
+    CaptureData phone;
+    phone.monitor.name = QStringLiteral("TEST");
+    phone.monitor.scale = 1.0;
+    phone.monitor.pixelSize = {360, 720};
+    phone.source = QImage(360, 720, QImage::Format_ARGB32_Premultiplied);
+    phone.source.fill(QColor(QStringLiteral("#203040")));
+    phone.previewSize = phone.source.size();
+    CaptureEditor editor(std::move(phone), CaptureEditor::CaptureMode::File);
+    editor.resize(360, 720);
+    editor.show();
+    application.processEvents();
+    QVector<QRectF> seen;
+    for (const char *action :
+         {"undo", "redo", "background", "palette", "tool-select", "tool-line",
+          "tool-freehand", "tool-highlighter", "tool-marker", "tool-rectangle",
+          "tool-spotlight", "tool-redact", "tool-cut", "tool-text", "tool-ocr",
+          "pin", "copy", "both", "save", "close"}) {
+      const QRectF button =
+          editor.toolbarButtonRectForTest(QString::fromLatin1(action));
+      bool clear = button.width() >= 24 && button.height() >= 24 &&
+                   QRectF(editor.rect()).contains(button);
+      for (const QRectF &other : std::as_const(seen))
+        clear = clear && !button.intersects(other);
+      if (!clear) {
+        qWarning() << "Narrow toolbar misplaced" << action << button;
+        return 131;
+      }
+      seen.push_back(button);
+    }
+    editor.close();
+  }
   if (!runViewportZoomSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 123;

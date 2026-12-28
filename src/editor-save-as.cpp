@@ -101,7 +101,9 @@ void CaptureEditor::showSaveAsDialog(const QString &suggested) {
   dialog->setObjectName(QStringLiteral("omasnap-save-as"));
   dialog->setScreen(screen());
   dialog->setFont(chromeFont(13));
-  dialog->resize(760, 520);
+  // Hyprland centers it, so anything wider than the screen loses both edges.
+  dialog->resize(QSize(760, 520).boundedTo(
+      dialog->screen()->availableSize() - QSize(24, 24)));
   dialog->setAttribute(Qt::WA_DeleteOnClose);
   // The overlay is hidden until the chooser has finished closing.
   dialog->setAttribute(Qt::WA_QuitOnClose, false);
