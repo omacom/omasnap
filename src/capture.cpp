@@ -31,6 +31,7 @@
 #include <QPointF>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QRegion>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -511,6 +512,7 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
                                    const MonitorInfo &monitor) {
   QVector<WindowTarget> result;
   QVector<WindowTarget> specialWindows;
+  QRegion specialRegion;
   const QJsonDocument document = QJsonDocument::fromJson(json);
   if (!document.isArray())
     return result;
@@ -542,9 +544,17 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
     if (title.isEmpty())
       title = appClass.isEmpty() ? QStringLiteral("window") : appClass;
     WindowTarget target{rect, object.value(QStringLiteral("stableId")).toString(),
-                        std::move(title), std::move(appClass), onSpecialWorkspace};
+                        std::move(title), std::move(appClass), onSpecialWorkspace,
+                        object.value(QStringLiteral("pinned")).toBool()};
+    if (onSpecialWorkspace)
+      specialRegion += rect;
     (onSpecialWorkspace ? specialWindows : result).push_back(std::move(target));
   }
+  // Windows completely behind the special workspace are not on screen. Hyprland
+  // draws pinned windows above it, so those stay selectable.
+  result.removeIf([&specialRegion](const WindowTarget &window) {
+    return !window.pinned && QRegion(window.rect).subtracted(specialRegion).isEmpty();
+  });
   result += specialWindows;
   return result;
 }
