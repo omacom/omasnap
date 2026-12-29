@@ -8,6 +8,7 @@
 #include "cut-mapping-smoke.hpp"
 
 #include "capture.hpp"
+#include "cut.hpp"
 #include "editor.hpp"
 #include "image-fixture.hpp"
 
@@ -16,6 +17,9 @@
 #include <QFileInfo>
 #include <QPainter>
 #include <QTest>
+
+#include <cmath>
+#include <utility>
 
 namespace {
 
@@ -434,6 +438,88 @@ bool checkSubpixelCut(QString &error) {
                   QStringLiteral("near-full HiDPI cut"), error);
 }
 
+// A cut inside a crop must leave every other native pixel where it was, and
+// reopening the saved document must export the same image again.
+bool checkFractionalCuts(QString &error) {
+  // 1280 / 1.5 and 1366 / 1.25 are not whole, so the logical size is rounded.
+  const std::pair<int, qreal> monitors[] = {
+      {1280, 1.25}, {1366, 1.25}, {1280, 1.5}, {1920, 1.6}, {1280, 2.0}};
+  for (const auto &[width, scale] : monitors) {
+    QImage source(width, qRound(60 * scale), QImage::Format_RGB32);
+    for (int y = 0; y < source.height(); ++y)
+      for (int x = 0; x < width; ++x)
+        source.setPixel(x, y, qRgb(x >> 8, x & 255, y));
+    CaptureData capture = fixtureCapture(source);
+    capture.monitor.scale = scale;
+    capture.monitor.pixelSize = source.size();
+    capture.previewSize = {qRound(width / scale), 60};
+    const int logical = capture.previewSize.width();
+    for (const QRectF &area :
+         {QRectF(1, 0, 201, 60), QRectF(11, 3, 100, 40),
+          QRectF(logical - 303, 1, 202, 41), QRectF(logical - 202, 0, 202, 60),
+          QRectF(0, 0, logical, 60)}) {
+      for (const bool insert : {false, true}) {
+        Operation crop;
+        crop.type = Operation::Type::Crop;
+        crop.crop = area;
+        Annotation mask;
+        mask.id = 1;
+        mask.kind = Annotation::Kind::Redaction;
+        mask.redactionStyle = RedactionStyle::Solid;
+        mask.start = {3, 5};
+        mask.end = {9, 30};
+        Operation annotate;
+        annotate.annotations = {mask};
+        OperationLog log;
+        log.ops = {crop, annotate};
+        log.index = log.ops.size();
+        CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                             QuickOutputMode::None, log);
+        QImage expected = editor.renderCurrentOutput();
+        const int left =
+            captureSourcePixels(capture, editor.currentSelection()).left();
+        // Two bands, neither a whole number of logical pixels.
+        for (const auto &[from, count] : {std::pair(41, 13), std::pair(29, 7)}) {
+          const int start = left + from;
+          editor.applyCutForTest(
+              {Qt::Vertical, start, start + count,
+               static_cast<int>(std::floor(start / scale)),
+               static_cast<int>(std::ceil((start + count) / scale)), insert});
+          expected = insert ? insertBand(expected, Qt::Vertical, from, from + count)
+                            : removeBand(expected, Qt::Vertical, from, from + count);
+          const QString label =
+              QStringLiteral("%1 at scale %2 of %3, crop %4+%5")
+                  .arg(insert ? QStringLiteral("insert") : QStringLiteral("cut"))
+                  .arg(scale).arg(width).arg(area.x()).arg(area.width());
+          if (!checkCut(editor, expected, label, error))
+            return false;
+        }
+
+        // Go through the file, as Recents does. Only the log knows the scale.
+        OperationLog loaded;
+        if (!editor.waitForSnapshot() ||
+            !loadOperationLog(editor.workingLogPath(), loaded, error))
+          return false;
+        for (const int index : {static_cast<int>(loaded.ops.size()), 2}) {
+          loaded.index = index;
+          CaptureData file;
+          describeFileCapture(file, capture.source, loaded);
+          CaptureEditor reopened(file, CaptureEditor::CaptureMode::File,
+                                 QuickOutputMode::None, loaded);
+          CaptureEditor fresh(capture, CaptureEditor::CaptureMode::File,
+                              QuickOutputMode::None, loaded);
+          if (!checkCut(reopened, fresh.renderCurrentOutput(),
+                        QStringLiteral("reopened at scale %1 of %2, crop %3+%4")
+                            .arg(scale).arg(width).arg(area.x()).arg(area.width()),
+                        error))
+            return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
@@ -447,7 +533,7 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
       !checkPixelatedCut(application, error) ||
       !checkNativeMosaic(application, error) ||
       !checkOverlappingPixelatedCut(error) ||
-      !checkSubpixelCut(error))
+      !checkSubpixelCut(error) || !checkFractionalCuts(error))
     return false;
   if (!saveBmp(source, outputRoot + QStringLiteral("-cut-source.bmp"), error))
     return false;

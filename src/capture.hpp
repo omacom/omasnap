@@ -46,6 +46,10 @@ struct CaptureData {
   QVector<WindowTarget> windows;
   /** Loaded documents retain their exact pixel dimensions during rendering. */
   bool preserveSourceResolution = false;
+  /** Native pixels per logical pixel, fixed when the capture is taken. Cuts and
+   *  reopening keep it, as sizes alone only give a rounded value. Empty until
+   *  known; read it through captureSourceScale. */
+  QSizeF sourceScale = {};
 };
 
 enum class BackgroundStyle {
@@ -160,6 +164,9 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// Exact native pixels per logical pixel. `previewSize` is rounded, so its
+  /// ratio could move a crop edge by a pixel on reopening.
+  QSizeF sourceScale = {};
 
   bool operator==(const OperationLog &) const = default;
 };
@@ -391,9 +398,8 @@ void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
 /** Paints the app's soft ambient-plus-key shadow around `imageRect`. */
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                              qreal scaleX = 1.0, qreal scaleY = 1.0);
-/** Native pixels per logical pixel for an image of this size. */
-[[nodiscard]] QSizeF captureSourceScale(const CaptureData &capture,
-                                        QSize source, QSize preview);
+/** Native pixels per logical pixel. */
+[[nodiscard]] QSizeF captureSourceScale(const CaptureData &capture);
 /** The native pixels a logical selection exports. Everything that shows or
  *  samples the crop must use these edges. */
 [[nodiscard]] QRect captureSourcePixels(const CaptureData &capture,

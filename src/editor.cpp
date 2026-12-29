@@ -821,6 +821,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   startupTimingMark("CaptureEditor constructor entered");
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
+  capture_.sourceScale = captureSourceScale(capture_);
   recentId_ = log.recentId.isEmpty() ? QUuid::createUuid().toString(QUuid::Id128)
                                      : log.recentId;
   paletteConfig_ = loadPaletteConfig(defaultConfigPath());
@@ -980,6 +981,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             liveMonitor_ = capture_.monitor;
             pristineSource_ = capture_.source;
             pristineLogicalSize_ = capture_.previewSize;
+            capture_.sourceScale = captureSourceScale(capture_);
             cuts_.clear();
             redactionBaseStale_ = true;
             switch (pendingMode_) {
@@ -2925,6 +2927,7 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  log.sourceScale = captureSourceScale(capture_);
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -3176,6 +3179,7 @@ void CaptureEditor::replayLog() {
                                      : pristineLogicalSize_;
   QSize logicalSize = startSize;
   QSize sourceSize = pristineSource_.size();
+  const QSizeF sourceScale = captureSourceScale(capture_);
   QRectF selection{QPointF(), QSizeF(startSize)};
   BackgroundStyle background = BackgroundStyle::None;
   bool imageShadow = true;
@@ -3246,30 +3250,30 @@ void CaptureEditor::replayLog() {
       if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
         break;
 
-      const auto axisScale = [&] {
-        const QSizeF scale =
-            captureSourceScale(capture_, sourceSize, logicalSize);
-        return horizontal ? scale.height() : scale.width();
-      };
-      prepareRedactionMosaics(
-          annotations, pristineSource_, sourceSize, logicalSize,
-          captureSourceScale(capture_, sourceSize, logicalSize), selection,
-          cuts, &op.cut);
+      prepareRedactionMosaics(annotations, pristineSource_, sourceSize,
+                              logicalSize, sourceScale, selection, cuts,
+                              &op.cut);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.
-      const qreal oldScale = axisScale();
-      // A near-full HiDPI cut can round out to the entire logical extent.
-      // Keep one logical pixel for the surviving native rows or columns.
-      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
-      pixels += op.cut.insert ? pixelBand : -pixelBand;
+      // The scale never changes, so everything the cut leaves alone keeps
+      // its exact place.
+      const qreal scale =
+          horizontal ? sourceScale.height() : sourceScale.width();
+      const qreal start = horizontal ? selection.top() : selection.left();
+      const qreal extent = horizontal ? selection.height() : selection.width();
+      const bool reachesEnd = start + extent >= logical;
+      const int pixelDelta = op.cut.insert ? pixelBand : -pixelBand;
+      pixels += pixelDelta;
+      // Keep one logical pixel for the native rows or columns that survive a
+      // near-full HiDPI cut.
+      const int delta = std::max(1, qRound(pixels / scale)) - logical;
       logical += delta;
-      const qreal newScale = axisScale();
       const qreal origin = horizontal ? selection.top() : selection.left();
       if (!op.cut.insert) {
         // Cuts address the whole capture. Layers are relative to this crop.
-        const qreal lo = op.cut.sourceStart / oldScale - origin;
-        const qreal hi = op.cut.sourceEnd / oldScale - origin;
+        const qreal lo = op.cut.sourceStart / scale - origin;
+        const qreal hi = op.cut.sourceEnd / scale - origin;
         // Discard fully removed layers before clamping survivors to the seam.
         // A label or counter follows its single anchor point.
         annotations.removeIf([&](const Annotation &annotation) {
@@ -3287,13 +3291,13 @@ void CaptureEditor::replayLog() {
       }
       const auto shift = [&](QPointF &point) {
         qreal &value = horizontal ? point.ry() : point.rx();
-        const qreal pixel = (value + origin) * oldScale;
+        const qreal pixel = (value + origin) * scale;
         const qreal shifted =
             op.cut.insert
                 ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
                 : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
-        if (shifted != pixel || oldScale != newScale)
-          value = shifted / newScale - origin;
+        if (shifted != pixel)
+          value = shifted / scale - origin;
       };
       for (Annotation &annotation : annotations) {
         shift(annotation.start);
@@ -3305,10 +3309,14 @@ void CaptureEditor::replayLog() {
         for (QPointF &point : annotation.rawPoints)
           shift(point);
       }
+      // The crop loses exactly the native band, not its rounded logical size.
+      const qreal resized = std::max<qreal>(
+          1.0, reachesEnd ? pixels / scale - start
+                          : extent + pixelDelta / scale);
       if (horizontal)
-        selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
+        selection.setHeight(resized);
       else
-        selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
+        selection.setWidth(resized);
       CutOp applied = op.cut;
       applied.logicalEnd = applied.logicalStart + std::abs(delta);
       cuts.push_back(applied);
@@ -3327,8 +3335,7 @@ void CaptureEditor::replayLog() {
   }
   // Use the same native palette before the first cut as during cut replay.
   prepareRedactionMosaics(annotations_, capture_.source, sourceSize, logicalSize,
-                          captureSourceScale(capture_, sourceSize, logicalSize),
-                          selection, {});
+                          sourceScale, selection, {});
   if (!selection.isEmpty())
     selection_ = selection;
   refreshCanvasRect();
@@ -5664,10 +5671,8 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
                                     : selection_.left();
         cutDragRatio_ =
             liveCut_.orientation == Qt::Horizontal
-                ? capture_.source.height() /
-                      static_cast<qreal>(capture_.previewSize.height())
-                : capture_.source.width() /
-                      static_cast<qreal>(capture_.previewSize.width());
+                ? captureSourceScale(capture_).height()
+                : captureSourceScale(capture_).width();
       }
       if (cutDragActive_) {
         const bool horizontal = liveCut_.orientation == Qt::Horizontal;
@@ -5682,10 +5687,14 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
         // Floor the start and ceil the end so every pixel the drag covers
         // is in the half-open band — round() drops a trailing sliver when
         // the display scale is not 1 and the pointer sits on a pixel edge.
-        liveCut_.sourceStart = static_cast<int>(
-            std::floor((cutDragOriginOffset_ + lo) * cutDragRatio_));
-        liveCut_.sourceEnd = static_cast<int>(
-            std::ceil((cutDragOriginOffset_ + hi) * cutDragRatio_));
+        const int native = horizontal ? capture_.source.height()
+                                      : capture_.source.width();
+        liveCut_.sourceStart = std::min(
+            native, static_cast<int>(std::floor((cutDragOriginOffset_ + lo) *
+                                                cutDragRatio_)));
+        liveCut_.sourceEnd = std::min(
+            native, static_cast<int>(std::ceil((cutDragOriginOffset_ + hi) *
+                                               cutDragRatio_)));
         liveCut_.logicalStart =
             static_cast<int>(std::floor(cutDragOriginOffset_ + lo));
         liveCut_.logicalEnd =
@@ -6316,10 +6325,11 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
     const qreal band = hi - lo;
     const qreal extent =
         horizontal ? selection_.height() : selection_.width();
+    const QRect crop = captureSourcePixels(capture_, selection_);
     const bool coversSelection =
-        liveCut_.sourceStart <= std::floor(cutDragOriginOffset_ * cutDragRatio_) &&
-        liveCut_.sourceEnd >=
-            std::ceil((cutDragOriginOffset_ + extent) * cutDragRatio_);
+        liveCut_.sourceStart <= (horizontal ? crop.top() : crop.left()) &&
+        liveCut_.sourceEnd >
+            (horizontal ? crop.bottom() : crop.right());
     if (band <= 0.0 || (!liveCut_.insert && (band >= extent || coversSelection))) {
       // Full-extent (or empty) remove is a no-op in removeBand(), so
       // applying it would still shrink composedLogicalSize/selection_
@@ -6968,6 +6978,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   liveMonitor_ = live;
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
+  capture_.sourceScale = captureSourceScale(capture_);
   cuts_.clear();
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
@@ -7581,8 +7592,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   if (std::abs(targetSize.width() - nativeSize.width()) <= 1 &&
       std::abs(targetSize.height() - nativeSize.height()) <= 1)
     targetSize = nativeSize;
-  const QSizeF sourceScale = captureSourceScale(
-      capture_, capture_.source.size(), capture_.previewSize);
+  const QSizeF sourceScale = captureSourceScale(capture_);
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
