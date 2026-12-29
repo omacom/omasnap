@@ -1745,7 +1745,7 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
     if (PinSnapshotFile::isOwnedPath(path))
       image.load(PinSnapshotFile::thumbnailPath(path));
     if (image.isNull())
-      image.load(path);
+      image = readUprightImage(QImageReader(path));
   }
   if (image.isNull()) {
     qWarning("omasnap: could not load pinned image %s", qUtf8Printable(path));

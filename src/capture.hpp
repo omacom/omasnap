@@ -19,6 +19,7 @@
 #include <QVector>
 
 class QFont;
+class QImageReader;
 class QPainter;
 class QProcess;
 
@@ -320,6 +321,9 @@ void describeFileCapture(CaptureData &capture, QImage image,
  *  doesn't match one. */
 [[nodiscard]] bool backgroundStyleFromName(const QString &name,
                                            BackgroundStyle &style);
+/** Reads an image turned the way its rotation tag asks for, as photos from a
+ *  phone need. QImage::load() ignores that tag. */
+[[nodiscard]] QImage readUprightImage(QImageReader &&reader);
 /** Largest encoded clipboard image `--clipboard` reads: 256 MiB, well above
  *  any real screenshot PNG. */
 inline constexpr qint64 kMaxClipboardImageBytes = qint64(256) * 1024 * 1024;

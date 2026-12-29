@@ -344,7 +344,7 @@ int main(int argc, char **argv) {
       QString localFile = QUrl(filePath).toLocalFile();
       if (localFile.isEmpty())
         localFile = filePath;
-      image.load(localFile);
+      image = readUprightImage(QImageReader(localFile));
       if (image.isNull()) {
         qCritical().noquote()
             << QStringLiteral("Could not load image: %1").arg(filePath);

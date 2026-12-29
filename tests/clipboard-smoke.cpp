@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QImageReader>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 
@@ -20,6 +21,25 @@ bool writeExecutable(const QString &path, const QByteArray &contents) {
   return QFile::setPermissions(path, QFileDevice::ReadOwner |
                                          QFileDevice::WriteOwner |
                                          QFileDevice::ExeOwner);
+}
+
+/** Writes a 30x20 JPEG tagged to be turned a quarter clockwise. Qt turns the
+ *  pixels instead of writing the tag, so it is put in here. */
+bool writeSidewaysPhoto(const QString &path) {
+  QImage photo(30, 20, QImage::Format_RGB32);
+  photo.fill(Qt::red);
+  if (!photo.save(path, "JPG"))
+    return false;
+  QFile file(path);
+  if (!file.open(QIODevice::ReadWrite))
+    return false;
+  QByteArray jpeg = file.readAll();
+  // An Exif segment with one entry: orientation (0x0112) = 6.
+  jpeg.insert(2, QByteArray::fromHex("ffe10022457869660000"
+                                     "49492a0008000000"
+                                     "0100120103000100000006000000"
+                                     "00000000"));
+  return file.seek(0) && file.write(jpeg) == jpeg.size();
 }
 
 /** Checks that an offered PNG is decoded. */
@@ -232,6 +252,22 @@ bool runClipboardSizeLimitSmoke(QString &error) {
     error = QStringLiteral("An oversized clipboard format stopped a smaller "
                            "one from opening (error: %1)")
                 .arg(clipboardError);
+    return false;
+  }
+
+  // A photo stored sideways with a rotation tag opens upright, from the
+  // clipboard as well as from a file.
+  const QString photo =
+      QDir(directory.path()).filePath(QStringLiteral("photo.jpg"));
+  if (!writeSidewaysPhoto(photo)) {
+    error = QStringLiteral("Could not write the sideways photo");
+    return false;
+  }
+  qputenv("OMASNAP_TEST_CLIPBOARD_BMP", QFile::encodeName(photo));
+  if (!loadClipboardImage(image, clipboardError, kTestLimitBytes) ||
+      image.size() != QSize(20, 30) ||
+      readUprightImage(QImageReader(photo)).size() != QSize(20, 30)) {
+    error = QStringLiteral("A photo with a rotation tag opened sideways");
     return false;
   }
   return true;
