@@ -4,11 +4,10 @@
 #include <QColor>
 #include <QImage>
 #include <QPointF>
+#include <QRect>
 #include <QRectF>
-#include <QSizeF>
 
 [[nodiscard]] QColor sampleSourceColor(const QImage &source,
-                                       const QSizeF &previewSize,
-                                       const QRectF &selection,
+                                       const QRect &pixels,
                                        const QRectF &displayRect,
                                        const QPointF &displayPoint);

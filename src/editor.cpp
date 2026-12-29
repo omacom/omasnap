@@ -3246,18 +3246,25 @@ void CaptureEditor::replayLog() {
       if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
         break;
 
-      prepareRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
-                              selection, cuts, &op.cut);
+      const auto axisScale = [&] {
+        const QSizeF scale =
+            captureSourceScale(capture_, sourceSize, logicalSize);
+        return horizontal ? scale.height() : scale.width();
+      };
+      prepareRedactionMosaics(
+          annotations, pristineSource_, sourceSize, logicalSize,
+          captureSourceScale(capture_, sourceSize, logicalSize), selection,
+          cuts, &op.cut);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.
-      const qreal oldScale = static_cast<qreal>(pixels) / logical;
+      const qreal oldScale = axisScale();
       // A near-full HiDPI cut can round out to the entire logical extent.
       // Keep one logical pixel for the surviving native rows or columns.
       const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
       pixels += op.cut.insert ? pixelBand : -pixelBand;
       logical += delta;
-      const qreal newScale = static_cast<qreal>(pixels) / logical;
+      const qreal newScale = axisScale();
       const qreal origin = horizontal ? selection.top() : selection.left();
       if (!op.cut.insert) {
         // Cuts address the whole capture. Layers are relative to this crop.
@@ -3320,6 +3327,7 @@ void CaptureEditor::replayLog() {
   }
   // Use the same native palette before the first cut as during cut replay.
   prepareRedactionMosaics(annotations_, capture_.source, sourceSize, logicalSize,
+                          captureSourceScale(capture_, sourceSize, logicalSize),
                           selection, {});
   if (!selection.isEmpty())
     selection_ = selection;
@@ -5944,9 +5952,9 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (tool_ == Tool::Eyedropper) {
     if (!sourceFrameWidgetRect().contains(cursor_))
       return;
-    customColor_ = sampleSourceColor(capture_.source, capture_.previewSize,
-                                     selection_, sourceFrameWidgetRect(),
-                                     cursor_);
+    customColor_ = sampleSourceColor(
+        capture_.source, captureSourcePixels(capture_, selection_),
+        sourceFrameWidgetRect(), cursor_);
     usingCustomColor_ = true;
     if (customColor_.hsvHueF() >= 0)
       customHue_ = customColor_.hsvHueF();
@@ -7565,8 +7573,16 @@ void CaptureEditor::paintEdit(QPainter &painter) {
           ? kCaptureImageRadius * imageScale
           : 0.0;
   clip.addRoundedRect(sourceImage, sourceRadius, sourceRadius);
-  const QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
-                         qRound(sourceImage.height() * devicePixelRatioF()));
+  QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
+                   qRound(sourceImage.height() * devicePixelRatioF()));
+  // At native zoom the frame can round to one pixel more or less than the
+  // crop. Keep the crop's own pixels so masks match the export exactly.
+  const QSize nativeSize = captureSourcePixels(capture_, selection_).size();
+  if (std::abs(targetSize.width() - nativeSize.width()) <= 1 &&
+      std::abs(targetSize.height() - nativeSize.height()) <= 1)
+    targetSize = nativeSize;
+  const QSizeF sourceScale = captureSourceScale(
+      capture_, capture_.source.size(), capture_.previewSize);
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
@@ -7591,12 +7607,12 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                       isLayerResize(interaction_)))
       prepareRedactionMosaics(committedRedactions, capture_.source,
                               capture_.source.size(), capture_.previewSize,
-                              selection_, {});
+                              sourceScale, selection_, {});
     redactionLayerCache_ =
         committedRedactions.isEmpty()
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    selection_, QSizeF(targetSize));
+                                    capture_, selection_);
   }
 
   QImage redactionLayer = redactionLayerCache_;
@@ -7615,10 +7631,10 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     if (redactionStyle_ == RedactionStyle::Pixelate)
       prepareRedactionMosaics(committedRedactions, capture_.source,
                               capture_.source.size(), capture_.previewSize,
-                              selection_, {});
+                              sourceScale, selection_, {});
     redactionLayer = applyRedactionsScaled(redactionLayerCache_,
                                            {committedRedactions.constLast()},
-                                           selection_, QSizeF(targetSize));
+                                           capture_, selection_);
   }
 
   painter.save();
