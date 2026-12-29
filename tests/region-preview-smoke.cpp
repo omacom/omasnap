@@ -215,6 +215,34 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
     error = QStringLiteral("Dragging a crop handle lost native alignment");
     return false;
   }
+  // A reopened crop can have fractional edges. Moving the bottom handle
+  // must leave both side edges and the annotated export width alone.
+  cropOp.crop = {10.25, 20, 100, 160};
+  annotate.annotations[0].end = {80, 80};
+  log.ops = {cropOp, annotate};
+  log.index = log.ops.size();
+  log.previewSize = capture.previewSize;
+  CaptureEditor prior(capture, CaptureEditor::CaptureMode::File,
+                      QuickOutputMode::None, log);
+  prior.setSuppressSnapshots(true);
+  prior.resize(capture.previewSize);
+  prior.show();
+  QApplication::processEvents();
+  const int width = prior.renderCurrentOutput().width();
+  const QRectF old = prior.sourceFrameWidgetRectForTest();
+  const QPoint bottom(qRound(old.center().x()), qRound(old.bottom()));
+  const QPoint target = bottom - QPoint(0, 30);
+  QTest::mousePress(&prior, Qt::LeftButton, Qt::NoModifier, bottom + QPoint(0, 7));
+  QTest::mouseMove(&prior, target, 20);
+  QTest::mouseRelease(&prior, Qt::LeftButton, Qt::NoModifier, target);
+  const QRectF result = prior.currentSelection();
+  if (result.height() >= cropOp.crop.height() || result.x() != cropOp.crop.x() ||
+      result.width() != cropOp.crop.width() ||
+      prior.renderCurrentOutput().width() != width) {
+    error = QStringLiteral("Bottom handle changed a fractional crop from %1 to %2 columns")
+                .arg(width).arg(prior.renderCurrentOutput().width());
+    return false;
+  }
   // Fitting the same crop into a shorter viewport must keep its outer
   // edges visible. Otherwise the editor hides the corresponding handles.
   editor.resize(900, 300);
