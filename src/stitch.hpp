@@ -51,6 +51,9 @@ inline constexpr int kMaxForwardCandidates = 64;
 inline constexpr int kPathDeltaTolerance = 2;
 inline constexpr int kStationaryEdgeSlack = 128;     // accumulator
 inline constexpr double kStationaryEdgeError = 1.0;
+// Looser, for the rows a band keeps: a footer that changes for a moment can
+// still average out to a fixed one by the end.
+inline constexpr double kRetainedEdgeError = 4.0;
 inline constexpr int kMaxStationaryScoringEdgeDen = 4;
 inline constexpr double kNearStationaryError = 1.0;  // accumulator
 
@@ -283,12 +286,14 @@ private:
     std::vector<std::uint8_t> rgba; // tight RGBA
   };
   [[nodiscard]] int stationaryTrailingStrip() const {
-    return stationaryStrip(edgeSums_, edgeCounts_);
+    return stationaryStrip(edgeSums_, edgeCounts_, kStationaryEdgeError);
   }
-  /// Trailing depths whose mean difference from the first frame is negligible.
+  /// Trailing depths whose mean difference from the first frame is within
+  /// the tolerance.
   [[nodiscard]] static int
   stationaryStrip(const std::vector<std::uint64_t> &sums,
-                  const std::vector<std::uint64_t> &counts);
+                  const std::vector<std::uint64_t> &counts,
+                  double tolerance);
   [[nodiscard]] int nearStationaryTrailingZone(int strip) const;
   [[nodiscard]] bool pushOriented(const QImage &frame, int delta, QString &error);
 

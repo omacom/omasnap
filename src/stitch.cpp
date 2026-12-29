@@ -564,7 +564,7 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
   // it. Keeping maxEdge_ rows in every band would multiply the memory of a
   // capture made in small steps.
   const int bandEdge =
-      std::min(maxEdge_, stationaryStrip(edgeSums, edgeCounts) +
+      std::min(maxEdge_, stationaryStrip(edgeSums, edgeCounts, kRetainedEdgeError) +
                              std::min(axisLen_ / 8, kStationaryEdgeSlack));
   const int sourceAxisStart = std::max(0, axisLen_ - delta - bandEdge);
 
@@ -637,13 +637,13 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
 
 int StitchAccumulator::stationaryStrip(
     const std::vector<std::uint64_t> &sums,
-    const std::vector<std::uint64_t> &counts) {
+    const std::vector<std::uint64_t> &counts, double tolerance) {
   int strip = 0;
   for (std::size_t depth = 0; depth < sums.size(); ++depth) {
     const double error = counts[depth] == 0
                              ? kInf
                              : static_cast<double>(sums[depth]) / counts[depth];
-    if (error > kStationaryEdgeError)
+    if (error > tolerance)
       break;
     ++strip;
   }

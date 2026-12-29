@@ -655,6 +655,27 @@ bool runStitchChecks() {
         return false;
     }
   }
+  // A footer tinted for one frame, like a button under the pointer, is still
+  // one footer by the end.
+  {
+    const QImage doc = makeTexture(64, 500);
+    const auto withBar = [&](int top, int tint) {
+      QImage image = doc.copy(0, top, 64, 200);
+      QPainter painter(&image);
+      painter.fillRect(0, 155, 64, 45, QColor(200, 30 + tint, 30 - tint));
+      painter.end();
+      return image.convertToFormat(QImage::Format_RGBA8888);
+    };
+    bool ok = false;
+    QString error;
+    StitchAccumulator stitch(withBar(0, 0), Axis::Vertical, ok, error);
+    for (int frame = 1; ok && frame <= 4; ++frame)
+      ok = stitch.pushForward(withBar(frame * 50, frame == 1 ? 3 : 0), 50, error);
+    const QImage tall = ok ? stitch.finish(error) : QImage();
+    if (tall.copy(0, 0, 64, 355) !=
+        doc.copy(0, 0, 64, 355).convertToFormat(QImage::Format_RGBA8888))
+      return false;
+  }
   // ---- ManualCapture: the live-loop semantics ------------------------------
   {
     using Event = ManualCapture::Event;
