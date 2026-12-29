@@ -17,6 +17,8 @@ QImage removeBand(const QImage &source, Qt::Orientation orientation,
     if (band <= 0 || band >= height)
       return source;
     QImage out(source.width(), height - band, source.format());
+    if (!source.colorTable().isEmpty())
+      out.setColorTable(source.colorTable());
     out.setDevicePixelRatio(source.devicePixelRatio());
     for (int y = 0; y < start; ++y)
       std::memcpy(out.scanLine(y), source.constScanLine(y),
