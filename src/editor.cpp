@@ -5535,7 +5535,9 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
         updated.setBottom(
             std::clamp(sourceY, minBottom, previewSize.height()));
       }
-      updated = alignedCaptureRegion(capture_, updated);
+      // At other zoom levels the edge must track the pointer between pixels.
+      if (qFuzzyCompare(editScale(), 1.0))
+        updated = alignedCaptureRegion(capture_, updated);
       const QPointF annotationDelta = selection_.topLeft() - updated.topLeft();
       if (!annotationDelta.isNull()) {
         for (Annotation &annotation : annotations_)
