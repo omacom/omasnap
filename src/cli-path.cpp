@@ -92,8 +92,8 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   parser.addOption(saveOption);
   const QCommandLineOption notifyOption(
       QStringLiteral("notify"),
-      QStringLiteral("Announce saved captures in a notification with Open and "
-                     "Edit buttons instead of a preview. Needs an "
+      QStringLiteral("Announce saved captures in a notification with Open, "
+                     "Edit and Copy buttons instead of a preview. Needs an "
                      "omarchy-notification-send that takes --action."));
   parser.addOption(notifyOption);
   QCommandLineOption recentOption(QStringLiteral("recent"), QString(),
