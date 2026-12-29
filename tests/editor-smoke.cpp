@@ -513,6 +513,28 @@ bool runMeasurementReadoutCheck(QString &error) {
     windowEditor.close();
   }
 
+  // 701 logical pixels at 1.5 is 1051.5, but this window's edges round to
+  // 17 and 1068. The number has to be the exported one.
+  CaptureData fractional = capture;
+  fractional.monitor.scale = 1.5;
+  fractional.monitor.pixelSize = QSize(1200, 900);
+  fractional.source = capture.source.copy(0, 0, 1200, 900);
+  fractional.windows.first().rect = {11, 80, 701, 220};
+  CaptureEditor fractionalEditor(fractional, CaptureEditor::CaptureMode::Window);
+  fractionalEditor.setSuppressSnapshots(true);
+  fractionalEditor.resize(800, 600);
+  fractionalEditor.show();
+  QEnterEvent fractionalEnter({200, 150}, {200, 150},
+                              fractionalEditor.mapToGlobal(QPoint(200, 150)));
+  QApplication::sendEvent(&fractionalEditor, &fractionalEnter);
+  QApplication::processEvents();
+  if (fractionalEditor.measurementText() != QStringLiteral("1051 × 330")) {
+    error = QStringLiteral("Fractional window readout was \"%1\"")
+                .arg(fractionalEditor.measurementText());
+    return false;
+  }
+  fractionalEditor.close();
+
   QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(150, 120));
   QApplication::processEvents();
   if (!expect(QStringLiteral("0 × 0"), QStringLiteral("Fresh drag")))

@@ -9,6 +9,8 @@ class QSize;
  *  PNG text survives file moves and clipboard transfers without a sidecar. */
 void setPngLogicalSize(QImage &image, const QSize &size);
 [[nodiscard]] QSize pngLogicalSize(const QImage &image);
+/** True for a finite display scale from 1 to 4. */
+[[nodiscard]] bool displayScaleAllowed(double scale);
 /** True when `pixels` shown at `logical` means a display scale of 1 to 4 on
  *  both axes, the only scales a tag or operation log may claim. */
 [[nodiscard]] bool logicalScaleAllowed(const QSize &pixels, const QSize &logical);

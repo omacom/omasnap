@@ -54,17 +54,18 @@ void setPngLogicalSize(QImage &image, const QSize &size) {
     image.setText(kLogicalSizeKey, text);
 }
 
-bool logicalScaleAllowed(const QSize &pixels, const QSize &logical) {
-  if (logical.isEmpty() || pixels.isEmpty())
-    return false;
+bool displayScaleAllowed(double scale) {
   // Display scales run from 1 to about 3; 4 leaves headroom. A larger claim
   // can only come from a hand-made or altered file, and every frame margin
   // and the editor's view would be multiplied by it.
-  constexpr qreal maximumScale = 4.0;
-  const qreal horizontal = pixels.width() / qreal(logical.width());
-  const qreal vertical = pixels.height() / qreal(logical.height());
-  return horizontal >= 1.0 && vertical >= 1.0 && horizontal <= maximumScale &&
-         vertical <= maximumScale;
+  return scale >= 1.0 && scale <= 4.0;
+}
+
+bool logicalScaleAllowed(const QSize &pixels, const QSize &logical) {
+  if (logical.isEmpty() || pixels.isEmpty())
+    return false;
+  return displayScaleAllowed(pixels.width() / qreal(logical.width())) &&
+         displayScaleAllowed(pixels.height() / qreal(logical.height()));
 }
 
 QSize pngLogicalSize(const QImage &image) {

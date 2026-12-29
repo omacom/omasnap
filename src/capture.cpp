@@ -3120,7 +3120,8 @@ void describeFileCapture(CaptureData &capture, QImage image,
     logicalSize = log.previewSize;
     // The saved size is rounded. Trust the exact scale only if it explains it.
     const auto fits = [](int native, int logical, qreal scale) {
-      return scale > 0.0 && std::abs(native / scale - logical) <= 1.0;
+      return displayScaleAllowed(scale) &&
+             std::abs(native / scale - logical) <= 1.0;
     };
     if (fits(image.width(), logicalSize.width(), log.sourceScale.width()) &&
         fits(image.height(), logicalSize.height(), log.sourceScale.height()))

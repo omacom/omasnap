@@ -520,6 +520,63 @@ bool checkFractionalCuts(QString &error) {
   return true;
 }
 
+bool checkCutBounds(QString &error) {
+  // The crop starts at native column 17. A drag from its edge floors 16.5 to
+  // 16, which is outside and must not count towards the band.
+  CaptureData capture = fixtureCapture(columnBandImage(384, 40, 10));
+  capture.previewSize = {267, 256};
+  capture.monitor.scale = 1.5;
+  capture.monitor.pixelSize = capture.source.size();
+  Operation crop;
+  crop.type = Operation::Type::Crop;
+  crop.crop = QRectF(11, 0, 100, 256);
+  OperationLog log;
+  log.ops = {crop};
+  log.index = 1;
+  CaptureEditor edge(capture, CaptureEditor::CaptureMode::File,
+                     QuickOutputMode::None, log);
+  const QImage before = edge.renderCurrentOutput();
+  edge.applyCutForTest({Qt::Vertical, 16, 47, 11, 31});
+  if (!checkCut(edge, removeBand(before, Qt::Vertical, 0, 30),
+                QStringLiteral("cut from the crop edge"), error))
+    return false;
+
+  // A log records how far each cut shrank the canvas. Later edits were made
+  // on that canvas, so replay has to use it, not recompute it.
+  CaptureData wide;
+  Operation trim;
+  trim.type = Operation::Type::Cut;
+  trim.cut = {Qt::Vertical, 41, 51, 20, 26};
+  crop.crop = QRectF(0, 0, 94, 20);
+  OperationLog saved;
+  saved.ops = {trim, crop};
+  saved.index = 2;
+  saved.previewSize = {100, 20};
+  const QImage source = columnBandImage(40, 20, 10);
+  describeFileCapture(wide, source, saved);
+  CaptureEditor replayed(wide, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, saved);
+  if (!checkCut(replayed,
+                removeBand(source.convertToFormat(QImage::Format_ARGB32_Premultiplied),
+                           Qt::Vertical, 41, 51),
+                QStringLiteral("crop to the edge after a saved cut"), error))
+    return false;
+
+  // A sidecar may only claim a real display scale, like the sizes beside it.
+  saved.previewSize = {1, 1};
+  const QImage dot(2, 2, QImage::Format_RGB32);
+  for (const qreal scale : {1e9, qInf(), qQNaN(), 0.5, 4.5}) {
+    saved.sourceScale = {scale, 2.0};
+    CaptureData file;
+    describeFileCapture(file, dot, saved);
+    if (captureSourceScale(file) != QSizeF(2, 2)) {
+      error = QStringLiteral("Sidecar scale %1 was accepted").arg(scale);
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
@@ -533,7 +590,8 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
       !checkPixelatedCut(application, error) ||
       !checkNativeMosaic(application, error) ||
       !checkOverlappingPixelatedCut(error) ||
-      !checkSubpixelCut(error) || !checkFractionalCuts(error))
+      !checkSubpixelCut(error) || !checkFractionalCuts(error) ||
+      !checkCutBounds(error))
     return false;
   if (!saveBmp(source, outputRoot + QStringLiteral("-cut-source.bmp"), error))
     return false;

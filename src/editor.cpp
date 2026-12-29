@@ -688,10 +688,8 @@ void drawInstantTooltip(QPainter &painter, const QRect &bounds,
  * pixel count the export actually carries, which on a scaled monitor is not
  * the logical size the pointer moves through.
  */
-QString formatPixelSize(const QSizeF &size) {
-  return QStringLiteral("%1 × %2")
-      .arg(qRound(size.width()))
-      .arg(qRound(size.height()));
+QString formatPixelSize(const QSize &size) {
+  return QStringLiteral("%1 × %2").arg(size.width()).arg(size.height());
 }
 
 QString formatPixelPoint(const QPointF &point) {
@@ -2600,17 +2598,19 @@ QString CaptureEditor::measurementText() const {
       if (hoveredWindow_ < 0 || hoveredWindow_ >= capture_.windows.size())
         return {};
       return formatPixelSize(
-          sourceRect(capture_.windows.at(hoveredWindow_).rect).size());
+          captureSourcePixels(capture_,
+                              capture_.windows.at(hoveredWindow_).rect)
+              .size());
     }
     // A fresh drag reads 0 × 0 rather than falling back to the pointer
     // position: the number must track the frame the moment it starts.
     if (dragging_ || !selection_.isEmpty())
-      return formatPixelSize(sourceRect(selection_).size());
+      return formatPixelSize(captureSourcePixels(capture_, selection_).size());
     return formatPixelPoint(sourcePoint(cursor_));
   }
   if (tool_ == Tool::Select && dragging_ &&
       interaction_ >= Interaction::CropTopLeft)
-    return formatPixelSize(sourceRect(selection_).size());
+    return formatPixelSize(captureSourcePixels(capture_, selection_).size());
   return {};
 }
 
@@ -3035,6 +3035,29 @@ bool CaptureEditor::cutInsertHint() const {
 }
 
 void CaptureEditor::commitCut(CutOp cut) {
+  const bool horizontal = cut.orientation == Qt::Horizontal;
+  const QRect crop = captureSourcePixels(capture_, selection_);
+  const int first = horizontal ? crop.top() : crop.left();
+  const int last = first + (horizontal ? crop.height() : crop.width());
+  // A drag from the edge of a fractional crop can floor to a pixel outside
+  // it. Replay takes the whole band off the crop, so keep the band inside.
+  cut.sourceStart = std::clamp(cut.sourceStart, first, last);
+  if (!cut.insert)
+    cut.sourceEnd = std::min(cut.sourceEnd, last);
+  const int band = cut.sourceEnd - cut.sourceStart;
+  if (band <= 0)
+    return;
+  // Record the logical band that keeps the canvas in step with its pixels.
+  // Keep one logical pixel for what survives a near-full HiDPI cut.
+  const QSizeF scale = captureSourceScale(capture_);
+  const int pixels = (horizontal ? capture_.source.height()
+                                 : capture_.source.width()) +
+                     (cut.insert ? band : -band);
+  const int logical = horizontal ? capture_.previewSize.height()
+                                 : capture_.previewSize.width();
+  const int resized = std::max(
+      1, qRound(pixels / (horizontal ? scale.height() : scale.width())));
+  cut.logicalEnd = cut.logicalStart + std::abs(resized - logical);
   Operation op;
   op.type = Operation::Type::Cut;
   op.cut = std::move(cut);
@@ -3247,7 +3270,7 @@ void CaptureEditor::replayLog() {
       int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
       const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
       const int band = op.cut.logicalEnd - op.cut.logicalStart;
-      if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
+      if (pixelBand <= 0 || band < 0 || (!op.cut.insert && pixelBand >= pixels))
         break;
 
       prepareRedactionMosaics(annotations, pristineSource_, sourceSize,
@@ -3265,9 +3288,7 @@ void CaptureEditor::replayLog() {
       const bool reachesEnd = start + extent >= logical;
       const int pixelDelta = op.cut.insert ? pixelBand : -pixelBand;
       pixels += pixelDelta;
-      // Keep one logical pixel for the native rows or columns that survive a
-      // near-full HiDPI cut.
-      const int delta = std::max(1, qRound(pixels / scale)) - logical;
+      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
       logical += delta;
       const qreal origin = horizontal ? selection.top() : selection.left();
       if (!op.cut.insert) {
