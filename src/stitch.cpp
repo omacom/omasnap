@@ -538,7 +538,8 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
   const int crossStep = std::max(1, crossLen_ / 512);
 
   // Edge observation: trailing depth vs the SAME position in the first frame.
-  std::vector<std::uint64_t> edgeSums(maxEdge_, 0), edgeCounts(maxEdge_, 0);
+  auto edgeSums = edgeSums_;
+  auto edgeCounts = edgeCounts_;
   for (int depth = 0; depth < maxEdge_; ++depth) {
     const int position = axisLen_ - depth - 1;
     for (int cross = 0; cross < crossLen_; cross += crossStep) {
@@ -553,11 +554,6 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
         ++edgeCounts[depth];
       }
     }
-  }
-
-  for (int depth = 0; depth < maxEdge_; ++depth) {
-    edgeSums[depth] += edgeSums_[depth];
-    edgeCounts[depth] += edgeCounts_[depth];
   }
 
   // Keep the rows of the strip seen so far, plus some slack for a shadow above
