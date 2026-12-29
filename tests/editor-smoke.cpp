@@ -3537,16 +3537,22 @@ bool runSpotlightAndSampleChecks(QString &error) {
   checker.setPixelColor(0, 0, QColor(0, 255, 0));
   checker.setPixelColor(7, 0, QColor(0, 0, 255));
   checker.setPixelColor(3, 1, QColor(10, 20, 30, 80));
-  const QColor mid = sampleSourceColor(checker, QSizeF(8, 4), QRectF(0, 0, 8, 4),
+  const QColor mid = sampleSourceColor(checker, checker.rect(),
                                        QRectF(0, 0, 80, 40), QPointF(35, 15));
   const QColor right =
-      sampleSourceColor(checker, QSizeF(8, 4), QRectF(1.5, 0, 5, 4),
+      sampleSourceColor(checker, QRect(1, 0, 6, 4),
                         QRectF(0, 0, 80, 40), QPointF(79, 5));
   const QColor faded =
-      sampleSourceColor(checker, QSizeF(8, 4), QRectF(0, 0, 8, 4),
+      sampleSourceColor(checker, checker.rect(),
                         QRectF(0, 0, 80, 40), QPointF(35, 15));
   if (!mid.isValid() || right == QColor(0, 0, 255) || faded.alpha() != 255) {
     error = QStringLiteral("Eyedropper sampled outside the crop or kept alpha");
+    return false;
+  }
+  // The first pixel on the right of a boundary belongs to the next column.
+  if (sampleSourceColor(checker, checker.rect(), QRectF(0, 0, 80, 40),
+                        QPointF(70, 5)) != QColor(Qt::blue)) {
+    error = QStringLiteral("Eyedropper sampled the preceding column");
     return false;
   }
   return true;

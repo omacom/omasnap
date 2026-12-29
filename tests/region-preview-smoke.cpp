@@ -6,6 +6,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QtTest/qtestkeyboard.h>
+#include <QtTest/qtestmouse.h>
 
 bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
   CaptureData capture;
@@ -159,6 +160,59 @@ bool runRegionPreviewSmoke(const QString &outputRoot, QString &error) {
           .convertToFormat(QImage::Format_RGB32) !=
       exported.copy(strip).convertToFormat(QImage::Format_RGB32)) {
     error = QStringLiteral("Rounded monitor preview misrepresented a redaction");
+    return false;
+  }
+  // At 1.5× the compositor starts the window at column 17, even though
+  // 2560 / 1707 would put its left edge just below 16.5.
+  CaptureData window;
+  window.previewSize = {1707, 480};
+  window.monitor.scale = 1.5;
+  window.monitor.pixelSize = {2560, 720};
+  window.source = QImage(window.monitor.pixelSize, QImage::Format_RGB32);
+  window.source.fill(Qt::blue);
+  window.windows = {{QRect(11, 37, 801, 201), {}, {}, {}}};
+  const QRect pixels(17, 56, 1201, 301);
+  QPainter border(&window.source);
+  border.fillRect(pixels, Qt::white);
+  border.end();
+  CaptureEditor picker(window, CaptureEditor::CaptureMode::Window);
+  picker.setSuppressSnapshots(true);
+  picker.resize(window.previewSize);
+  picker.show();
+  QApplication::processEvents();
+  QEnterEvent enter({200, 150}, {200, 150}, picker.mapToGlobal(QPoint(200, 150)));
+  QApplication::sendEvent(&picker, &enter);
+  const QString badge = picker.measurementText();
+  QTest::mouseClick(&picker, Qt::LeftButton, Qt::NoModifier, {200, 150});
+  const QImage expected = window.source.copy(pixels);
+  if (badge != QStringLiteral("1201 × 301") ||
+      picker.renderCurrentOutput().convertToFormat(QImage::Format_RGB32) != expected) {
+    error = QStringLiteral("Window crop includes the border or misreports its size: %1")
+                .arg(badge);
+    return false;
+  }
+  window.preserveSourceResolution = true;
+  window.monitor.scale = 1;
+  log.ops = picker.operationLog();
+  log.index = log.ops.size();
+  log.previewSize = window.previewSize;
+  CaptureEditor reopened(window, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  if (reopened.renderCurrentOutput().convertToFormat(QImage::Format_RGB32) != expected) {
+    error = QStringLiteral("Reopening moved the window crop");
+    return false;
+  }
+
+  const QRectF frame = editor.sourceFrameWidgetRectForTest();
+  const QPointF handle(frame.right() + 7, frame.center().y());
+  const QPointF inside(frame.right() - 20.25, frame.center().y());
+  send(QEvent::MouseButtonPress, handle);
+  send(QEvent::MouseMove, inside);
+  send(QEvent::MouseButtonRelease, inside);
+  const QImage recropped = editor.renderCurrentOutput();
+  if (recropped.width() >= output.width() ||
+      qAbs(editor.currentSelection().width() * scale - recropped.width()) > 1e-6) {
+    error = QStringLiteral("Dragging a crop handle lost native alignment");
     return false;
   }
   // Fitting the same crop into a shorter viewport must keep its outer

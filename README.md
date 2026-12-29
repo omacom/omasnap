@@ -29,8 +29,7 @@ preview keeps it on screen.
   region, a hovered window, or a crop handle is being sized. Crosshair guides
   appear without requiring an initial mouse movement. The editor aligns a
   dragged region to the whole source pixels included in the saved crop.
-- Window capture is a crop of the focused-monitor frame. Overlapping windows stay
-  visible; there is no second clean-window recapture.
+- Window capture crops the focused monitor at the window’s native pixel edges, even at fractional scales. Overlapping windows stay visible.
 - Select/move/resize layers, mouse-wheel scaling, and eight external recropping handles.
 - Start arrows, shapes, strokes, markers, spotlights, or text in the unused
   fullscreen workspace around a screenshot, or resize and carry an existing

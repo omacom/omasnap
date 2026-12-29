@@ -391,6 +391,11 @@ void paintCaptureBackground(QPainter &painter, const QRectF &bounds,
 /** Paints the app's soft ambient-plus-key shadow around `imageRect`. */
 void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
                              qreal scaleX = 1.0, qreal scaleY = 1.0);
+/** Native pixels included by the saved crop. */
+[[nodiscard]] QRect captureSourcePixels(const CaptureData &capture,
+                                        const QRectF &selection);
+[[nodiscard]] QRectF alignedCaptureWindow(const CaptureData &capture,
+                                           const QRectF &window);
 /** Logical bounds of the whole source pixels kept by a region export. */
 [[nodiscard]] QRectF alignedCaptureRegion(const CaptureData &capture,
                                            const QRectF &region);

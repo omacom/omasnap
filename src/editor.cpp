@@ -2432,6 +2432,23 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
           selection_.width() * scale, selection_.height() * scale};
 }
 
+QRectF CaptureEditor::paintedSourceRect() const {
+  QRectF sourceImage = sourceFrameWidgetRect();
+  // Paint and sample the same native pixels even when the monitor's
+  // logical dimensions round the display cache off by a pixel.
+  const qreal dpr = devicePixelRatioF();
+  if (qFuzzyCompare(editScale(), 1.0) &&
+      qFuzzyCompare(dpr, capture_.monitor.scale) &&
+      selection_ == alignedCaptureRegion(capture_, selection_)) {
+    const QSize native = sourceRect(selection_).size().toSize();
+    const QSize displayed = (sourceImage.size() * dpr).toSize();
+    if (qAbs(native.width() - displayed.width()) <= 1 &&
+        qAbs(native.height() - displayed.height()) <= 1)
+      sourceImage.setSize(QSizeF(native) / dpr);
+  }
+  return sourceImage;
+}
+
 QPointF CaptureEditor::toAnnotationPoint(const QPointF &position) const {
   const QRectF image = editImageRect();
   const qreal scale = std::max<qreal>(editScale(), 0.001);
@@ -2606,7 +2623,8 @@ QString CaptureEditor::measurementText() const {
       if (hoveredWindow_ < 0 || hoveredWindow_ >= capture_.windows.size())
         return {};
       return formatPixelSize(
-          sourceRect(capture_.windows.at(hoveredWindow_).rect).size());
+          sourceRect(alignedCaptureWindow(
+              capture_, capture_.windows.at(hoveredWindow_).rect)).size());
     }
     // A fresh drag reads 0 × 0 rather than falling back to the pointer
     // position: the number must track the frame the moment it starts.
@@ -3786,7 +3804,7 @@ void CaptureEditor::dismissEditor(bool remember) {
 void CaptureEditor::chooseWindow(int index) {
   if (index < 0 || index >= capture_.windows.size())
     return;
-  selection_ = QRectF(capture_.windows.at(index).rect);
+  selection_ = alignedCaptureWindow(capture_, capture_.windows.at(index).rect);
   redactionBaseStale_ = true;
   smartMode_ = false;
   windowMode_ = false;
@@ -5517,6 +5535,7 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
         updated.setBottom(
             std::clamp(sourceY, minBottom, previewSize.height()));
       }
+      updated = alignedCaptureRegion(capture_, updated);
       const QPointF annotationDelta = selection_.topLeft() - updated.topLeft();
       if (!annotationDelta.isNull()) {
         for (Annotation &annotation : annotations_)
@@ -5961,11 +5980,11 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       return;
   }
   if (tool_ == Tool::Eyedropper) {
-    if (!sourceFrameWidgetRect().contains(cursor_))
+    const QRectF frame = paintedSourceRect();
+    if (!frame.contains(cursor_))
       return;
-    customColor_ = sampleSourceColor(capture_.source, capture_.previewSize,
-                                     selection_, sourceFrameWidgetRect(),
-                                     cursor_);
+    customColor_ = sampleSourceColor(
+        capture_.source, captureSourcePixels(capture_, selection_), frame, cursor_);
     usingCustomColor_ = true;
     if (customColor_.hsvHueF() >= 0)
       customHue_ = customColor_.hsvHueF();
@@ -7407,7 +7426,8 @@ void CaptureEditor::paintSelect(QPainter &painter) {
         (exporting && editedMode_ != CaptureMode::Region);
     QRectF previewHole = selection_;
     if (targetWindow)
-      previewHole = QRectF(capture_.windows.at(hoveredWindow_).rect);
+      previewHole = alignedCaptureWindow(
+          capture_, capture_.windows.at(hoveredWindow_).rect);
     else if (smartFullscreen)
       previewHole = QRectF(QPointF(), capture_.previewSize);
     else if (!previewCoordinates)
@@ -7505,20 +7525,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
   const QRectF image = editImageRect();
   const QRectF visibleImage = visibleEditImageRect();
-  QRectF sourceImage = sourceFrameWidgetRect();
-  // The rounded monitor geometry can make a native crop one pixel wider
-  // in the display cache than in export. Keep both the cache and its paint
-  // destination on the source grid so a mask never covers an extra column.
+  const QRectF sourceImage = paintedSourceRect();
   const qreal dpr = devicePixelRatioF();
-  if (qFuzzyCompare(editScale(), 1.0) &&
-      qFuzzyCompare(dpr, capture_.monitor.scale) &&
-      selection_ == alignedCaptureRegion(capture_, selection_)) {
-    const QSize native = sourceRect(selection_).size().toSize();
-    const QSize displayed = (sourceImage.size() * dpr).toSize();
-    if (qAbs(native.width() - displayed.width()) <= 1 &&
-        qAbs(native.height() - displayed.height()) <= 1)
-      sourceImage.setSize(QSizeF(native) / dpr);
-  }
   const QRectF visibleSourceImage = sourceImage.intersected(visibleImage);
   const bool grown = canvasGrown();
   const BackgroundStyle background = effectiveBackgroundStyle();
