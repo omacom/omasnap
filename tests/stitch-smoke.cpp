@@ -593,6 +593,22 @@ bool runStitchChecks() {
       return false;
   }
 
+  // Content drawn in 2x2 blocks still gives the exact shift when the search
+  // compares every second line only.
+  {
+    const QImage doc = makeTexture(64, 700).scaled(128, 1400);
+    const GrayView a = downsampleToGray(doc.copy(0, 0, 128, 900), Axis::Vertical);
+    for (const int shift : {130, 131, 240}) {
+      const GrayView b =
+          downsampleToGray(doc.copy(0, shift, 128, 900), Axis::Vertical);
+      if (classifyMotion(a, b, Axis::Vertical).motion.delta != shift)
+        return false;
+      const ForwardCandidateSet set = forwardCandidateSet(a, b, Axis::Vertical);
+      if (set.candidates.empty() || set.candidates.front().delta != shift)
+        return false;
+    }
+  }
+
   // Reverse (scrolled-up) frames rebuild the document in order: windows that
   // each show content 40 px higher than the last stitch back to the span they
   // cover, top-to-bottom.

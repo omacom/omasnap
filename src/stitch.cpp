@@ -119,6 +119,24 @@ MotionEstimate unmatchable() {
   return {{MotionKind::Unmatchable, 0}, kInf, 0.0};
 }
 
+// The shift within one pixel of `shift` that matches best with every line
+// compared. The searches skip lines, and content drawn in 2x2 blocks (an
+// upscaled app or picture) then scores the same one pixel off.
+long exactShift(const GrayView &prev, const GrayView &cur, Axis axis,
+                long shift, int maxShift, int crossStep) {
+  long best = shift;
+  double bestError = scoreShift(prev, cur, axis, shift, maxShift, 1, crossStep);
+  for (const long candidate : {shift - 1, shift + 1}) {
+    const double error =
+        scoreShift(prev, cur, axis, candidate, maxShift, 1, crossStep);
+    if (error < bestError) {
+      best = candidate;
+      bestError = error;
+    }
+  }
+  return best;
+}
+
 double edgeLineError(const GrayView &prev, const GrayView &cur, Axis axis,
                      int along) {
   const int crossLen = prev.crossLen(axis);
@@ -196,7 +214,8 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
                    });
   if (fine.empty())
     return unmatchable();
-  const SearchSample best = fine.front();
+  SearchSample best = fine.front();
+  best.shift = exactShift(prev, cur, axis, best.shift, maxShift, fineCross);
 
   const long runnerNeighborhood = std::clamp(axisLen / 256, 6, 16);
   double runnerError = kInf;
@@ -1029,6 +1048,7 @@ ForwardCandidateSet forwardCandidateSet(const GrayView &prev,
       if (error < best.error)
         best = {shift, error};
     }
+    best.shift = exactShift(prev, cur, axis, best.shift, maxShift, fineCross);
     const int delta = static_cast<int>(std::abs(best.shift)) * sourceScale;
     if (delta <= kMinMotionPixels || best.error > kMaxMatchError)
       continue;
