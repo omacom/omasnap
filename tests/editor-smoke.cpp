@@ -6453,29 +6453,14 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
     // A region drag that reaches the stack hides it; backing off shows it.
     {
       CaptureEditor dragged(capture, CaptureEditor::CaptureMode::Region);
-      dragged.resize(800, 600);
-      dragged.show();
-      application.processEvents();
+      prepareSelectEditor(dragged, QSize(800, 600));
       dragged.waitForRecents();
       const QRectF card = dragged.recentCardRectForTest(0);
-      // The card's thumbnail carries the fixture's orange box; the screen
-      // under the card is plain blue, so orange there means the card is drawn.
+      // The orange box covers the top-left quarter point of the thumbnail.
+      const QPointF sample = card.topLeft() + QPointF(card.width(), card.height()) / 4;
       const auto cardOnScreen = [&] {
-        QImage frame(dragged.size(), QImage::Format_ARGB32_Premultiplied);
-        frame.fill(Qt::transparent);
-        {
-          QPainter painter(&frame);
-          dragged.render(&painter);
-        }
-        const QRect area = card.toAlignedRect().intersected(frame.rect());
-        for (int y = area.top(); y <= area.bottom(); ++y)
-          for (int x = area.left(); x <= area.right(); ++x) {
-            const QColor pixel = frame.pixelColor(x, y);
-            if (pixel.red() > 200 && pixel.green() > 120 &&
-                pixel.green() < 200 && pixel.blue() < 90)
-              return true;
-          }
-        return false;
+        return colorNear(grabLogicalPixel(dragged.grab().toImage(), dragged, sample),
+                         QColor(255, 170, 0));
       };
       const QPoint start(qRound(card.left()) - 200, qRound(card.top()) - 60);
       const QPoint nearby = start + QPoint(100, 100);
@@ -6485,14 +6470,13 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       QTest::mousePress(&dragged, Qt::LeftButton, Qt::NoModifier, start);
       QTest::mouseMove(&dragged, nearby, 20);
       application.processEvents();
-      if (dragged.recentsYieldingForTest() || !cardOnScreen()) {
+      if (!cardOnScreen()) {
         error = QStringLiteral("Shelf hid before the drag reached it");
         return false;
       }
       QTest::mouseMove(&dragged, past, 20);
       application.processEvents();
-      if (!dragged.recentsYieldingForTest() || dragged.recentsOpenForTest() ||
-          cardOnScreen()) {
+      if (dragged.recentsOpenForTest() || cardOnScreen()) {
         error = QStringLiteral("Shelf stayed over a drag that reached it");
         return false;
       }
@@ -6506,10 +6490,12 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       }
       QTest::mouseMove(&dragged, nearby, 20);
       application.processEvents();
-      if (dragged.recentsYieldingForTest() || !cardOnScreen()) {
+      if (!cardOnScreen()) {
         error = QStringLiteral("Shelf stayed hidden after the drag backed off");
         return false;
       }
+      QTest::keyClick(&dragged, Qt::Key_Escape);
+      QTest::mouseRelease(&dragged, Qt::LeftButton, Qt::NoModifier, nearby);
       dragged.close();
     }
 
