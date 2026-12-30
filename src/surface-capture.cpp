@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
@@ -47,7 +48,6 @@ struct CaptureState {
   std::vector<uint32_t> shmFormats;
   uint32_t width = 0;
   uint32_t height = 0;
-  uint32_t format = 0;
   /// Geometry/format the current shm buffer was actually created with. The
   /// session can re-announce width/height/formats at any dispatch (mode or
   /// scale change), even in the same batch as a frame's ready event, so
@@ -290,8 +290,7 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
   return true;
 }
 
-bool createShmBuffer(CaptureState &state, QString &error) {
-  StartupTimingScope timing("allocate capture shm buffer");
+std::optional<uint32_t> preferredShmFormat(const std::vector<uint32_t> &offered) {
   // Prefer native 8-bit buffers so the usual capture path needs no conversion.
   constexpr uint32_t formats[]{
       WL_SHM_FORMAT_ARGB8888,    WL_SHM_FORMAT_XRGB8888,
@@ -299,13 +298,18 @@ bool createShmBuffer(CaptureState &state, QString &error) {
       WL_SHM_FORMAT_ARGB2101010, WL_SHM_FORMAT_XRGB2101010,
       WL_SHM_FORMAT_ABGR2101010, WL_SHM_FORMAT_XBGR2101010,
   };
-  const auto format = std::ranges::find_first_of(formats, state.shmFormats);
-  if (format == std::end(formats)) {
+  const auto format = std::ranges::find_first_of(formats, offered);
+  return format == std::end(formats) ? std::nullopt : std::optional(*format);
+}
+
+bool createShmBuffer(CaptureState &state, QString &error) {
+  StartupTimingScope timing("allocate capture shm buffer");
+  const auto format = preferredShmFormat(state.shmFormats);
+  if (!format) {
     error = QStringLiteral(
         "Compositor offered no supported surface capture format");
     return false;
   }
-  state.format = *format;
   if (state.width == 0 || state.height == 0 || state.width > 32768 ||
       state.height > 32768) {
     error = QStringLiteral("Compositor returned an invalid surface size");
@@ -314,7 +318,7 @@ bool createShmBuffer(CaptureState &state, QString &error) {
 
   state.bufferWidth = state.width;
   state.bufferHeight = state.height;
-  state.bufferFormat = state.format;
+  state.bufferFormat = *format;
 
   const std::size_t stride = static_cast<std::size_t>(state.bufferWidth) * 4;
   state.memorySize = stride * state.bufferHeight;

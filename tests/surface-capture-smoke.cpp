@@ -223,12 +223,8 @@ bool runWaylandCleanupChecks() {
 }
 
 bool runWaylandPackedCaptureChecks(QString &error) {
-  CaptureState constraints;
-  constraints.shmFormats = {WL_SHM_FORMAT_XBGR2101010, WL_SHM_FORMAT_XRGB8888};
-  // Leave the size invalid so selection is exercised without a Wayland pool.
-  QString allocationError;
-  if (createShmBuffer(constraints, allocationError) ||
-      constraints.format != WL_SHM_FORMAT_XRGB8888) {
+  if (preferredShmFormat({WL_SHM_FORMAT_XBGR2101010, WL_SHM_FORMAT_XRGB8888}) !=
+      WL_SHM_FORMAT_XRGB8888) {
     error = QStringLiteral("Wayland capture no longer prefers 8-bit buffers");
     return false;
   }
@@ -255,15 +251,14 @@ bool runWaylandPackedCaptureChecks(QString &error) {
                   QColor(255, 0, 0, 85), QImage::Format_ARGB32_Premultiplied},
   };
   for (const auto &frame : frames) {
-    CaptureState state;
-    state.shmFormats = {WL_SHM_FORMAT_RGB565, frame.format};
-    if (createShmBuffer(state, allocationError) || state.format != frame.format) {
+    if (preferredShmFormat({WL_SHM_FORMAT_RGB565, frame.format}) != frame.format) {
       error = QStringLiteral("Wayland capture rejected packed 10-bit format %1")
                   .arg(frame.format);
       return false;
     }
 
-    state.bufferFormat = state.format;
+    CaptureState state;
+    state.bufferFormat = frame.format;
     state.bufferWidth = 2;
     state.bufferHeight = 2;
     state.memorySize = sizeof(frame.pixels);
