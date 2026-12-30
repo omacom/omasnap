@@ -9,13 +9,11 @@
 #include <QStringList>
 
 namespace {
+enum class Expect { UsageError, Help, Version };
 struct CliCase {
   QStringList arguments;
-  int expectedExitCode = 0;
-  QString expectedStdoutPrefix;
-  QString expectedStdoutSubstring;
-  QString expectedStderrSubstring;
-  bool expectEmptyStderr = false;
+  Expect expect;
+  QString text;
 };
 
 bool runCliCase(const QString &binaryPath, const QProcessEnvironment &env,
@@ -47,40 +45,15 @@ bool runCliCase(const QString &binaryPath, const QProcessEnvironment &env,
 
   const QString stdoutText = QString::fromLocal8Bit(process.readAllStandardOutput());
   const QString stderrText = QString::fromLocal8Bit(process.readAllStandardError());
-  const int actualCode = process.exitCode();
-  if (actualCode != check.expectedExitCode) {
-    error = QStringLiteral("%1 %2 exited with %3, expected %4 (stdout=%5, stderr=%6)")
-                .arg(binaryPath, check.arguments.join(QLatin1Char(' ')))
-                .arg(actualCode)
-                .arg(check.expectedExitCode)
-                .arg(stdoutText.trimmed(), stderrText.trimmed());
-    return false;
-  }
-  if (!check.expectedStdoutPrefix.isEmpty() &&
-      !stdoutText.startsWith(check.expectedStdoutPrefix)) {
-    error = QStringLiteral("%1 %2 stdout \"%3\" did not start with \"%4\"")
-                .arg(binaryPath, check.arguments.join(QLatin1Char(' ')),
-                     stdoutText.trimmed(), check.expectedStdoutPrefix);
-    return false;
-  }
-  if (!check.expectedStdoutSubstring.isEmpty() &&
-      !stdoutText.contains(check.expectedStdoutSubstring)) {
-    error = QStringLiteral("%1 %2 stdout missing \"%3\"")
-                .arg(binaryPath, check.arguments.join(QLatin1Char(' ')),
-                     check.expectedStdoutSubstring);
-    return false;
-  }
-  if (!check.expectedStderrSubstring.isEmpty() &&
-      !stderrText.contains(check.expectedStderrSubstring)) {
-    error = QStringLiteral("%1 %2 stderr \"%3\" missing \"%4\"")
-                .arg(binaryPath, check.arguments.join(QLatin1Char(' ')),
-                     stderrText.trimmed(), check.expectedStderrSubstring);
-    return false;
-  }
-  if (check.expectEmptyStderr && !stderrText.isEmpty()) {
-    error = QStringLiteral("%1 %2 wrote unexpected stderr: \"%3\"")
-                .arg(binaryPath, check.arguments.join(QLatin1Char(' ')),
-                     stderrText.trimmed());
+  const bool usageError = check.expect == Expect::UsageError;
+  const int code = usageError ? 2 : 0;
+  const bool matches = usageError ? stderrText.contains(check.text)
+      : stderrText.isEmpty() && (check.expect == Expect::Version
+          ? stdoutText.startsWith(check.text) : stdoutText.contains(check.text));
+  if (process.exitCode() != code || !matches) {
+    error = QStringLiteral("%1 expected exit %2 and '%3', got %4 (stdout=%5, stderr=%6)")
+                .arg(check.arguments.join(QLatin1Char(' '))).arg(code).arg(check.text)
+                .arg(process.exitCode()).arg(stdoutText.trimmed(), stderrText.trimmed());
     return false;
   }
   return true;
@@ -99,65 +72,21 @@ bool runCliUsageSmoke(QString &error) {
   env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
   env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
   env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C.UTF-8"));
+  env.remove(QStringLiteral("OMASNAP_PROFILE_STARTUP"));
 
   const CliCase cases[] = {
-      {{QStringLiteral("--some-invalid-option")},
-       2,
-       {},
-       {},
-       QStringLiteral("omasnap: Unknown option 'some-invalid-option'."),
-       false},
-      {{QStringLiteral("--file")},
-       2,
-       {},
-       {},
-       QStringLiteral("omasnap: Missing value after '--file'."),
-       false},
-      {{QStringLiteral("--copy=foo")},
-       2,
-       {},
-       {},
-       QStringLiteral("omasnap: Unexpected value after '--copy'."),
-       false},
-      {{QStringLiteral("--help"), QStringLiteral("--some-invalid-option")},
-       2,
-       {},
-       {},
-       QStringLiteral("omasnap: Unknown option 'some-invalid-option'."),
-       false},
-      {{QStringLiteral("--help")},
-       0,
-       {},
-       QStringLiteral("2 usage error"),
-       {},
-       true},
-      {{QStringLiteral("-h")}, 0, {}, QStringLiteral("Usage:"), {}, true},
-      {{QStringLiteral("--help-all")},
-       0,
-       {},
-       QStringLiteral("--platform"),
-       {},
-       true},
-      {{QStringLiteral("--version")}, 0, QStringLiteral("omasnap "), {}, {}, true},
-      {{QStringLiteral("-v")}, 0, QStringLiteral("omasnap "), {}, {}, true},
-      {{QStringLiteral("--help"), QStringLiteral("--version")},
-       0,
-       QStringLiteral("omasnap "),
-       {},
-       {},
-       true},
-      {{QStringLiteral("--editor"), QStringLiteral("bogus")},
-       2,
-       {},
-       {},
-       QStringLiteral("--editor takes window or overlay"),
-       false},
-      {{QStringLiteral("bogus-target")},
-       2,
-       {},
-       {},
-       QStringLiteral("Unknown capture target: bogus-target"),
-       false},
+      {{"--some-invalid-option"}, Expect::UsageError, "omasnap: Unknown option 'some-invalid-option'."},
+      {{"--file"}, Expect::UsageError, "omasnap: Missing value after '--file'."},
+      {{"--copy=foo"}, Expect::UsageError, "omasnap: Unexpected value after '--copy'."},
+      {{"--help", "--some-invalid-option"}, Expect::UsageError, "omasnap: Unknown option 'some-invalid-option'."},
+      {{"--help"}, Expect::Help, "2 usage error"},
+      {{"-h"}, Expect::Help, "Usage:"},
+      {{"--help-all"}, Expect::Help, "--platform"},
+      {{"--version"}, Expect::Version, "omasnap "},
+      {{"-v"}, Expect::Version, "omasnap "},
+      {{"--help", "--version"}, Expect::Version, "omasnap "},
+      {{"--editor", "bogus"}, Expect::UsageError, "--editor takes window or overlay"},
+      {{"bogus-target"}, Expect::UsageError, "Unknown capture target: bogus-target"},
   };
 
   for (const CliCase &check : cases) {

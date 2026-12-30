@@ -40,10 +40,9 @@
 #include <QUrl>
 #include <QWindow>
 
-#include <cerrno>
-#include <cstdio>
 #include <csignal>
 #include <optional>
+#include <cerrno>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -171,31 +170,19 @@ int main(int argc, char **argv) {
 
   QCommandLineParser parser;
   configureCaptureCommandLine(parser);
+  // process() reports a usage error as 1, which already means a failed capture.
   if (!parser.parse(application.arguments())) {
-    QTextStream err(stderr);
-    err << QCoreApplication::applicationName() << ": " << parser.errorText()
-        << '\n';
+    QTextStream(stderr) << QCoreApplication::applicationName() << ": "
+                        << parser.errorText() << '\n';
     return 2;
   }
-  if (parser.isSet(QStringLiteral("version"))) {
-    QTextStream out(stdout);
-    out << QCoreApplication::applicationName() << ' '
-        << QCoreApplication::applicationVersion() << '\n';
-    return 0;
-  }
-  if (parser.isSet(QStringLiteral("help"))) {
-    QTextStream out(stdout);
-    out << parser.helpText();
-    return 0;
-  }
-  if (parser.optionNames().contains(QStringLiteral("help-all")))
-    parser.process(application);
+  parser.process(application);
   startupTimingMark("command line parsed");
   // The environment carries --notify to the pins and editors this starts.
   if (parser.isSet(QStringLiteral("notify")))
     qputenv("OMASNAP_NOTIFY", "1");
-  // After parsing: --help-all still exits inside process(), which would skip
-  // ~QApplication's wait for the theme loader thread and crash teardown.
+  // After parsing: --help and --version exit() inside process(), which skips
+  // ~QApplication's wait for the theme loader thread and crashes its teardown.
   initializeChromeTheme();
 
   QString filePath = parser.value(QStringLiteral("file"));
