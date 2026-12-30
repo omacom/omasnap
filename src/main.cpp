@@ -140,7 +140,6 @@ int main(int argc, char **argv) {
   const bool startupParsed = startupParser.parse(rawArguments);
   // Help and version also work from SSH and services without a display.
   if (startupParsed && (startupParser.isSet(QStringLiteral("help")) ||
-                        startupParser.isSet(QStringLiteral("help-all")) ||
                         startupParser.isSet(QStringLiteral("version")))) {
     const QCoreApplication infoApplication(argc, argv);
     startupParser.process(infoApplication);
