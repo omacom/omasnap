@@ -175,6 +175,8 @@ enum class AnnotationLayer { Redaction, Default };
  */
 [[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
                                        int timeoutMs = 10000);
+[[nodiscard]] QVector<WindowTarget> parseWindows(const QByteArray &json,
+                                                 const MonitorInfo &monitor);
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
  * list when `includeWindows` is set. Window discovery runs alongside the screen

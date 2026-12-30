@@ -5990,49 +5990,17 @@ bool runAsyncCaptureRegionSmoke(QApplication &application, QString &error) {
 
 /** Checks window picking from compositor metadata through the rendered crop. */
 bool runWindowVisibilitySmoke(QString &error) {
-  QTemporaryDir commands;
-  if (!commands.isValid()) {
-    error = QStringLiteral("Could not create window visibility fixture");
-    return false;
-  }
-  const QDir dir(commands.path());
-  QFile hyprctl(dir.filePath(QStringLiteral("hyprctl")));
-  const QByteArray script = R"SH(#!/bin/bash
-case "$1 $2" in
-  'monitors -j') printf '%s\n' '[{"focused":true,"scale":1,"width":800,"height":600,"name":"TEST","x":0,"y":0,"activeWorkspace":{"id":7}}]' ;;
-  'clients -j') cat "${0%/*}/clients.json" ;;
-  *) exit 1 ;;
-esac
-)SH";
-  if (!hyprctl.open(QIODevice::WriteOnly) ||
-      hyprctl.write(script) != script.size() ||
-      !hyprctl.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
-                              QFileDevice::ExeOwner)) {
-    error = QStringLiteral("Could not write window visibility commands");
-    return false;
-  }
-  hyprctl.close();
-
   QImage source(800, 600, QImage::Format_RGB32);
   for (int y = 0; y < source.height(); ++y)
     for (int x = 0; x < source.width(); ++x)
       source.setPixel(x, y, qRgb(x % 255, y % 255, 0x67));
-  const QString sourcePath = dir.filePath(QStringLiteral("source.png"));
-  if (!source.save(sourcePath, "PNG")) {
-    error = QStringLiteral("Could not write window visibility source image");
-    return false;
-  }
-  const QByteArray oldPath = qgetenv("PATH");
-  const QByteArray oldCapture = qgetenv("OMASNAP_TEST_CAPTURE");
-  const auto restore = qScopeGuard([&] {
-    qputenv("PATH", oldPath);
-    if (oldCapture.isNull())
-      qunsetenv("OMASNAP_TEST_CAPTURE");
-    else
-      qputenv("OMASNAP_TEST_CAPTURE", oldCapture);
-  });
-  qputenv("PATH", commands.path().toUtf8() + ':' + oldPath);
-  qputenv("OMASNAP_TEST_CAPTURE", sourcePath.toUtf8());
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = source.rect();
+  capture.monitor.pixelSize = source.size();
+  capture.previewSize = source.size();
+  capture.monitor.workspaceId = 7;
+  capture.source = source;
 
   const QByteArray front = R"({"workspace":{"id":7},"at":[24,24],"size":[752,552],"title":"Front","visible":true,"fullscreen":1})";
   const QByteArray covered = R"({"workspace":{"id":7},"at":[420,90],"size":[320,260],"title":"Covered","mapped":true,"hidden":false,"visible":false})";
@@ -6057,24 +6025,13 @@ esac
   };
   QStringList failures;
   for (const auto &test : cases) {
-    QSaveFile clients(dir.filePath(QStringLiteral("clients.json")));
-    const QByteArray json = '[' + test.clients + ']';
-    if (!clients.open(QIODevice::WriteOnly) || clients.write(json) != json.size() ||
-        !clients.commit()) {
-      error = QStringLiteral("Could not write window visibility metadata");
-      return false;
-    }
-    CaptureData capture;
-    if (!captureFocusedMonitor(capture, true, error))
-      return false;
+    capture.windows = parseWindows('[' + test.clients + ']', capture.monitor);
     const QImage expected = source.copy(test.expected);
     using Mode = CaptureEditor::CaptureMode;
     for (const Mode mode : {Mode::Smart, Mode::Window}) {
       for (const bool keyboard : {false, true}) {
         CaptureEditor editor(capture, mode);
-        editor.resize(source.size());
-        editor.show();
-        QApplication::processEvents();
+        prepareSelectEditor(editor, source.size());
         if (keyboard) {
           QTest::mouseMove(&editor, QPoint(100, 200));
           QTest::keyClick(&editor, Qt::Key_Right, Qt::MetaModifier);
