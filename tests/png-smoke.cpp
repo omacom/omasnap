@@ -10,7 +10,6 @@
 #include <QColor>
 #include <QColorSpace>
 #include <QImage>
-#include <QImageWriter>
 #include <QIODevice>
 #include <QPoint>
 #include <QRandomGenerator>
@@ -361,12 +360,9 @@ bool runPngSmoke(QString &error) {
   jpegSource.fill(QColor(220, 48, 72));
   jpegSource.setColorSpace(QColorSpace::fromIccProfile(oddP3Icc));
   const QString jpegPath = fixtureDir.filePath(QStringLiteral("odd-icc.jpg"));
-  {
-    QImageWriter jpegWriter(jpegPath, "JPEG");
-    if (!jpegWriter.write(jpegSource)) {
-      error = QStringLiteral("Could not create disposable odd-ICC JPEG fixture");
-      return false;
-    }
+  if (!jpegSource.save(jpegPath, "JPEG")) {
+    error = QStringLiteral("Could not create disposable odd-ICC JPEG fixture");
+    return false;
   }
   const QImage loaded(jpegPath);
   if (loaded.isNull() || !loaded.colorSpace().isValid() ||
@@ -379,36 +375,25 @@ bool runPngSmoke(QString &error) {
   const QImage rendered = renderCapture(
       capture, QRectF(QPointF(), capture.previewSize), {}, BackgroundStyle::None);
   const QString savedPath = fixtureDir.filePath(QStringLiteral("saved.png"));
-  QString saveError;
-  if (!savePngFile(rendered, savedPath, saveError)) {
-    error = QStringLiteral("savePngFile failed on odd-ICC JPEG: %1").arg(saveError);
+  if (!savePngFile(rendered, savedPath, error))
     return false;
-  }
   OperationLog log;
   log.previewSize = capture.previewSize;
-  QString recentError;
-  if (!recordRecentSnap(loaded, log, rendered, recentError)) {
-    error = QStringLiteral("recordRecentSnap failed on odd-ICC JPEG: %1")
-                .arg(recentError);
+  if (!recordRecentSnap(loaded, log, rendered, error))
     return false;
-  }
-  const QImage reloadedSaved(savedPath);
   const auto recents = listRecentSnaps();
-  if (reloadedSaved.isNull() ||
-      reloadedSaved.convertToFormat(QImage::Format_ARGB32) !=
-          loaded.convertToFormat(QImage::Format_ARGB32) ||
-      reloadedSaved.colorSpace() != cleanP3 ||
-      recents.size() != 1) {
-    error = QStringLiteral("Saved PNG or recent snap lost pixels or Display P3 profile");
+  if (recents.size() != 1) {
+    error = QStringLiteral("Expected one recent capture for the ICC fixture");
     return false;
   }
-  const QImage reloadedRecent(recents.constFirst().sourcePath);
-  if (reloadedRecent.isNull() ||
-      reloadedRecent.convertToFormat(QImage::Format_ARGB32) !=
-          loaded.convertToFormat(QImage::Format_ARGB32) ||
-      reloadedRecent.colorSpace() != cleanP3) {
-    error = QStringLiteral("Recorded recent source PNG lost pixels or Display P3 profile");
-    return false;
+  const QImage expected = loaded.convertToFormat(QImage::Format_ARGB32);
+  for (const QString &path : {savedPath, recents.constFirst().sourcePath}) {
+    const QImage png(path);
+    if (png.convertToFormat(QImage::Format_ARGB32) != expected ||
+        png.colorSpace() != cleanP3) {
+      error = QStringLiteral("%1 lost pixels or Display P3 profile").arg(path);
+      return false;
+    }
   }
   return true;
 }

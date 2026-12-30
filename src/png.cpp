@@ -45,14 +45,15 @@ QImage withColorSpace(const QImage &image, const QColorSpace &colorSpace) {
   return copy;
 }
 
+bool writeQtPng(const QImage &image, QIODevice &device) {
+  QImageWriter writer(&device, "PNG");
+  writer.setCompression(11); // Qt's 0..100 scale maps this to zlib level 1.
+  return writer.write(image);
+}
+
 bool pngAcceptsColorSpace(const QImage &probe) {
-  QByteArray encoded;
-  QBuffer buffer(&encoded);
-  if (!buffer.open(QIODevice::WriteOnly))
-    return false;
-  QImageWriter writer(&buffer, "PNG");
-  writer.setCompression(11);
-  return writer.write(probe);
+  QBuffer buffer;
+  return buffer.open(QIODevice::WriteOnly) && writeQtPng(probe, buffer);
 }
 
 QImage preparePngColorSpace(const QImage &image) {
@@ -92,14 +93,9 @@ QImage preparePngColorSpace(const QImage &image) {
   // rejects the original raw profile).
   QColorSpace regenerated = original;
   regenerated.setDescription(original.description());
-  QByteArray regeneratedIcc = regenerated.iccProfile();
-  if (regeneratedIcc == icc) {
-    regenerated.setDescription(original.description() + QLatin1Char(' '));
-    regenerated.setDescription(original.description());
-    regeneratedIcc = regenerated.iccProfile();
-  }
+  const QByteArray regeneratedIcc = regenerated.iccProfile();
   if (regenerated.isValid() && regenerated == original &&
-      !regeneratedIcc.isEmpty() && regeneratedIcc != icc &&
+      regeneratedIcc != icc &&
       hasConsistentIccLength(regeneratedIcc) &&
       pngAcceptsColorSpace(withColorSpace(probe, regenerated))) {
     return withColorSpace(image, regenerated);
@@ -183,9 +179,7 @@ bool writePng(const QImage &image, QIODevice &device) {
       format.blueSize() > 8 || format.alphaSize() > 8 ||
       image.colorSpace().isValid() || (!textKeys.isEmpty() && !captureSizeOnly) ||
       !image.offset().isNull()) {
-    QImageWriter writer(&device, "PNG");
-    writer.setCompression(11); // Qt's 0..100 scale maps this to zlib level 1.
-    return writer.write(preparePngColorSpace(image));
+    return writeQtPng(preparePngColorSpace(image), device);
   }
 
   const QImage::Format targetFormat =
