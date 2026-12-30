@@ -320,6 +320,8 @@ public:
     if (windowedPresentation_ && opaque)
       setAttribute(Qt::WA_TranslucentBackground, false);
   }
+  /** Height the visible shortcut guide needs at the given window width. */
+  [[nodiscard]] int windowLegendHeight(int windowWidth) const;
   /** Top of the content band (below the pinned chrome in a window). */
   [[nodiscard]] qreal contentBandTop() const;
   void setOcrOverlayForTest(const QRectF &region, const QString &text) {
@@ -497,14 +499,11 @@ private:
   [[nodiscard]] int cropHandleAt(const QPointF &point) const;
   /// Fit-to-window rect for the selection (unaffected by the view zoom/pan).
   [[nodiscard]] QRectF baseImageRect() const;
-  /// Top of the toolbar row: just under the tab strip's fixed bottom edge,
-  /// independent of the image, so the two can never overlap.
-  [[nodiscard]] QSizeF windowLegendSize() const;
   [[nodiscard]] QVector<QPair<QString, QString>> captureHotkeyEntries() const;
   [[nodiscard]] QString regionAspectLabel() const;
   void cycleRegionAspect(bool forward);
   mutable int legendWidth_ = -1;
-  mutable QSizeF legendSize_;
+  mutable int legendHeight_ = 0;
   [[nodiscard]] qreal toolbarTop() const;
   /// How much vertical room the toolbar actually needs at the current window
   /// width — the image's top margin, not a guessed constant.
@@ -678,6 +677,7 @@ private:
   void refreshBackdropCache();
   void refreshComposedCapture();
   void runOcr(const QRectF &localSelection = {});
+  void startPendingClipboardCopy();
   void dismissOcrOverlay();
   void paintOcrOverlay(QPainter &painter, const QRectF &image, qreal scale);
   void setStatus(QString status);
@@ -777,8 +777,8 @@ private:
   QFutureWatcher<QVector<RecentSnap>> recentsWatcher_;
   bool recentsLoading_ = false;
   bool recentsOpen_ = false;
-  /// Space folds the shelf away, remembered across captures.
-  bool recentsHidden_ = false;
+  /// The shelf is opt-in: Space shows or hides it, remembered across captures.
+  bool recentsHidden_ = true;
   int hoveredRecent_ = -1;
   /// 0 = stacked, 1 = fanned; eased between the two by recentsAnimTimer_.
   qreal recentsFan_ = 0.0;
@@ -995,6 +995,9 @@ private:
   QString saveAsDirectory_;
   QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;
+  QFutureWatcher<void> clipboardCopyWatcher_;
+  bool clipboardCopyBusy_ = false;
+  QString pendingClipboardHex_;
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
   bool reopenPending_ = false;
