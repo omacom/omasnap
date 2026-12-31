@@ -44,5 +44,12 @@ struct OutputConfig {
  *  solid backdrop instead of the overlay's see-through dim. */
 [[nodiscard]] bool loadEditorWindowBackdropOpaque(const QString &filePath);
 
+/** Default preview idle duration in milliseconds before fading (7 seconds). */
+inline constexpr int kDefaultPreviewDurationMs = 7000;
+
+/** Preview idle duration in milliseconds from [preview] seconds. Missing,
+ *  invalid, or non-positive values fall back to the 7-second default. */
+[[nodiscard]] int loadPreviewDurationMs(const QString &filePath);
+
 /** ~/.config/omasnap/omasnap.conf (XDG config location). */
 [[nodiscard]] QString defaultConfigPath();

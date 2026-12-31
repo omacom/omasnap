@@ -6,6 +6,9 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#include <algorithm>
+#include <cmath>
+
 OutputConfig loadOutputConfig(const QString &filePath) {
   OutputConfig config;
   QSettings settings(filePath, QSettings::IniFormat);
@@ -96,6 +99,19 @@ bool loadEditorWindowBackdropOpaque(const QString &filePath) {
              .toString()
              .trimmed()
              .toLower() != QStringLiteral("translucent");
+}
+
+int loadPreviewDurationMs(const QString &filePath) {
+  QSettings settings(filePath, QSettings::IniFormat);
+  const QString raw =
+      settings.value(QStringLiteral("preview/seconds")).toString().trimmed();
+  bool ok = false;
+  const double seconds = raw.toDouble(&ok);
+  if (!ok || !std::isfinite(seconds) || seconds <= 0.0)
+    return kDefaultPreviewDurationMs;
+  constexpr double kMaxPreviewSeconds = 24.0 * 60.0 * 60.0;
+  const double clamped = std::min(seconds, kMaxPreviewSeconds);
+  return std::max(1, static_cast<int>(std::lround(clamped * 1000.0)));
 }
 
 QString defaultConfigPath() {
