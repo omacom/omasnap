@@ -6461,6 +6461,55 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
     QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
     editor.waitForExport();
 
+    // A region drag that reaches the stack hides it; backing off shows it.
+    {
+      CaptureEditor dragged(capture, CaptureEditor::CaptureMode::Region);
+      prepareSelectEditor(dragged, QSize(800, 600));
+      dragged.waitForRecents();
+      const QRectF card = dragged.recentCardRectForTest(0);
+      // The orange box covers the top-left quarter point of the thumbnail.
+      const QPointF sample = card.topLeft() + QPointF(card.width(), card.height()) / 4;
+      const auto cardOnScreen = [&] {
+        return colorNear(grabLogicalPixel(dragged.grab().toImage(), dragged, sample),
+                         QColor(255, 170, 0));
+      };
+      const QPoint start(qRound(card.left()) - 200, qRound(card.top()) - 60);
+      const QPoint nearby = start + QPoint(100, 100);
+      // Past the card's corner, outside its hover zone, so only the drag
+      // itself can account for repainting the card.
+      const QPoint past(qRound(card.right()) + 6, qRound(card.bottom()) + 40);
+      QTest::mousePress(&dragged, Qt::LeftButton, Qt::NoModifier, start);
+      QTest::mouseMove(&dragged, nearby, 20);
+      application.processEvents();
+      if (!cardOnScreen()) {
+        error = QStringLiteral("Shelf hid before the drag reached it");
+        return false;
+      }
+      QTest::mouseMove(&dragged, past, 20);
+      application.processEvents();
+      if (dragged.recentsOpenForTest() || cardOnScreen()) {
+        error = QStringLiteral("Shelf stayed over a drag that reached it");
+        return false;
+      }
+      // Entering and leaving both repaint with the shelf hidden, so this
+      // region must cover the card for it to vanish and come back.
+      if (!(QRegion(card.toAlignedRect()) -
+            dragged.pointerMotionRegionForTest(past))
+               .isEmpty()) {
+        error = QStringLiteral("Hiding the shelf did not repaint its cards");
+        return false;
+      }
+      QTest::mouseMove(&dragged, nearby, 20);
+      application.processEvents();
+      if (!cardOnScreen()) {
+        error = QStringLiteral("Shelf stayed hidden after the drag backed off");
+        return false;
+      }
+      QTest::keyClick(&dragged, Qt::Key_Escape);
+      QTest::mouseRelease(&dragged, Qt::LeftButton, Qt::NoModifier, nearby);
+      dragged.close();
+    }
+
     // Far from the shelf, it folds back.
     CaptureEditor again(capture, CaptureEditor::CaptureMode::Region);
     again.resize(800, 600);

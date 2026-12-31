@@ -616,6 +616,7 @@ private:
   void loadRecents();
   [[nodiscard]] QVector<RecentCard> recentCards(qreal fan) const;
   [[nodiscard]] QRectF recentsHotZone() const;
+  [[nodiscard]] bool recentsYieldToDrag() const;
   [[nodiscard]] int recentAt(const QPointF &position) const;
   void setRecentsOpen(bool open);
   void trackRecentsHover();
