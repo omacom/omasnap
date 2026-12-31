@@ -448,6 +448,11 @@ region after changing the display layout.
 
 ### Annotation editor
 
+Each tool starts where you last left it, even in a later capture: the arrow
+style, shape fill and corners, pen smoothing, highlighter mode, text style,
+font and size, spotlight shape, zoom and ring, and redaction style. Wheel a
+spotlight down to no zoom once, and later spotlights start without zoom.
+
 | Input | Action |
 |---|---|
 | `V` | Select/move/resize layers; carrying one past the source grows the canvas; drag empty canvas for a marquee; multi-select outlines each layer without treating the canvas as one layer; wheel scales the selected layer |
@@ -462,8 +467,8 @@ region after changing the display layout.
 | `E` | Ellipse; shares the shape submenu and filled/hollow toggle |
 | `D` | Redact; press again to toggle randomized pixelation or solid redaction |
 | `X` | Cut out a band; drag to preview the crossed-out strip, then release to remove and collapse it. **Ctrl** (with Cut armed, or **Ctrl+X**) inserts a band instead; the cut icon becomes a split-plus |
-| `T` | Text on a cream readability pill, with Neucha as the default. Click for a one-line label, or drag a box to give it room for several lines: Enter moves to the next line while there is room and commits on the last one; `Shift+Enter` always adds a line; `Esc` commits the text and dismisses the annotator; long text wraps at the current canvas edge by default, while moving it or dragging its width handle beyond that edge expands the canvas; clicking away keeps the text; press T again to toggle the pill |
-| `Shift+T` | Cycle the next or selected text through Neucha, JetBrains Mono, and Inter Display |
+| `T` | Text, starting on a cream readability pill in Neucha until you choose otherwise. Click for a one-line label, or drag a box to give it room for several lines: Enter moves to the next line while there is room and commits on the last one; `Shift+Enter` always adds a line; `Esc` commits the text and dismisses the annotator; long text wraps at the current canvas edge by default, while moving it or dragging its width handle beyond that edge expands the canvas; clicking away keeps the text; press T again to cycle the next or selected text through pill, outlined, and plain; the style chosen for new text is remembered for later captures |
+| `Shift+T` | Cycle the next or selected text through Neucha, JetBrains Mono, and Inter Display; the font chosen for new text is remembered for later captures |
 | `O` | Recognize and copy all text in the current image |
 | `B` | Cycle shadowed colors, window gray (shadowed and flat), and Off |
 | `Shift+B` | Toggle the screenshot card's drop shadow; on by default |
