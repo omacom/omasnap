@@ -1976,6 +1976,11 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
   return image;
 }
 
+QImage readUprightImage(QImageReader &&reader) {
+  reader.setAutoTransform(true);
+  return reader.read();
+}
+
 bool loadClipboardImage(QImage &image, QString &error, qint64 maxImageBytes) {
   image = {};
   error.clear();
@@ -2036,7 +2041,9 @@ bool loadClipboardImage(QImage &image, QString &error, qint64 maxImageBytes) {
       continue;
     }
     receivedImageData = true;
-    image = QImage::fromData(pasted.output);
+    QByteArray encoded = pasted.output;
+    QBuffer buffer(&encoded);
+    image = readUprightImage(QImageReader(&buffer));
     if (!image.isNull())
       return true;
   }
