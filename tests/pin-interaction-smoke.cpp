@@ -341,6 +341,7 @@ bool runPinInteractionSmoke(QString &error) {
   }
   const QByteArray previousPath = qgetenv("PATH");
   const QByteArray previousRuntime = qgetenv("XDG_RUNTIME_DIR");
+  const QByteArray previousConfig = qgetenv("XDG_CONFIG_HOME");
   const QByteArray previousChild = qgetenv(kPinSmokeEditorChild);
   const auto restore = qScopeGuard([&] {
     pinPool().waitForDone();
@@ -348,6 +349,7 @@ bool runPinInteractionSmoke(QString &error) {
     for (const auto &variable : {
              qMakePair("PATH", previousPath),
              qMakePair("XDG_RUNTIME_DIR", previousRuntime),
+             qMakePair("XDG_CONFIG_HOME", previousConfig),
              qMakePair(kPinSmokeEditorChild, previousChild)}) {
       if (variable.second.isNull())
         qunsetenv(variable.first);
@@ -357,6 +359,7 @@ bool runPinInteractionSmoke(QString &error) {
   });
   qputenv("PATH", runtime.path().toUtf8());
   qputenv("XDG_RUNTIME_DIR", runtime.path().toUtf8());
+  qputenv("XDG_CONFIG_HOME", runtime.path().toUtf8());
   const QString editorArgumentsPath = runtime.filePath(QStringLiteral("editor-arguments"));
   qputenv(kPinSmokeEditorChild, editorArgumentsPath.toUtf8());
 
@@ -586,5 +589,57 @@ bool runPinInteractionSmoke(QString &error) {
     return false;
   }
   QToolTip::hideText();
+  drainActions();
+
+  // PinPlacement reads [preview] corner from omasnap.conf and orders stacked
+  // columns relative to that corner.
+  const QString confPath = defaultConfigPath();
+  QDir().mkpath(QFileInfo(confPath).absolutePath());
+  {
+    QFile conf(confPath);
+    if (!conf.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        conf.write("[preview]\ncorner = top-left\n") < 0) {
+      error = QStringLiteral("Could not write preview corner fixture config");
+      return false;
+    }
+  }
+  {
+    const QVector<CompositorPin> topLeftPins{
+        {QStringLiteral("omasnap-pin wrapped"), QStringLiteral("0x303"),
+         QRect(224, 14, 200, 113), true, true},
+        {QStringLiteral("omasnap-pin second"), QStringLiteral("0x302"),
+         QRect(14, 137, 200, 113), true, true},
+        {QStringLiteral("omasnap-pin other"), QStringLiteral("0x304"),
+         QRect(986, 773, 200, 113), true, true},
+        {QStringLiteral("omasnap-pin front"), QStringLiteral("0x301"),
+         QRect(14, 14, 200, 113), true, true}};
+    QJsonArray clients;
+    for (const CompositorPin &pin : topLeftPins) {
+      clients.push_back(QJsonObject{
+          {QStringLiteral("class"), QStringLiteral("omasnap")},
+          {QStringLiteral("title"), pin.title},
+          {QStringLiteral("address"), pin.address},
+          {QStringLiteral("at"), QJsonArray{pin.rect.x(), pin.rect.y()}},
+          {QStringLiteral("size"), QJsonArray{pin.rect.width(), pin.rect.height()}},
+          {QStringLiteral("floating"), true}, {QStringLiteral("pinned"), true}});
+    }
+    QSaveFile file(runtime.filePath(QStringLiteral("clients.json")));
+    if (!file.open(QIODevice::WriteOnly) ||
+        file.write(QJsonDocument(clients).toJson(QJsonDocument::Compact)) < 0 ||
+        !file.commit()) {
+      error = QStringLiteral("Could not write top-left pin fixture clients");
+      return false;
+    }
+    const PinPlacement placement;
+    const auto ordered = placement.column(screen);
+    if (!placement.ready() || placement.corner() != PinCorner::TopLeft ||
+        ordered.size() != 3 ||
+        ordered.at(0).first != QStringLiteral("omasnap-pin front") ||
+        ordered.at(1).first != QStringLiteral("omasnap-pin second") ||
+        ordered.at(2).first != QStringLiteral("omasnap-pin wrapped")) {
+      error = QStringLiteral("PinPlacement did not apply [preview] corner = top-left");
+      return false;
+    }
+  }
   return true;
 }

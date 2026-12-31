@@ -73,8 +73,9 @@ preview keeps it on screen.
   icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.
-- Pin a finished capture as a bottom-right floating compositor window, launched
-  from the same `omasnap` executable and visible on every workspace.
+- Pin a finished capture as a floating compositor window (bottom-right by
+  default, configurable via `[preview] corner`), launched from the same
+  `omasnap` executable and visible on every workspace.
   Pins form a compact deck with the recents shelf's alternating tilt while
   idle; hover to straighten and fan them out.
   Dropping a pin partly off-screen or underneath a bar brings it fully back
@@ -358,6 +359,11 @@ directory = ~/Pictures/Captures
 # Default: screenshot-{date}_{time}-{app}
 filename = screenshot-{date}_{time}-{app}
 
+[preview]
+# Corner where floating previews and pinned captures stack:
+# bottom-right (default), bottom-left, top-right, top-left.
+corner = bottom-right
+
 [colors]
 # Up to eight preset colors for the palette, and the initial custom color.
 palette = #ff375f, #ff9f0a, #ffd60a, #30d158, #0a84ff, #bf5af2, #000000, #ffffff
@@ -491,7 +497,7 @@ region after changing the display layout.
 | Right-click | Return to Select; cancel active drawing |
 
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
-or Copy + Save closes it and shows an unpinned preview in the lower-right stack,
+or Copy + Save closes it and shows an unpinned preview in the corner stack,
 replacing an originating preview or pin. The preview has the usual 7-second idle
 timeout; its folder and Copy path buttons refer to the exact PNG you saved.
 Cancel or a failed save keeps the editor open. Recent captures retain the editable
@@ -518,12 +524,13 @@ In the editor, `Ctrl+P` or `P` renders a capture that stays pinned. It writes a
 the same `omasnap` executable in
 detached pin mode. Hyprland floats and pins each window on every workspace.
 Idle pins overlap in a compact deck at the focused monitor's bottom-right
-corner, newest in front. The front card stays straight; the cards behind it
+corner by default (or whichever corner `[preview] corner` sets in
+`omasnap.conf`), newest in front. The front card stays straight; the cards behind it
 alternate the same growing lean as the recents shelf: −3°, +6°, −9°, +12°.
 Omasnap paints the rounded frames with the images so their edges tilt together,
 with transparent corners that take no input. Theme changes keep this single frame
 without adding a second compositor outline.
-Hover to straighten and fan them upward into fully exposed cards, wrapping into
+Hover to straighten and fan them out into fully exposed cards, wrapping into
 further columns when needed. The front card stays anchored; moving between cards
 keeps the fan open, and leaving folds it after a short delay. Placement accounts for
 monitor origins, scaling and rotation, respecting bars on any edge and leaving
