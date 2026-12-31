@@ -36,6 +36,7 @@
 #include <QLockFile>
 #include <QScreen>
 #include <QSocketNotifier>
+#include <QTextStream>
 #include <QUrl>
 #include <QWindow>
 
@@ -162,6 +163,12 @@ int main(int argc, char **argv) {
 
   QCommandLineParser parser;
   configureCaptureCommandLine(parser);
+  // process() reports a usage error as 1, which already means a failed capture.
+  if (!parser.parse(application.arguments())) {
+    QTextStream(stderr) << QCoreApplication::applicationName() << ": "
+                        << parser.errorText() << '\n';
+    return 2;
+  }
   parser.process(application);
   startupTimingMark("command line parsed");
   // The environment carries --notify to the pins and editors this starts.
