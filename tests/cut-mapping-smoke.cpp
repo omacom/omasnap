@@ -366,6 +366,48 @@ bool checkNativeMosaic(QApplication &application, QString &error) {
   return true;
 }
 
+bool checkPixelatedCutAfterSubject(QString &error) {
+  // The background a kept subject took away is red. A later cut through a
+  // mosaic must sample what is left, not bring that red back from the
+  // pristine source.
+  QImage source(240, 200, QImage::Format_RGB32);
+  source.fill(Qt::red);
+  QPainter(&source).fillRect(60, 50, 120, 100, Qt::blue);
+  const CaptureData capture = fixtureCapture(source);
+  Operation trim;
+  trim.type = Operation::Type::Cut;
+  trim.cut = {Qt::Horizontal, 0, 10, 0, 10};
+  Operation keep;
+  keep.type = Operation::Type::Subject;
+  keep.subject.mask = QImage(120, 100, QImage::Format_Grayscale8);
+  keep.subject.mask.fill(255);
+  for (int y = 0; y < 100; ++y) // a soft edge
+    keep.subject.mask.scanLine(y)[0] = 100;
+  keep.subject.at = {60, 40};
+  keep.crop = QRectF(40, 20, 160, 140);
+  Annotation mask;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.id = 1;
+  mask.start = {4, 6};
+  mask.end = {100, 110};
+  mask.redactionSeed = 23;
+  Operation annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.ops = {trim, keep, annotate};
+  log.index = log.ops.size();
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  const QImage before = editor.renderCurrentOutput();
+  editor.applyCutForTest({Qt::Horizontal, 50, 75, 50, 75});
+  const QImage shorter = removeBand(before, Qt::Horizontal, 30, 55);
+  if (!checkCut(editor, shorter, QStringLiteral("cut after a kept subject"), error))
+    return false;
+  editor.applyCutForTest({Qt::Vertical, 60, 80, 60, 80});
+  return checkCut(editor, removeBand(shorter, Qt::Vertical, 20, 40),
+                  QStringLiteral("second cut after a kept subject"), error);
+}
+
 bool checkOverlappingPixelatedCut(QString &error) {
   const CaptureData capture = fixtureCapture(rowBandImage(160, 16, 10));
   Operation trim;
@@ -446,6 +488,7 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
   if (!checkAnnotatedCut(application, outputRoot, error) ||
       !checkPixelatedCut(application, error) ||
       !checkNativeMosaic(application, error) ||
+      !checkPixelatedCutAfterSubject(error) ||
       !checkOverlappingPixelatedCut(error) ||
       !checkSubpixelCut(error))
     return false;
