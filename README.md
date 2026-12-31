@@ -112,8 +112,9 @@ Runtime commands used by the application:
 - `hyprctl`
 - `wl-copy` and `wl-paste`
 - `tesseract`
-- `omarchy-notification-send` when available; saved captures include a thumbnail and
-  reopen in Omasnap when clicked. Notification failure does not invalidate output.
+- `omarchy-notification-send` when available. The **Copy** button on saved screenshot
+  notifications uses `omarchy-clipboard-paste-file --copy-only`. Notification failure
+  does not invalidate output.
 
 ## Install on Omarchy
 
@@ -227,12 +228,12 @@ fullscreen captures output immediately. Quick output cannot be combined with `--
 `--clipboard`, or `--pin`.
 
 Add `--notify` to announce every saved capture in a notification instead of a preview,
-like Omarchy's saved screen recordings: the capture's thumbnail and size, with **Open**
-to view the saved PNG and **Edit** to annotate it, worded in Omarchy's language through
-`omarchy-i18n`. Omarchy passes it once its `omarchy-notification-send` takes `--action`
-buttons. Pins and editors opened from that
-capture keep the option. Copy-only captures still show their preview, since there is
-no file to open.
+with the capture's thumbnail and size. **Open** views the saved PNG, **Edit** opens
+it for annotation, and **Copy** puts the image on the clipboard without pasting it.
+This also lets you copy a `--save` capture on demand. Omarchy supplies the wording
+through `omarchy-i18n` and passes `--notify` when its `omarchy-notification-send`
+supports action buttons. Pins and editors opened from that capture keep the option.
+Copy-only captures still show their preview, since there is no file to open.
 
 ### One instance, toggled by the same hotkey
 

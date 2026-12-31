@@ -2782,7 +2782,7 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       return false;
     }
   }
-  // Under --notify, a saved capture is announced with Open and Edit
+  // Under --notify, a saved capture is announced with Open, Edit and Copy
   // buttons for the saved PNG instead of a timed preview, both fresh and
   // when saved from the editor.
   if (autosave) {
@@ -2823,6 +2823,8 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       const qsizetype recent = toast.indexOf(QStringLiteral("--recent"));
       if (editor.isVisible() || !pin.isEmpty() ||
           !toast.contains(QStringLiteral("Open")) || recent < 0 ||
+          toast.value(recent + 2) != QStringLiteral("--action") ||
+          toast.value(recent + 3) != QStringLiteral("Copy") ||
           !findRecentSnap(toast.value(recent + 1)) ||
           QImage(saved).convertToFormat(expected.format()) != expected) {
         error = QStringLiteral("--notify did not announce the saved %1 capture: %2")
@@ -6606,7 +6608,7 @@ bool runNotificationArgvCheck(QString &error) {
     error = QStringLiteral("--image does not carry the saved path");
     return false;
   }
-  // Under --notify, Open and Edit are buttons that both receive the path
+  // Under --notify, Open, Edit and Copy receive the same saved path
   // through --with, which must therefore end the line as one word.
   QTemporaryDir directory;
   const QString shotPath = directory.filePath(QStringLiteral("it's a shot 1.png"));
@@ -6619,14 +6621,17 @@ bool runNotificationArgvCheck(QString &error) {
   const qsizetype open = toast.indexOf(QStringLiteral("Open"));
   const qsizetype edit = toast.indexOf(QStringLiteral("Edit"));
   const qsizetype headline = toast.indexOf(QStringLiteral("Screenshot saved"));
-  if (toast.contains(QStringLiteral("--exec")) || open < 1 || edit < 1 ||
+  if (toast.contains(QStringLiteral("--exec")) || open < 1 || edit != open + 3 ||
       toast.at(open - 1) != QStringLiteral("--action") ||
       toast.at(open + 1) != QStringLiteral("xdg-open") ||
       toast.at(edit - 1) != QStringLiteral("--action") ||
       !toast.at(edit + 1).endsWith(QStringLiteral("omasnap")) ||
       toast.at(toast.indexOf(QStringLiteral("--image")) + 1) != shotPath ||
-      toast.at(toast.size() - 2) != QStringLiteral("--with") ||
-      toast.last() != shotPath ||
+      toast.mid(edit + 2) !=
+          QStringList{QStringLiteral("--action"), QStringLiteral("Copy"),
+                      QStringLiteral("omarchy-clipboard-paste-file"),
+                      QStringLiteral("--copy-only"), QStringLiteral("image/png"),
+                      QStringLiteral("--with"), shotPath} ||
       !toast.at(headline + 1).startsWith(QLocale().toString(1920) +
                                          QStringLiteral(" × ") +
                                          QLocale().toString(1080))) {
@@ -6641,6 +6646,7 @@ bool runNotificationArgvCheck(QString &error) {
       i18n.write("#!/bin/sh\ncase \"$1\" in\n"
                  "  capture.screenshotSaved) printf 'Sk\303\246rmbillede gemt' ;;\n"
                  "  capture.screenshotOpen) printf '\303\205bn' ;;\n"
+                 "  capture.screenshotCopy) printf 'Kopiér' ;;\n"
                  "  *) printf '%s' \"$1\" ;;\nesac\n") < 0 ||
       !i18n.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner))
     return false;
@@ -6660,7 +6666,8 @@ bool runNotificationArgvCheck(QString &error) {
                           });
   if (!worded.contains(QStringLiteral("Skærmbillede gemt")) ||
       !worded.contains(QStringLiteral("Åbn")) ||
-      !worded.contains(QStringLiteral("Edit"))) {
+      !worded.contains(QStringLiteral("Edit")) ||
+      !worded.contains(QStringLiteral("Kopiér"))) {
     error = QStringLiteral("--notify toast did not use Omarchy's wording: %1")
                 .arg(worded.join(QStringLiteral(" | ")));
     return false;
