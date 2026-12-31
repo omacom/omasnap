@@ -182,7 +182,10 @@ apply) is the same every time, on purpose, so new code doesn't invent a
 seventh way to do it. If a signal needs to fire when the worker is truly
 finished, remember `QFutureWatcher::finished` is a queued connection: it
 does not race obtaining a "the watcher is running" check made moments
-earlier in the same call.
+earlier in the same call. With `QPromise`-taking `QtConcurrent::run` workers,
+the captured functor stays alive until `QThreadPool` deletes its `QRunnable`,
+which can happen after `QFuture::waitForFinished()` returns; reset any
+lock-holding handle (such as `PinSnapshotFile`) before calling `addResult()`.
 
 See also [editing-model.md](editing-model.md) for what state a background
 render is allowed to read, and [dependencies.md](dependencies.md) for the

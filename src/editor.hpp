@@ -995,6 +995,7 @@ private:
   QString saveAsDirectory_;
   QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;
+  QFuture<QString> handoffFuture_;
   QFutureWatcher<void> clipboardCopyWatcher_;
   bool clipboardCopyBusy_ = false;
   QString pendingClipboardHex_;

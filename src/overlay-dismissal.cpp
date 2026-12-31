@@ -63,8 +63,15 @@ void OverlayDismissal::listen() {
   if (fd_ >= 0)
     return;
   sockaddr_un address{};
-  if (!socketAddress(path_, address))
+  if (path_.isEmpty()) {
+    qWarning("Could not listen for overlay close requests: runtime directory unavailable");
     return;
+  }
+  if (!socketAddress(path_, address)) {
+    qWarning("Could not listen for overlay close requests: socket path %s is too long",
+             qPrintable(path_));
+    return;
+  }
   fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd_ < 0) {
     qWarning("Could not open the overlay close socket: %s", std::strerror(errno));
