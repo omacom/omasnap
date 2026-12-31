@@ -138,5 +138,5 @@ the `omasnap-<version>` directory of a GitHub release tarball.
    `pkgbuilds/omasnap/` (`pkgver` and checksum), and auto-merges once the
    build passes. No manual omarchy-pkgs PR is needed.
 
-See `README.md` for user-facing features, keybindings, and install
-instructions — keep it in sync when behavior changes.
+See `README.md` and its linked guides for features, keybindings, and install
+instructions — keep the relevant guide in sync when behavior changes.
