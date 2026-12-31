@@ -320,6 +320,8 @@ public:
     if (windowedPresentation_ && opaque)
       setAttribute(Qt::WA_TranslucentBackground, false);
   }
+  /** Height the visible shortcut guide needs at the given window width. */
+  [[nodiscard]] int windowLegendHeight(int windowWidth) const;
   /** Top of the content band (below the pinned chrome in a window). */
   [[nodiscard]] qreal contentBandTop() const;
   void setOcrOverlayForTest(const QRectF &region, const QString &text) {
@@ -497,14 +499,11 @@ private:
   [[nodiscard]] int cropHandleAt(const QPointF &point) const;
   /// Fit-to-window rect for the selection (unaffected by the view zoom/pan).
   [[nodiscard]] QRectF baseImageRect() const;
-  /// Top of the toolbar row: just under the tab strip's fixed bottom edge,
-  /// independent of the image, so the two can never overlap.
-  [[nodiscard]] QSizeF windowLegendSize() const;
   [[nodiscard]] QVector<QPair<QString, QString>> captureHotkeyEntries() const;
   [[nodiscard]] QString regionAspectLabel() const;
   void cycleRegionAspect(bool forward);
   mutable int legendWidth_ = -1;
-  mutable QSizeF legendSize_;
+  mutable int legendHeight_ = 0;
   [[nodiscard]] qreal toolbarTop() const;
   /// How much vertical room the toolbar actually needs at the current window
   /// width — the image's top margin, not a guessed constant.
