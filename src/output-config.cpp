@@ -3,6 +3,8 @@
 #include "output-config.hpp"
 
 #include <QDir>
+#include <QFileInfo>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -62,6 +64,18 @@ bool loadEditorWindowMode(const QString &filePath) {
              .toString()
              .trimmed()
              .toLower() == QStringLiteral("window");
+}
+
+QString editorWindowTitle(const QString &filePath, bool internalSource) {
+  // Keep the title on one line so the compositor's float rule matches at map time.
+  if (!internalSource) {
+    QString name = QFileInfo(filePath).fileName();
+    name.replace(QRegularExpression(QStringLiteral("[\\r\\n\\t]+")),
+                 QStringLiteral(" "));
+    if (!name.trimmed().isEmpty())
+      return QStringLiteral("Screenshot %1").arg(name);
+  }
+  return QStringLiteral("Screenshot");
 }
 
 QString editorFloatRuleScript(bool floating) {
