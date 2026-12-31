@@ -7,6 +7,7 @@
 #include <QCommandLineOption>
 
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QUrl>
 
 QString resolveLocalImagePath(const QString &target) {
@@ -26,6 +27,23 @@ QString resolveLocalImagePath(const QString &target) {
 
   const QFileInfo file(path);
   return file.isFile() ? file.absoluteFilePath() : QString{};
+}
+
+QString openedImageSaveDirectory(const QString &imagePath) {
+  const QFileInfo folder(QFileInfo(imagePath).absolutePath());
+  if (!folder.isDir() || !folder.isWritable())
+    return {};
+  // Programs keep images in state and cache folders that they sweep
+  // (Omarchy's clipboard history among them): an edit saved there is lost.
+  const QString path = folder.absoluteFilePath();
+  for (const auto location : {QStandardPaths::GenericStateLocation,
+                              QStandardPaths::GenericCacheLocation}) {
+    const QString root = QStandardPaths::writableLocation(location);
+    if (!root.isEmpty() &&
+        (path == root || path.startsWith(root + QLatin1Char('/'))))
+      return {};
+  }
+  return path;
 }
 
 void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
