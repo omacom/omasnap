@@ -490,6 +490,11 @@ region after changing the display layout.
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
 
+To highlight without magnifying, press `S` and scroll down to **1× (no zoom)**
+before drawing. To adjust an existing spotlight, keep `S` active and scroll
+over it. Each step changes zoom by 0.25×, up to 4×. Hold `Alt` and scroll
+down to remove the border. The surrounding image stays dimmed.
+
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
 or Copy + Save closes it and shows an unpinned preview in the lower-right stack,
 replacing an originating preview or pin. The preview has the usual 7-second idle
