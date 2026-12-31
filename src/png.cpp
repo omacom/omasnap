@@ -20,11 +20,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
 namespace {
 constexpr QLatin1StringView kLogicalSizeKey("Omasnap logical size");
+// macOS Retina screenshots tag PNGs at 72 DPI * display scale (144 DPI = 5669 px/m at 2x).
+constexpr double kDotsPerMeterAt1x = 72.0 / 0.0254;
 
 QString logicalSizeText(const QSize &size) {
   return QStringLiteral("%1x%2").arg(size.width()).arg(size.height());
@@ -52,6 +55,21 @@ void setPngLogicalSize(QImage &image, const QSize &size) {
   // Avoid detaching an already-tagged full-resolution render at output.
   if (image.text(kLogicalSizeKey) != text)
     image.setText(kLogicalSizeKey, text);
+}
+
+void setPngCaptureDensity(QImage &image, const QSize &logicalSize) {
+  if (image.isNull() || logicalSize.isEmpty() ||
+      logicalSize.width() > image.width() ||
+      logicalSize.height() > image.height())
+    return;
+  const int dpmX = static_cast<int>(std::lround(
+      kDotsPerMeterAt1x * (double(image.width()) / double(logicalSize.width()))));
+  const int dpmY = static_cast<int>(std::lround(
+      kDotsPerMeterAt1x * (double(image.height()) / double(logicalSize.height()))));
+  if (dpmX > 0 && image.dotsPerMeterX() != dpmX)
+    image.setDotsPerMeterX(dpmX);
+  if (dpmY > 0 && image.dotsPerMeterY() != dpmY)
+    image.setDotsPerMeterY(dpmY);
 }
 
 bool logicalScaleAllowed(const QSize &pixels, const QSize &logical) {

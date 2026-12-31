@@ -19,6 +19,8 @@
 #include <QtEndian>
 #include <QtMinMax>
 
+#include <cmath>
+
 namespace {
 QByteArray imageData(const QByteArray &png) {
   QByteArray data;
@@ -106,10 +108,31 @@ bool runPngSmoke(QString &error) {
     QByteArray tagged;
     QBuffer taggedBuffer(&tagged);
     taggedBuffer.open(QIODevice::WriteOnly);
-    if (!writePng(source, taggedBuffer) || !roundTrip(source, error) ||
-        pngLogicalSize(QImage::fromData(tagged, "PNG")) != logical ||
+    const bool taggedOk = writePng(source, taggedBuffer);
+    const QImage decodedTagged = QImage::fromData(tagged, "PNG");
+    if (!taggedOk || !roundTrip(source, error) ||
+        pngLogicalSize(decodedTagged) != logical ||
+        decodedTagged.dotsPerMeterX() != 3780 ||
+        decodedTagged.dotsPerMeterY() != 7560 ||
         imageData(ordinary).isEmpty() || imageData(ordinary) != imageData(tagged)) {
       error = QStringLiteral("Logical size metadata changed PNG pixels, scale, or fast compression");
+      return false;
+    }
+    setPngCaptureDensity(source, logical);
+    QByteArray dense;
+    QBuffer denseBuffer(&dense);
+    denseBuffer.open(QIODevice::WriteOnly);
+    const bool denseOk = writePng(source, denseBuffer);
+    const QImage decodedDense = QImage::fromData(dense, "PNG");
+    const int expectedDpmX = static_cast<int>(
+        std::lround((72.0 / 0.0254) * (double(size.width()) / double(logical.width()))));
+    const int expectedDpmY = static_cast<int>(
+        std::lround((72.0 / 0.0254) * (double(size.height()) / double(logical.height()))));
+    if (!denseOk || !roundTrip(source, error) ||
+        decodedDense.dotsPerMeterX() != expectedDpmX ||
+        decodedDense.dotsPerMeterY() != expectedDpmY ||
+        imageData(ordinary) != imageData(dense)) {
+      error = QStringLiteral("Capture density metadata changed PNG pixels or pHYs resolution");
       return false;
     }
     source.setColorSpace(QColorSpace(QColorSpace::DisplayP3));
@@ -238,5 +261,69 @@ bool runPngLogicalSizeBoundsSmoke(QString &error) {
                 .arg(scale.height());
     return false;
   }
-  return true;
+
+  const auto checkDensity = [&](const CaptureData &input,
+                                const QVector<Annotation> &annotations,
+                                int expected, const QString &name) {
+    const QImage rendered = renderCapture(
+        input, QRectF(QPointF(), input.previewSize), annotations,
+        BackgroundStyle::None, false, CanvasBoundaryMode::Framed);
+    QByteArray encoded;
+    QBuffer buffer(&encoded);
+    buffer.open(QIODevice::WriteOnly);
+    if (!writePng(rendered, buffer)) {
+      error = QStringLiteral("Could not encode %1").arg(name);
+      return false;
+    }
+    const QImage decoded = QImage::fromData(encoded, "PNG");
+    if (decoded.isNull() || decoded.dotsPerMeterX() != expected ||
+        decoded.dotsPerMeterY() != expected) {
+      error = QStringLiteral("%1 density was %2x%3 px/m, expected %4")
+                  .arg(name).arg(decoded.dotsPerMeterX())
+                  .arg(decoded.dotsPerMeterY()).arg(expected);
+      return false;
+    }
+    return true;
+  };
+
+  // Fresh captures use a consistent 72 DPI baseline across all display scales
+  // (2835 px/m at 1x, 5669 px/m at 2x) so identical logical regions export at
+  // the same physical print size.
+  for (const int scale : {1, 2}) {
+    CaptureData fresh;
+    fresh.previewSize = QSize(720, 480);
+    fresh.monitor.scale = scale;
+    fresh.monitor.geometry = QRect(QPoint(), fresh.previewSize);
+    fresh.monitor.pixelSize = fresh.previewSize * scale;
+    fresh.source = QImage(fresh.monitor.pixelSize, QImage::Format_ARGB32_Premultiplied);
+    fresh.source.fill(Qt::white);
+    if (!checkDensity(fresh, {}, scale == 1 ? 2835 : 5669,
+                      QStringLiteral("Fresh %1x capture").arg(scale)))
+      return false;
+  }
+
+  // Opening a 300 DPI PNG without an Omasnap logical size tag and saving it
+  // back out (both unedited and edited, including canvas-growing annotations)
+  // must preserve its original print DPI.
+  constexpr int k300Dpi = 11811; // 300 / 0.0254
+  QImage printPng(64, 48, QImage::Format_ARGB32);
+  printPng.fill(Qt::white);
+  printPng.setDotsPerMeterX(k300Dpi);
+  printPng.setDotsPerMeterY(k300Dpi);
+  CaptureData printCapture;
+  describeFileCapture(printCapture, printPng, {});
+
+  Annotation inside;
+  inside.kind = Annotation::Kind::Rectangle;
+  inside.start = QPointF(8, 8);
+  inside.end = QPointF(40, 32);
+  inside.color = Qt::red;
+  inside.size = 2.0;
+  Annotation outside = inside;
+  outside.start = QPointF(-10, -10);
+  outside.end = QPointF(74, 58);
+  outside.color = Qt::blue;
+  return checkDensity(printCapture, {}, k300Dpi, QStringLiteral("Unedited import")) &&
+         checkDensity(printCapture, {inside}, k300Dpi, QStringLiteral("Edited import")) &&
+         checkDensity(printCapture, {outside}, k300Dpi, QStringLiteral("Canvas-grown import"));
 }

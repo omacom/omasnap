@@ -42,6 +42,12 @@ namespace LayerShellQt {
 class Window;
 }
 
+[[nodiscard]] inline QSize stitchedLogicalSize(QSize pixels, qreal scale) {
+  return (QSizeF(pixels) / std::max<qreal>(1.0, scale)).toSize();
+}
+
+[[nodiscard]] QImage prepareStitchedCapture(const QImage &assembled, qreal scale);
+
 /// The overlay's input region whenever a page is exposed: the whole surface
 /// minus the chosen region, with the chrome added back so a button that
 /// overlaps the region still takes clicks. Pointer input inside the hole goes

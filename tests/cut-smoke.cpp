@@ -25,7 +25,7 @@ int redAt(const QImage &image, int x, int y) {
 
 bool runCutSmoke(QString &error) {
   // 4x4 image, rows valued 10,20,30,40.
-  const QImage source = indexedImage(
+  QImage source = indexedImage(
       {{10, 10, 10, 10}, {20, 20, 20, 20}, {30, 30, 30, 30}, {40, 40, 40, 40}});
 
   // Horizontal band removes rows [1,3): rows 20 and 30 vanish, 40 moves up.
@@ -58,8 +58,12 @@ bool runCutSmoke(QString &error) {
   // remaining 10,30,40 image (value 30) -> 10,40.
   const QVector<CutOp> cuts{{Qt::Horizontal, 1, 2, 1, 2},
                             {Qt::Horizontal, 1, 2, 1, 2}};
+  source.setDotsPerMeterX(11811);
+  source.setDotsPerMeterY(5906);
   const QImage replayed = composeCuts(source, cuts);
-  if (replayed.size() != QSize(4, 2) || redAt(replayed, 0, 0) != 10 ||
+  if (replayed.dotsPerMeterX() != source.dotsPerMeterX() ||
+      replayed.dotsPerMeterY() != source.dotsPerMeterY() ||
+      replayed.size() != QSize(4, 2) || redAt(replayed, 0, 0) != 10 ||
       redAt(replayed, 0, 1) != 40) {
     error = QStringLiteral("composeCuts replay wrong");
     return false;
