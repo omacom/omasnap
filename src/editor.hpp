@@ -52,7 +52,8 @@ class Window;
 
 /// The edit-phase key guide entries, shared by painting and by the
 /// windowed layout that reserves room for the guide.
-[[nodiscard]] QVector<QPair<QString, QString>> editorHotkeyEntries();
+[[nodiscard]] QVector<QPair<QString, QString>>
+editorHotkeyEntries(bool autosave = true);
 
 class CaptureEditor final : public QWidget {
   Q_OBJECT
@@ -444,6 +445,12 @@ public:
     for (const ToolbarButton &button : toolbarButtons())
       if (button.action == action || button.action.startsWith(action + '-'))
         return button.rect;
+    return {};
+  }
+  [[nodiscard]] QString toolbarButtonTooltipForTest(const QString &action) const {
+    for (const ToolbarButton &button : toolbarButtons())
+      if (button.action == action || button.action.startsWith(action + '-'))
+        return button.tooltip;
     return {};
   }
   [[nodiscard]] QRectF colorPaletteRectForTest() const {
@@ -850,6 +857,9 @@ private:
   /** `[background]` config: custom image path and the style a fresh capture
    *  starts with. Loaded once in the constructor. */
   BackgroundConfig backgroundConfig_;
+  /** `[output] autosave`: when false, Enter and the primary toolbar action copy
+   *  with a timed preview instead of also saving to the screenshots folder. */
+  bool outputAutosave_ = true;
   /** Loaded from `backgroundConfig_.imagePath`; null when unset or the file
    *  failed to load, in which case `BackgroundStyle::Custom` is unavailable. */
   QImage customBackdrop_;

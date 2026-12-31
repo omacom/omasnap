@@ -827,6 +827,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   startupTimingMark("palette config loaded");
   customColor_ = paletteConfig_.custom;
   backgroundConfig_ = loadBackgroundConfig(defaultConfigPath());
+  outputAutosave_ = loadOutputConfig(defaultConfigPath()).autosave;
   connect(&backdropWatcher_, &QFutureWatcher<QImage>::finished, this,
           [this] { completeBackdropLoad(); });
   connect(&highlighterProbeWatcher_,
@@ -2166,7 +2167,8 @@ int CaptureEditor::windowLegendHeight(int windowWidth) const {
   if (legendWidth_ != windowWidth) {
     legendWidth_ = windowWidth;
     legendHeight_ =
-        hotkeyLegendAnchoredSize(editorHotkeyEntries(), windowWidth - 28.0)
+        hotkeyLegendAnchoredSize(editorHotkeyEntries(outputAutosave_),
+                                 windowWidth - 28.0)
             .height();
   }
   return legendHeight_;
@@ -2759,7 +2761,9 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
   add(36, QStringLiteral("pin"), {},
       QStringLiteral("Keep on screen · Ctrl+P / P · Ctrl+C on the pin copies it"));
   add(36, QStringLiteral("copy"), {}, QStringLiteral("Copy only · Ctrl+C"));
-  add(40, QStringLiteral("both"), {}, QStringLiteral("Copy and save · Enter"));
+  add(40, QStringLiteral("both"), {},
+      outputAutosave_ ? QStringLiteral("Copy and save · Enter")
+                      : QStringLiteral("Copy · Enter"));
   add(36, QStringLiteral("save"), {}, QStringLiteral("Save only · Ctrl+S"));
   add(36, QStringLiteral("close"), {}, QStringLiteral("Close · Esc"));
 
@@ -4251,7 +4255,7 @@ void CaptureEditor::finish(OutputMode mode) {
   const QString appSlug =
       appFilenameSlug(dominantAppClass(capture_.windows, selection_));
   const auto launcher = processLauncher_;
-  const bool savedPreview = phase_ == Phase::Edit;
+  const bool fromEditor = phase_ == Phase::Edit;
   QFuture<void> pendingClipboardCopy;
   if (mode != OutputMode::Save) {
     pendingClipboardHex_.clear();
@@ -4260,7 +4264,7 @@ void CaptureEditor::finish(OutputMode mode) {
   finishWatcher_.setFuture(QtConcurrent::run([captureCopy, source, log, previous, selection,
                                               annotations, background,
                                               imageShadow, canvasBoundary,
-                                              backdrop, appSlug, mode, launcher, savedPreview,
+                                              backdrop, appSlug, mode, launcher, fromEditor,
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
@@ -4295,13 +4299,18 @@ void CaptureEditor::finish(OutputMode mode) {
           qWarning().noquote() << recoveryError;
       }
     });
-    const bool autosave = mode == OutputMode::CopyAndPreview &&
+    const bool autosave = mode == OutputMode::CopyAndPreview && !fromEditor &&
                           loadOutputConfig(defaultConfigPath()).autosave;
     if (mode == OutputMode::CopyAndPreview && !autosave) {
       pendingClipboardCopy.waitForFinished();
-      static_cast<void>(launchPinnedCapture(
+      const QString pin = launchPinnedCapture(
           image, renderedCaptureLogicalSize(captureCopy, image.size()),
-          true, PinLifetime::Timed, result.error, launcher, log.recentId));
+          true, PinLifetime::Timed, result.error, launcher, log.recentId);
+      if (!pin.isEmpty()) {
+        result.savedPreview = true;
+        if (document)
+          document->finishSavedPreview(log, {});
+      }
       return;
     }
     const QString exportPath = temporaryExportPath();
@@ -4330,7 +4339,7 @@ void CaptureEditor::finish(OutputMode mode) {
       }
       // Under --notify, the toast is the completion UI for every saved
       // capture; otherwise a fresh or edited capture keeps its timed preview.
-      const bool preview = (savedPreview || autosave) && !notifySavedCaptures();
+      const bool preview = (fromEditor || autosave) && !notifySavedCaptures();
       if (preview) {
         const QString pin = launchPinnedCapture(
             image, renderedCaptureLogicalSize(captureCopy, image.size()), false,
@@ -4346,7 +4355,7 @@ void CaptureEditor::finish(OutputMode mode) {
                                     : QStringLiteral("Screenshot saved and copied"),
                                 result.saved, log.recentId, launcher);
       }
-      if (savedPreview || autosave) {
+      if (fromEditor || autosave) {
         result.savedPreview = true;
         if (document)
           document->finishSavedPreview(log, result.saved);
@@ -4490,7 +4499,7 @@ void CaptureEditor::handleToolbar(const QString &action) {
   else if (action == QStringLiteral("copy"))
     finish(OutputMode::Copy);
   else if (action == QStringLiteral("both"))
-    finish(OutputMode::Both);
+    finish(outputAutosave_ ? OutputMode::Both : OutputMode::CopyAndPreview);
   else if (action == QStringLiteral("save"))
     finish(OutputMode::Save);
   else if (action == QStringLiteral("close"))
@@ -4753,7 +4762,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       update();
       return;
     }
-    finish(OutputMode::Both);
+    finish(outputAutosave_ ? OutputMode::Both : OutputMode::CopyAndPreview);
     return;
   } else if (event->key() == Qt::Key_D &&
              event->modifiers() == Qt::AltModifier) {
@@ -7458,7 +7467,7 @@ qreal selectionBoundsRadius(const Annotation &annotation, qreal inset) {
   return 0.0;
 }
 
-QVector<QPair<QString, QString>> editorHotkeyEntries() {
+QVector<QPair<QString, QString>> editorHotkeyEntries(bool autosave) {
   return {{QStringLiteral("V"), QStringLiteral("Select / move layer")},
           {QStringLiteral("A"), QStringLiteral("Arrow")},
           {QStringLiteral("L"), QStringLiteral("Line")},
@@ -7475,7 +7484,8 @@ QVector<QPair<QString, QString>> editorHotkeyEntries() {
           {QStringLiteral("W"), QStringLiteral("Editor to window / overlay")},
           {QStringLiteral("Ctrl+Z"), QStringLiteral("Undo")},
           {QStringLiteral("Ctrl+Shift+Z"), QStringLiteral("Redo")},
-          {QStringLiteral("Enter"), QStringLiteral("Copy + save")},
+          {QStringLiteral("Enter"),
+           autosave ? QStringLiteral("Copy + save") : QStringLiteral("Copy")},
           {QStringLiteral("Ctrl+C"), QStringLiteral("Copy only")},
           {QStringLiteral("Ctrl+S"), QStringLiteral("Save only")},
           {QStringLiteral("Ctrl+Shift+S"), QStringLiteral("Save As…")},
@@ -8085,7 +8095,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
     for (const ToolbarButton &button : buttons)
       legendAnchor = legendAnchor.isNull() ? button.rect
                                            : legendAnchor.united(button.rect);
-    drawAnchoredHotkeyLegend(painter, rect(), editorHotkeyEntries(),
+    drawAnchoredHotkeyLegend(painter, rect(),
+                             editorHotkeyEntries(outputAutosave_),
                              legendAnchor);
   }
   if (hoveredButton) {
@@ -8150,8 +8161,9 @@ bool CaptureEditor::shortcutGuideAllowed() const {
 void CaptureEditor::paintEvent(QPaintEvent *event) {
   const bool showGuide = !windowedPresentation_ && shortcutGuideAllowed();
   if (showGuide)
-    shortcutGuide_->setEntries(phase_ == Phase::Edit ? editorHotkeyEntries()
-                                                   : captureHotkeyEntries());
+    shortcutGuide_->setEntries(phase_ == Phase::Edit
+                                   ? editorHotkeyEntries(outputAutosave_)
+                                   : captureHotkeyEntries());
   shortcutGuide_->setVisible(showGuide && shortcutGuide_->expanded());
   const bool firstPaint = !firstPaintReported_;
   if (firstPaint)

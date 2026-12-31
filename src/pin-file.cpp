@@ -60,6 +60,7 @@ void PinSnapshotFile::finishSavedPreview(const OperationLog &log,
                                         const QString &savedPath) {
   OperationLog completed = log;
   completed.savedPath = savedPath;
+  completed.previewReplaced = true;
   QString error;
   if (!saveOperationLog(operationLogPath(path_), completed, error))
     qWarning("Could not replace the originating preview: %s", qPrintable(error));
@@ -85,6 +86,7 @@ std::shared_ptr<PinSnapshotFile> copyPinDocument(const QString &path, QString &e
   // This is a new working document, not a completed export. Further editing
   // must not keep pointing Reveal at the preceding saved version.
   log.savedPath.clear();
+  log.previewReplaced = false;
   const QString copy = pinnedSnapshotPath(1);
   if (copy.isEmpty() || !QFile::copy(source, copy)) {
     error = QStringLiteral("Could not retain the pinned capture for editing");

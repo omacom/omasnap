@@ -217,7 +217,9 @@ the annotator open after the capture. Press either key again to turn it off.
 The editor then controls whether the result is copied, saved, or both.
 
 Fresh captures automatically save as well as copying to the clipboard and
-showing a preview. Set `[output] autosave = false` to opt out. Preview expiry leaves the saved PNG intact. Explicit
+showing a preview. Set `[output] autosave = false` to opt out (in the editor,
+`Enter` then copies and shows a preview without saving, while `Ctrl+S` and
+`Ctrl+Shift+S` still save). Preview expiry leaves the saved PNG intact. Explicit
 `--copy` remains copy-only; annotation before output still waits for your chosen
 Copy or Save action.
 
@@ -349,8 +351,8 @@ window = floating
 backdrop = opaque
 
 [output]
-# Save fresh captures while still copying and showing the timed preview.
-# Default: true. Set false to opt out.
+# Save fresh captures and editor Enter output while still copying and showing
+# the timed preview. Default: true. Set false to opt out (Ctrl+S still saves).
 autosave = true
 # Where saved screenshots go. Default: ~/Pictures/Screenshots
 directory = ~/Pictures/Captures
@@ -485,15 +487,16 @@ region after changing the display layout.
 | `Ctrl+C` | Copy PNG only |
 | `Ctrl+S` | Save PNG only |
 | `Ctrl+Shift+S` | Save As: choose a PNG destination (`.png` is added when omitted; other formats are rejected) |
-| `Enter` | Copy and save (with a text layer selected: edit it) |
+| `Enter` | Copy and save, or copy with preview when `[output] autosave = false` (with a text layer selected: edit it) |
 | `Ctrl+P` / `P` | Keep the capture pinned on screen and close the editor |
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
 
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
-or Copy + Save closes it and shows an unpinned preview in the lower-right stack,
-replacing an originating preview or pin. The preview has the usual 7-second idle
-timeout; its folder and Copy path buttons refer to the exact PNG you saved.
+or Copy + Save (and `Enter` with `autosave = false`) closes it and shows an
+unpinned preview in the lower-right stack, replacing an originating preview or
+pin. The preview has the usual 7-second idle timeout; when saved, its folder and
+Copy path buttons refer to the exact PNG you saved.
 Cancel or a failed save keeps the editor open. Recent captures retain the editable
 layers and undo history.
 
