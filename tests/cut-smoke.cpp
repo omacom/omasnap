@@ -45,6 +45,17 @@ bool runCutSmoke(QString &error) {
     return false;
   }
 
+  // A palette image, such as a compressed PNG or a GIF, keeps its colors.
+  for (const Qt::Orientation orientation : {Qt::Horizontal, Qt::Vertical}) {
+    if (removeBand(source.convertToFormat(QImage::Format_Indexed8), orientation,
+                   1, 3)
+            .convertToFormat(QImage::Format_RGB32) !=
+        removeBand(source, orientation, 1, 3)) {
+      error = QStringLiteral("removeBand lost the colors of a palette image");
+      return false;
+    }
+  }
+
   // Out-of-range bounds clamp; empty and full-extent bands are no-ops.
   if (removeBand(source, Qt::Horizontal, -5, 1).height() != 3 ||
       removeBand(source, Qt::Horizontal, 2, 2) != source ||
