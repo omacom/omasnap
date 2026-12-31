@@ -650,7 +650,7 @@ private:
   void pinSnapshot();
   void commitOp(Operation op);
   void commitAnnotate(Annotation annotation);
-  void commitPatch(const QVector<int> &indices);
+  void commitPatch(const QVector<int> &indices, bool keepLayerOrder = false);
   void commitDelete(const QVector<int> &indices);
   void commitCrop(const QRectF &crop);
   void commitCut(CutOp cut);
