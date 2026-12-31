@@ -348,6 +348,11 @@ window = floating
 # translucent: it keeps the overlay's see-through dim.
 backdrop = opaque
 
+[preview]
+# Preview and pinned capture width in logical pixels (150-800). Default: 200.
+# Height follows the display's aspect ratio.
+width = 200
+
 [output]
 # Save fresh captures while still copying and showing the timed preview.
 # Default: true. Set false to opt out.
@@ -534,8 +539,9 @@ where the compositor placed it.
 Captures use fast lossless PNG encoding. The corner card loads a separate small
 display image; the clipboard, saved files, and editor retain every original pixel.
 
-The preview is 200 logical pixels wide with the display's aspect ratio (height
-clamped to 50–400 pixels). It fills that frame with a top-anchored cover crop;
+The preview is 200 logical pixels wide by default (configurable with `[preview] width`
+in `omasnap.conf`, clamped to 150–800 pixels) with the display's aspect ratio (height
+clamped to `width / 4`–`2 × width`, at least 50 pixels; 50–400 pixels at the default width). It fills that frame with a top-anchored cover crop;
 copy, edit and drag-out still use the complete full-resolution image. Drag the
 image background, or use `Super`+left-drag, to move a pin. Dragging over the stack
 opens an insertion gap, and releasing snaps it into that gap. The fan stays open

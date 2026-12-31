@@ -1,10 +1,13 @@
 /** @fileoverview Screenshot destination and filename pattern from the user's
  *  INI config. */
 #include "output-config.hpp"
+#include "pin-layout.hpp"
 
 #include <QDir>
+#include <QMetaType>
 #include <QSettings>
 #include <QStandardPaths>
+#include <algorithm>
 
 OutputConfig loadOutputConfig(const QString &filePath) {
   OutputConfig config;
@@ -96,6 +99,18 @@ bool loadEditorWindowBackdropOpaque(const QString &filePath) {
              .toString()
              .trimmed()
              .toLower() != QStringLiteral("translucent");
+}
+
+int loadPreviewWidth(const QString &filePath) {
+  QSettings settings(filePath, QSettings::IniFormat);
+  const QVariant raw = settings.value(QStringLiteral("preview/width"));
+  if (!raw.isValid() || raw.typeId() == QMetaType::QStringList)
+    return kDefaultPinWidth;
+  bool ok = false;
+  const int width = raw.toString().trimmed().toInt(&ok, 10);
+  if (!ok || width <= 0)
+    return kDefaultPinWidth;
+  return std::clamp(width, kMinPinWidth, kMaxPinWidth);
 }
 
 QString defaultConfigPath() {
