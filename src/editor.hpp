@@ -663,6 +663,7 @@ private:
   void redoEdit();
   void selectWindowInDirection(int key);
   friend bool runSaveAsSmoke(QString &error);
+  friend bool runScreenshotHookSmoke(QString &error);
   void cancelSaveAs();
   void restoreSaveAsFocus();
   void saveAs();

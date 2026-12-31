@@ -114,6 +114,8 @@ Runtime commands used by the application:
 - `tesseract`
 - `omarchy-notification-send` when available; saved captures include a thumbnail and
   reopen in Omasnap when clicked. Notification failure does not invalidate output.
+- `omarchy-hook` when available; invoked detached as `omarchy-hook screenshot-saved <path>`
+  whenever a screenshot PNG is saved to disk.
 
 ## Install on Omarchy
 
@@ -401,6 +403,17 @@ Install the corresponding Tesseract language data before adding a language to
 `OMASNAP_OCR_LANGS`. When unset, omasnap falls back to Omarchy's
 `OMARCHY_OCR_LANGS` (which commonly includes the user's script, e.g.
 `tha+eng`), then to `eng`.
+
+### Hooks
+
+Whenever Omasnap saves a screenshot PNG to disk, it runs
+`omarchy-hook screenshot-saved <path>` detached if `omarchy-hook` is on `PATH`.
+This covers autosaved captures, quick `--save` and `--copy --save` output,
+editor Save (`Ctrl+S`), Copy + Save (`Enter`), Save As (`Ctrl+Shift+S`), and
+saving an unsaved preview or pin via Copy path or Reveal in folder. Copy-only
+captures, failed saves, temporary working documents, and recents shelf files do
+not trigger the hook. If `omarchy-hook` is not installed, Omasnap silently skips
+it.
 
 ## Controls
 
