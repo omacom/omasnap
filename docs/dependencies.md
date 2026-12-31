@@ -45,6 +45,10 @@ alternative (vendoring an OCR engine, a clipboard protocol implementation,
 or a compositor IPC client) would be strictly more code and more risk for
 no user-visible benefit.
 
+`omalift` is the exception to "already on every Omarchy install": it is an
+optional tool that runs a segmentation model, and Omasnap is complete without
+it. Its absence changes nothing but the one gesture that would use it.
+
 | Process | Used for | Required? |
 |---|---|---|
 | `hyprctl` | Monitor/window discovery (`-j` JSON), floating pin placement, natural-scroll policy query | Yes — see [platform-scope.md](platform-scope.md) |
@@ -52,6 +56,7 @@ no user-visible benefit.
 | `xdg-open` | Opening a screenshot's containing folder in the default file browser | For Show in folder |
 | `xdg-mime` / `busctl` | Resolve the default folder application and ask it to select the screenshot with `FileManager1.ShowItems` | Optional — falls back to `xdg-open` |
 | `tesseract` | OCR text recognition | Only if OCR is used; missing tesseract fails just that action |
+| `omalift` | Lifting the subject under a held press (or a click with `--capture-subject`) out of the frozen screen | No — optional, and not on a standard install. Asked once per overlay with `omalift --check` (which also fails without its model): off the UI thread for the hold, which is not armed, and the guide shows no Hold entry, unless it says it can lift; before the overlay opens for `--capture-subject`, which exits with status 1 and omalift's reason instead |
 | `omarchy-notification-send` | Capture-finished notifications | No — falls back silently if absent (checked with `command -v` semantics via failed `QProcess::startDetached`) |
 
 These run through the small `QProcess` helpers in `src/capture.cpp` and
