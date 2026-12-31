@@ -9,7 +9,7 @@ class QWidget;
 
 /** Own only in the overlay process, after acquiring the instance lock. The
  * private socket exists while the overlay is shown, never for a normal editor
- * window. Connecting requests the same action as Escape. */
+ * window. Connecting requests the same action as Super+W. */
 class OverlayDismissal final : public QObject {
 public:
   explicit OverlayDismissal(QWidget &overlay);

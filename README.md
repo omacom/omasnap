@@ -216,6 +216,15 @@ You can also press `E` (edit) or `A` (annotate) in the capture picker to keep
 the annotator open after the capture. Press either key again to turn it off.
 The editor then controls whether the result is copied, saved, or both.
 
+To draw in place before cropping, bind `omasnap --capture-fullscreen --editor overlay`.
+The toolbar floats over the frozen screen. The image stays aligned with the
+monitor while their sizes match. Adding a background, expanding the canvas
+or cutting a strip switches back to the fitted view.
+Draw your annotations, press `K` and drag the region to keep. The cropped image
+fits below the toolbar. Undo the crop to return to the full monitor.
+Use `-` to reach pixels under the controls or reveal the outer handles,
+and `0` to reset the view.
+
 Fresh captures automatically save as well as copying to the clipboard and
 showing a preview. Set `[output] autosave = false` to opt out. Preview expiry leaves the saved PNG intact. Explicit
 `--copy` remains copy-only; annotation before output still waits for your chosen
@@ -461,6 +470,7 @@ region after changing the display layout.
 | `R` | Rectangle; hover the shape button for rectangle, ellipse, and fill controls; `Alt`+wheel rounds corners |
 | `E` | Ellipse; shares the shape submenu and filled/hollow toggle |
 | `D` | Redact; press again to toggle randomized pixelation or solid redaction |
+| `K` | Drag a rectangle over the image to keep that area. `Esc` cancels the crop. |
 | `X` | Cut out a band; drag to preview the crossed-out strip, then release to remove and collapse it. **Ctrl** (with Cut armed, or **Ctrl+X**) inserts a band instead; the cut icon becomes a split-plus |
 | `T` | Text on a cream readability pill, with Neucha as the default. Click for a one-line label, or drag a box to give it room for several lines: Enter moves to the next line while there is room and commits on the last one; `Shift+Enter` always adds a line; `Esc` commits the text and dismisses the annotator; long text wraps at the current canvas edge by default, while moving it or dragging its width handle beyond that edge expands the canvas; clicking away keeps the text; press T again to toggle the pill |
 | `Shift+T` | Cycle the next or selected text through Neucha, JetBrains Mono, and Inter Display |
@@ -487,7 +497,7 @@ region after changing the display layout.
 | `Ctrl+Shift+S` | Save As: choose a PNG destination (`.png` is added when omitted; other formats are rejected) |
 | `Enter` | Copy and save (with a text layer selected: edit it) |
 | `Ctrl+P` / `P` | Keep the capture pinned on screen and close the editor |
-| `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
+| `Esc` / `Super+W` | Dismiss the annotator and keep the originating pin with its edits and undo history. With Crop active, `Esc` cancels the crop and `Super+W` closes the editor |
 | Right-click | Return to Select; cancel active drawing |
 
 Save As opens a centered file chooser. Saving from the editor with Save, Save As,
@@ -565,7 +575,7 @@ and updates that same pin, including any text being typed. Reopening it restores
 the editable layers and undo history. `P` / `Ctrl+P` in that editor returns to
 the existing pin too.
 While the overlay is open, a compositor close aimed at a pin (including stock
-`Super+W`) dismisses the overlay as `Esc` would, leaving the pins in place.
+`Super+W`) dismisses the overlay even during a crop, leaving the pins in place.
 Automatic expiry compacts the stack without transferring keyboard focus.
 
 | Input on a pin | Action |
@@ -601,7 +611,14 @@ part of a layer.
 Creation tools return to Select after one placement without selecting the new layer. In
 Select mode, lines and straight arrows show two endpoint handles; curved and double arrows
 add an on-curve handle for bending the arc (hold `Shift` to keep that bend centered). Other
-layers show a selection boundary. The eight handles outside the image recrop
+layers show a selection boundary.
+
+To annotate before choosing a region, run `omasnap --capture-fullscreen --editor overlay`,
+add your marks, then press `K` and drag over the image. Release to crop and
+return to Select. `Ctrl+Z` restores the previous frame and annotations. The
+existing canvas boundary mode still determines how off-image layers appear.
+
+The eight handles outside the image recrop
 its corners or edges. The image stays in place while dragging a crop handle, then
 re-centers when released. After the canvas grows, those crop handles remain on the
 original source frame.

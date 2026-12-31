@@ -177,6 +177,7 @@ public:
     Rectangle,
     Ellipse,
     Redact,
+    Crop,
     Cut,
     Text,
     Ocr,
@@ -308,6 +309,8 @@ public:
   [[nodiscard]] int selectedCountForTest() const {
     return static_cast<int>(selectedAnnotations_.size());
   }
+  /// Explicit fullscreen captures can be marked up in place under the toolbar.
+  void setFullscreenOverlay();
   /** The editor runs as a normal compositor window, not the overlay. */
   void setWindowedPresentation(bool windowed) {
     windowedPresentation_ = windowed;
@@ -495,8 +498,10 @@ private:
   [[nodiscard]] QRectF customColorPanelRect() const;
   [[nodiscard]] QRectF shapeMenuRect() const;
   [[nodiscard]] QRectF textSizePanelRect() const;
+  [[nodiscard]] QRectF dragCropRect(const QPointF &position) const;
   [[nodiscard]] QVector<QRectF> cropHandleRects() const;
   [[nodiscard]] int cropHandleAt(const QPointF &point) const;
+  [[nodiscard]] bool showsFullMonitor() const;
   /// Fit-to-window rect for the selection (unaffected by the view zoom/pan).
   [[nodiscard]] QRectF baseImageRect() const;
   [[nodiscard]] QVector<QPair<QString, QString>> captureHotkeyEntries() const;
@@ -747,6 +752,7 @@ private:
   QImage pristineSource_;
   QSize pristineLogicalSize_;
   QVector<CutOp> cuts_;
+  bool fullscreenOverlay_ = false;
   bool windowedPresentation_ = false;
   ShortcutGuide *shortcutGuide_ = nullptr;
   std::function<bool(const QString &, const QStringList &)> processLauncher_;
@@ -794,6 +800,7 @@ private:
   QRectF originalSelection_;
   /// Source frame at crop press, anchoring pointer mapping and live painting.
   QRectF cropDragImageRect_;
+  bool cropDragFullMonitor_ = false;
   QRectF marqueeRect_;
   QPointF cursor_;
   bool dragging_ = false;
