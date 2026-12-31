@@ -141,6 +141,8 @@ public:
   }
   /// Saving updates this recent capture in place instead of adding another.
   void setEditingRecent(RecentSnap recent) { editingRecent_ = std::move(recent); }
+  /// An image opened from disk saves beside that file, not in Screenshots.
+  void setOpenedFilePath(const QString &path) { openedFilePath_ = path; }
 
   /**
    * Disables working-snapshot persistence. The hidden editor behind instant
@@ -993,6 +995,7 @@ private:
   quint64 saveAsRequest_ = 0;
   QPointer<QFileDialog> saveAsDialog_;
   QString saveAsDirectory_;
+  QString openedFilePath_;
   QFuture<QString> saveAsFuture_;
   QFuture<QString> dismissFuture_;
   QFutureWatcher<void> clipboardCopyWatcher_;

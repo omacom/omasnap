@@ -3494,7 +3494,7 @@ void CaptureEditor::handOffEditor(bool toWindow) {
       setStatus(error);
     }
   });
-  watcher->setFuture(QtConcurrent::run([source, log, program, toWindow, launcher, pendingSnapshot, monitor, pinDocument]() mutable {
+  watcher->setFuture(QtConcurrent::run([source, log, program, toWindow, launcher, pendingSnapshot, monitor, pinDocument, openedFilePath = openedFilePath_]() mutable {
     // A replacement process waits only briefly for the instance lock.
     // Finish existing persistence here, without blocking the GUI, before it
     // can ask this process to exit. Coalesced autosaves are suppressed above.
@@ -3514,6 +3514,8 @@ void CaptureEditor::handOffEditor(bool toWindow) {
                                    QStringLiteral("--handoff-token"), token};
       if (pinDocument)
         arguments << QStringLiteral("--pin-document") << pinDocument->path();
+      if (!openedFilePath.isEmpty())
+        arguments << QStringLiteral("--opened-file") << openedFilePath;
       const bool launched = launcher ? launcher(program, arguments)
                                     : QProcess::startDetached(program, arguments);
       if (launched) {
@@ -4264,7 +4266,8 @@ void CaptureEditor::finish(OutputMode mode) {
                                               document = pinDocument_,
                                               snapshotsSuppressed, pendingSnapshot,
                                               pendingClipboardCopy,
-                                              workingSource, workingLog](QPromise<FinishResult> &completion) mutable {
+                                              workingSource, workingLog,
+                                              openedFilePath = openedFilePath_](QPromise<FinishResult> &completion) mutable {
     FinishResult result;
     result.mode = mode;
     result.snapshotsSuppressed = snapshotsSuppressed;
@@ -4322,7 +4325,15 @@ void CaptureEditor::finish(OutputMode mode) {
       }
     }
     if (mode == OutputMode::Save || mode == OutputMode::Both || autosave) {
-      result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
+      result.saved = openedFilePath.isEmpty()
+                         ? moveSnapshotToScreenshots(exportPath, error, appSlug)
+                         : moveSnapshotBesideFile(exportPath, openedFilePath,
+                                                  error);
+      // Pictures under a read-only folder (system wallpapers) still save.
+      if (result.saved.isEmpty() && !openedFilePath.isEmpty()) {
+        error.clear();
+        result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
+      }
       if (result.saved.isEmpty()) {
         QFile::remove(exportPath);
         result.error = error;

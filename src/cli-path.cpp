@@ -136,6 +136,10 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
                                   QStringLiteral("token"));
   handoffToken.setFlags(QCommandLineOption::HiddenFromHelp);
   parser.addOption(handoffToken);
+  QCommandLineOption openedFile(QStringLiteral("opened-file"), QString(),
+                                QStringLiteral("path"));
+  openedFile.setFlags(QCommandLineOption::HiddenFromHelp);
+  parser.addOption(openedFile);
   QCommandLineOption pinDocument(QStringLiteral("pin-document"), QString(),
                                  QStringLiteral("path"));
   pinDocument.setFlags(QCommandLineOption::HiddenFromHelp);
