@@ -231,6 +231,104 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
   };
   const QImage displayBefore = preview();
   const QImage before = editor.renderCurrentOutput();
+  // A cut spans the source even if the current crop hides the mask.
+  // Expanding again must reveal the surviving tiles at their original size.
+  for (const bool rows : {false, true}) {
+    Operation hide = crop;
+    hide.crop = rows ? QRectF(168, 32, 40, 144) : QRectF(48, 136, 160, 40);
+    Operation cut;
+    cut.type = Operation::Type::Cut;
+    cut.cut = rows ? CutOp{Qt::Horizontal, 132, 174, 66, 87}
+                   : CutOp{Qt::Vertical, 154, 212, 77, 106};
+    Operation expand = crop;
+    expand.crop.setSize(rows ? QSizeF(160, 123) : QSizeF(131, 144));
+    OperationLog hidden = log;
+    hidden.ops << hide << cut << expand;
+    hidden.index = hidden.ops.size();
+    CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, hidden);
+    const QImage expected = rows ? removeBand(before, Qt::Horizontal, 68, 110)
+                                 : removeBand(before, Qt::Vertical, 58, 116);
+    const QString label = rows ? QStringLiteral("row cut through hidden mosaic")
+                               : QStringLiteral("column cut through hidden mosaic");
+    if (!checkCut(restored, expected, label, error))
+      return false;
+
+    // Reveal just the grey top of the mask after inserting a band. That
+    // sliver must not become the palette for the rest of the mosaic.
+    cut.cut.insert = true;
+    Operation reveal = crop;
+    reveal.crop.setHeight(24);
+    expand.crop.setSize(rows ? QSizeF(160, 165) : QSizeF(189, 144));
+    hidden = log;
+    hidden.ops << hide << cut << reveal << expand;
+    hidden.index = hidden.ops.size();
+    CaptureEditor inserted(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, hidden);
+    const QImage result = inserted.renderCurrentOutput();
+    const QImage retained = rows ? removeBand(result, Qt::Horizontal, 68, 110)
+                                 : removeBand(result, Qt::Vertical, 58, 116);
+    if (!sameRaster(retained, before, error)) {
+      error.prepend(rows ? QStringLiteral("hidden row insertion: ")
+                         : QStringLiteral("hidden column insertion: "));
+      return false;
+    }
+  }
+
+  // Both right edges round to pixel 312. Only the exact endpoint moves
+  // when inserting there. A fractional endpoint leaves the gap transparent.
+  for (const qreal right : {107.75, 108.0}) {
+    OperationLog edge = log;
+    edge.ops[1].annotations[0].end.setX(right);
+    CaptureEditor original(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, edge);
+    const QImage masked = original.renderCurrentOutput();
+    Operation insert;
+    insert.type = Operation::Type::Cut;
+    insert.cut = {Qt::Vertical, 312, 336, 156, 168, true};
+    edge.ops << insert;
+    edge.index = edge.ops.size();
+    CaptureEditor widened(capture, CaptureEditor::CaptureMode::File,
+                          QuickOutputMode::None, edge);
+    const QImage output = widened.renderCurrentOutput();
+    const QRgb gap = right == 108.0 ? masked.pixel(215, 50) : qRgba(0, 0, 0, 0);
+    if (output.pixel(224, 50) != gap ||
+        !sameRaster(removeBand(output, Qt::Vertical, 216, 240), masked, error)) {
+      error.prepend(QStringLiteral("insert at mask edge %1: ").arg(right));
+      return false;
+    }
+  }
+
+  // Crop away the stripes before any cut has prepared the mosaic. Replay
+  // must sample the original mask even when only grey rows remain visible.
+  const QPoint handle =
+      (editor.sourceFrameWidgetRectForTest().topLeft() - QPointF(7, 7)).toPoint();
+  const QPoint inward = screenOf(editor, 24, 57);
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, handle);
+  QTest::mouseMove(&editor, inward);
+  QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, inward);
+  const QImage cropped = before.copy(48, 114, 272, 174);
+  if (!checkCut(editor, cropped, QStringLiteral("pixelated crop"), error))
+    return false;
+  if (preview() != displayBefore.copy(24, 57, 136, 87)) {
+    error = QStringLiteral("Crop changed the scaled mosaic preview");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+  if (!checkCut(editor, before, QStringLiteral("undo pixelated crop"), error))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_Y, Qt::ControlModifier);
+  if (!checkCut(editor, cropped, QStringLiteral("redo pixelated crop"), error) ||
+      !editor.waitForSnapshot() ||
+      !loadOperationLog(editor.workingLogPath(), log, error))
+    return false;
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  if (!checkCut(reopened, cropped, QStringLiteral("reopened pixelated crop"),
+                error))
+    return false;
+  QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
+
   if (!dragCut(application, editor, screenOf(editor, 135, 34),
                screenOf(editor, 135, 55), error))
     return false;

@@ -101,8 +101,10 @@ still fully undoable because of how they're kept in the log:
   leave part of a logical pixel protected by a redaction. The preview and
   export share a mosaic derived from native pixels. Replay clips its tile
   edges along the cut axis so removing a strip cannot change the palette
-  or shuffle surviving tiles. Later crops hide tiles outside the selection
-  while the grid stays anchored to the full mask. The grid is derived from
+  or shuffle surviving tiles. Inserting a strip through a mask extends the
+  tile immediately before the seam across the gap. Both operations update
+  stored tiles even when the mask is hidden. Later crops hide tiles outside
+  the selection while the grid stays anchored to the full mask. It is derived from
   the log and stays out of the saved document.
   Fully removed layers drop out of the replayed list. Undo restores them
   from the log along with the original pixels from `pristineSource_`.
