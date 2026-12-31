@@ -219,5 +219,56 @@ bool runWaylandCleanupChecks() {
   if (state.constraintsDone)
     return false;
   sessionStopped(&state, nullptr);
-  return state.stopped && state.constraintsDone;
+  if (!state.stopped || !state.constraintsDone)
+    return false;
+
+  // wlr-screencopy frame callbacks populate size, stride, flags, and readiness.
+  CaptureState scState;
+  screencopyBuffer(&scState, nullptr, WL_SHM_FORMAT_XRGB8888, 2880, 1800,
+                   2880 * 4);
+  if (!scState.screencopyBufferDone || scState.width != 2880 ||
+      scState.height != 1800 || scState.screencopyStride != 2880 * 4 ||
+      scState.shmFormats != std::vector<uint32_t>{WL_SHM_FORMAT_XRGB8888})
+    return false;
+  screencopyFlags(&scState, nullptr, ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT);
+  screencopyReady(&scState, nullptr, 0, 1, 2);
+  if (!scState.frameDone || !scState.frameReady ||
+      scState.screencopyFlags != ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT)
+    return false;
+
+  // niri focused-output + workspaces + floating window parsing.
+  const QByteArray niriOutput = R"({
+    "name": "eDP-1",
+    "modes": [{"width": 2880, "height": 1800, "refresh_rate": 120001}],
+    "current_mode": 0,
+    "logical": {"x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2.0, "transform": "Normal"}
+  })";
+  const QByteArray niriWorkspaces = R"([
+    {"id": 1, "output": "eDP-1", "is_active": false, "is_focused": false},
+    {"id": 2, "output": "eDP-1", "is_active": true, "is_focused": true}
+  ])";
+  MonitorInfo niriMonitor;
+  QString niriError;
+  if (!parseNiriMonitor(niriOutput, niriWorkspaces, niriMonitor, niriError))
+    return false;
+  if (niriMonitor.name != QStringLiteral("eDP-1") ||
+      niriMonitor.geometry != QRect(0, 0, 1440, 900) ||
+      niriMonitor.pixelSize != QSize(2880, 1800) || niriMonitor.scale != 2.0 ||
+      niriMonitor.workspaceId != 2)
+    return false;
+
+  const QByteArray niriWindows = R"([
+    {"id": 10, "title": "Tiled", "app_id": "ghostty", "workspace_id": 2, "is_floating": false,
+     "layout": {"window_size": [700, 850], "tile_pos_in_workspace_view": null, "window_offset_in_tile": [2.0, 2.0]}},
+    {"id": 11, "title": "Floating", "app_id": "omasnap", "workspace_id": 2, "is_floating": true,
+     "layout": {"window_size": [300, 200], "tile_pos_in_workspace_view": [100.0, 50.0], "window_offset_in_tile": [2.0, 3.0]}},
+    {"id": 12, "title": "OtherWS", "app_id": "omasnap", "workspace_id": 1, "is_floating": true,
+     "layout": {"window_size": [300, 200], "tile_pos_in_workspace_view": [10.0, 10.0], "window_offset_in_tile": [0.0, 0.0]}}
+  ])";
+  const QVector<WindowTarget> targets =
+      parseNiriWindows(niriWindows, niriMonitor);
+  return targets.size() == 1 &&
+         targets.front().stableId == QStringLiteral("11") &&
+         targets.front().rect == QRect(102, 53, 300, 200) &&
+         targets.front().appClass == QStringLiteral("omasnap");
 }

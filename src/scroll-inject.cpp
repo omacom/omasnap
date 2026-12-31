@@ -60,7 +60,8 @@ bool sleepUnlessStopped(int ms, const std::atomic<bool> &stop) {
 /// mouse, so uinput injection must pre-compensate, and is only safe when the
 /// policy is actually known.
 std::optional<bool> hyprlandNaturalScroll() {
-  if (qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE").isEmpty())
+  if (!qEnvironmentVariable("NIRI_SOCKET").isEmpty() ||
+      qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE").isEmpty())
     return std::nullopt;
   QProcess process;
   process.start(QStringLiteral("hyprctl"),

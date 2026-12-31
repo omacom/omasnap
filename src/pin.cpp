@@ -182,7 +182,17 @@ bool hyprDispatch(const QString &expression) {
   return ok && output.trimmed() == QStringLiteral("ok");
 }
 
+bool niriAction(const QStringList &arguments) {
+  QStringList command{QStringLiteral("msg"), QStringLiteral("action")};
+  command.append(arguments);
+  bool ok = false;
+  runForOutput(QStringLiteral("niri"), command, &ok);
+  return ok;
+}
+
 bool preservePinFrame(const QString &address) {
+  if (isNiriSession())
+    return true;
   // A theme reload discards runtime window rules. Per-window properties
   // survive it, so the compositor cannot add a second frame around our card.
   QStringList commands;
@@ -214,6 +224,38 @@ struct CompositorMonitor {
 };
 
 QJsonArray compositorMonitors() {
+  if (isNiriSession()) {
+    const QJsonObject outputs = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("niri"),
+                     {QStringLiteral("msg"), QStringLiteral("-j"),
+                      QStringLiteral("outputs")}).toUtf8()).object();
+    const QString focusedName = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("niri"),
+                     {QStringLiteral("msg"), QStringLiteral("-j"),
+                      QStringLiteral("focused-output")}).toUtf8()).object()
+        .value(QStringLiteral("name")).toString();
+    QJsonArray normalized;
+    for (auto it = outputs.constBegin(); it != outputs.constEnd(); ++it) {
+      const QJsonObject output = it.value().toObject();
+      const QJsonObject logical = output.value(QStringLiteral("logical")).toObject();
+      const int width = logical.value(QStringLiteral("width")).toInt();
+      const int height = logical.value(QStringLiteral("height")).toInt();
+      if (width <= 0 || height <= 0)
+        continue;
+      normalized.push_back(QJsonObject{
+          {QStringLiteral("name"), it.key()},
+          {QStringLiteral("x"), logical.value(QStringLiteral("x")).toInt()},
+          {QStringLiteral("y"), logical.value(QStringLiteral("y")).toInt()},
+          {QStringLiteral("width"), width},
+          {QStringLiteral("height"), height},
+          {QStringLiteral("scale"), 1.0},
+          {QStringLiteral("transform"), 0},
+          {QStringLiteral("reserved"), QJsonArray{0, 0, 0, 0}},
+          {QStringLiteral("focused"), it.key() == focusedName},
+      });
+    }
+    return normalized;
+  }
   return QJsonDocument::fromJson(
       runForOutput(QStringLiteral("hyprctl"),
                    {QStringLiteral("-j"), QStringLiteral("monitors")}).toUtf8()).array();
@@ -234,6 +276,47 @@ CompositorMonitor compositorMonitor(const QJsonArray &monitors,
   return focused;
 }
 
+bool compositorFloatPin(const QString &address) {
+  if (isNiriSession())
+    return niriAction({QStringLiteral("move-window-to-floating"),
+                       QStringLiteral("--id"), address});
+  return hyprDispatch(pinFloatDispatch(address));
+}
+
+bool compositorPinWindow(const QString &address) {
+  if (isNiriSession())
+    return true;
+  return hyprDispatch(pinPinDispatch(address));
+}
+
+bool compositorMovePin(const QString &address, const QRect &rect) {
+  if (isNiriSession()) {
+    const CompositorMonitor screen =
+        compositorMonitor(compositorMonitors(), rect.center(), true);
+    const QPoint origin = screen.geometry.isEmpty() ? QPoint() : screen.geometry.topLeft();
+    const int localX = std::max(0, rect.x() - origin.x());
+    const int localY = std::max(0, rect.y() - origin.y());
+    return niriAction({QStringLiteral("move-floating-window"),
+                       QStringLiteral("--id"), address,
+                       QStringLiteral("-x"), QString::number(localX),
+                       QStringLiteral("-y"), QString::number(localY)});
+  }
+  return hyprDispatch(pinMoveDispatch(address, rect.x(), rect.y()));
+}
+
+bool compositorRaisePin(const QString &address) {
+  if (isNiriSession())
+    return true;
+  return hyprDispatch(pinRaiseDispatch(address));
+}
+
+bool compositorFocusPin(const QString &address) {
+  if (isNiriSession())
+    return niriAction({QStringLiteral("focus-window"),
+                       QStringLiteral("--id"), address});
+  return hyprDispatch(pinFocusDispatch(address));
+}
+
 struct CompositorPin {
   QString title;
   QString address;
@@ -245,6 +328,62 @@ struct CompositorPin {
 
 QVector<CompositorPin> compositorPinRects() {
   QVector<CompositorPin> pins;
+  if (isNiriSession()) {
+    const QJsonObject outputs = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("niri"),
+                     {QStringLiteral("msg"), QStringLiteral("-j"),
+                      QStringLiteral("outputs")}).toUtf8()).object();
+    const QJsonArray workspaces = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("niri"),
+                     {QStringLiteral("msg"), QStringLiteral("-j"),
+                      QStringLiteral("workspaces")}).toUtf8()).array();
+    const QJsonArray windows = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("niri"),
+                     {QStringLiteral("msg"), QStringLiteral("-j"),
+                      QStringLiteral("windows")}).toUtf8()).array();
+    QHash<int, QPoint> workspaceOrigins;
+    for (const QJsonValue &wsValue : workspaces) {
+      const QJsonObject ws = wsValue.toObject();
+      const QString outputName = ws.value(QStringLiteral("output")).toString();
+      const QJsonObject logical =
+          outputs.value(outputName).toObject().value(QStringLiteral("logical")).toObject();
+      workspaceOrigins.insert(
+          ws.value(QStringLiteral("id")).toInt(),
+          QPoint(logical.value(QStringLiteral("x")).toInt(),
+                 logical.value(QStringLiteral("y")).toInt()));
+    }
+    for (const QJsonValue &value : windows) {
+      const QJsonObject win = value.toObject();
+      const QString title = win.value(QStringLiteral("title")).toString();
+      if (win.value(QStringLiteral("app_id")).toString() != QStringLiteral("omasnap") ||
+          !title.startsWith(kPinTitlePrefix + QLatin1Char(' ')))
+        continue;
+      const qint64 id = win.value(QStringLiteral("id")).toInteger(-1);
+      if (id < 0)
+        continue;
+      const QJsonObject layout = win.value(QStringLiteral("layout")).toObject();
+      const QJsonArray winSize = layout.value(QStringLiteral("window_size")).toArray();
+      if (winSize.size() != 2)
+        continue;
+      const QPoint origin =
+          workspaceOrigins.value(win.value(QStringLiteral("workspace_id")).toInt());
+      const QJsonArray tilePos =
+          layout.value(QStringLiteral("tile_pos_in_workspace_view")).toArray();
+      const QJsonArray offset =
+          layout.value(QStringLiteral("window_offset_in_tile")).toArray();
+      const double offX = offset.size() == 2 ? offset.at(0).toDouble() : 0.0;
+      const double offY = offset.size() == 2 ? offset.at(1).toDouble() : 0.0;
+      const int x = tilePos.size() == 2 ? origin.x() + qRound(tilePos.at(0).toDouble() + offX)
+                                        : origin.x();
+      const int y = tilePos.size() == 2 ? origin.y() + qRound(tilePos.at(1).toDouble() + offY)
+                                        : origin.y();
+      pins.push_back({title, QString::number(id),
+                      QRect(x, y, winSize.at(0).toInt(), winSize.at(1).toInt()),
+                      win.value(QStringLiteral("is_floating")).toBool(),
+                      true});
+    }
+    return pins;
+  }
   const QJsonArray clients = QJsonDocument::fromJson(
       runForOutput(QStringLiteral("hyprctl"),
                    {QStringLiteral("-j"), QStringLiteral("clients")}).toUtf8()).array();
@@ -384,7 +523,7 @@ public:
                                       {QStringLiteral("time"), QDateTime::currentMSecsSinceEpoch()}});
     if (!save())
       return false;
-    if (hyprDispatch(pinMoveDispatch(pin->address, rect.x(), rect.y()))) {
+    if (compositorMovePin(pin->address, rect)) {
       pin->rect = rect;
       return true;
     }
@@ -464,7 +603,7 @@ public:
         const auto pin = std::find_if(pins.cbegin(), pins.cend(), [&](const CompositorPin &p) {
           return p.title == card->first;
         });
-        if (pin != pins.cend() && !hyprDispatch(pinRaiseDispatch(pin->address)))
+        if (pin != pins.cend() && !compositorRaisePin(pin->address))
           return false;
       }
     }
@@ -482,7 +621,7 @@ public:
         next = &pin;
     }
     if (next)
-      hyprDispatch(pinFocusDispatch(next->address));
+      compositorFocusPin(next->address);
   }
   QVector<CompositorPin> pins;
 private:
@@ -528,7 +667,7 @@ struct StackSnapshot {
 // Exactly one hovered pin owns the short-lived fan watch. Ownership moves
 // with the pointer; crossing the gaps keeps the fan open. No idle polling.
 StackSnapshot watchPinStack(const QString &title, const QRect &screen,
-                            bool opening, bool mayClose) {
+                            bool opening, bool mayClose, bool ownerHovered) {
   PinPlacement placement;
   if (!placement.ready())
     return {screen, {}, true};
@@ -553,17 +692,22 @@ StackSnapshot watchPinStack(const QString &title, const QRect &screen,
     return {};
   }
 
-  const QJsonObject cursor = QJsonDocument::fromJson(
-      runForOutput(QStringLiteral("hyprctl"),
-                   {QStringLiteral("-j"), QStringLiteral("cursorpos")}).toUtf8()).object();
-  if (!cursor.contains(QStringLiteral("x")) || !cursor.contains(QStringLiteral("y")))
-    return {screen, placement.pins, true};
-  QVector<QRect> cards;
-  for (const auto &card : placement.column(screen))
-    cards.push_back(card.second.translated(screen.topLeft()));
-  const QPoint pointer(cursor.value(QStringLiteral("x")).toInt(),
-                        cursor.value(QStringLiteral("y")).toInt());
-  const bool outside = !pinStackHotZone(cards, screen).contains(pointer);
+  bool outside = false;
+  if (isNiriSession()) {
+    outside = !ownerHovered;
+  } else {
+    const QJsonObject cursor = QJsonDocument::fromJson(
+        runForOutput(QStringLiteral("hyprctl"),
+                     {QStringLiteral("-j"), QStringLiteral("cursorpos")}).toUtf8()).object();
+    if (!cursor.contains(QStringLiteral("x")) || !cursor.contains(QStringLiteral("y")))
+      return {screen, placement.pins, true};
+    QVector<QRect> cards;
+    for (const auto &card : placement.column(screen))
+      cards.push_back(card.second.translated(screen.topLeft()));
+    const QPoint pointer(cursor.value(QStringLiteral("x")).toInt(),
+                          cursor.value(QStringLiteral("y")).toInt());
+    outside = !pinStackHotZone(cards, screen).contains(pointer);
+  }
   if (outside && mayClose) {
     if (placement.arrange(screen, false)) {
       placement.setHover({});
@@ -730,8 +874,9 @@ public:
                           stackOutside_.elapsed() >= kStackCloseMs;
     stackGeneration_ = snapGeneration_;
     stackWatcher_.setFuture(QtConcurrent::run(&pinPool(),
-        [title = windowTitle(), screen = dragScreen_, opening, mayClose] {
-      return watchPinStack(title, screen, opening, mayClose);
+        [title = windowTitle(), screen = dragScreen_, opening, mayClose,
+         hovered = hovered_] {
+      return watchPinStack(title, screen, opening, mayClose, hovered);
     }));
   }
 
@@ -1790,9 +1935,9 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
                               [&](const CompositorPin &pin) { return pin.title == title; });
       if (own == placement.pins.end())
         return {};
-      if (!own->floating && !hyprDispatch(pinFloatDispatch(own->address)))
+      if (!own->floating && !compositorFloatPin(own->address))
         return {};
-      if (!own->pinned && !hyprDispatch(pinPinDispatch(own->address)))
+      if (!own->pinned && !compositorPinWindow(own->address))
         return {};
       if (!preservePinFrame(own->address))
         return {};
@@ -1833,6 +1978,8 @@ int runPinnedCapture(const QString &path, PinLifetime lifetime) {
   // focus from the app the user is returning to. Hovering subsequently
   // follows normal mouse focus so pin shortcuts target the hovered capture.
   const auto applyRules = [] {
+    if (isNiriSession())
+      return true;
     bool ok = false;
     const QString output = runForOutput(
         QStringLiteral("hyprctl"),

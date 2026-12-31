@@ -177,6 +177,11 @@ enum class AnnotationLayer { Redaction, Default };
 /** Bundled annotation font at Omasnap's logical text size. */
 [[nodiscard]] QFont annotationTextFont(qreal size,
                                        TextFont textFont = TextFont::Neucha);
+/** Whether Omasnap is running under a niri compositor session. */
+[[nodiscard]] inline bool isNiriSession() {
+  return !qEnvironmentVariable("NIRI_SOCKET").isEmpty();
+}
+
 /**
  * Discovers the focused monitor (name, geometry, scale). Fast: only one
  * `hyprctl monitors` call. Safe to call on the main thread to position the
@@ -185,6 +190,11 @@ enum class AnnotationLayer { Redaction, Default };
  */
 [[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
                                        int timeoutMs = 10000);
+[[nodiscard]] bool parseNiriMonitor(const QByteArray &outputJson,
+                                    const QByteArray &workspacesJson,
+                                    MonitorInfo &monitor, QString &error);
+[[nodiscard]] QVector<WindowTarget> parseNiriWindows(const QByteArray &json,
+                                                     const MonitorInfo &monitor);
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
  * list when `includeWindows` is set. Window discovery runs alongside the screen
