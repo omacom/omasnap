@@ -490,12 +490,15 @@ region after changing the display layout.
 | `Esc` / `Super+W` | Dismiss the annotator; keep an originating pin in place with its edits and undo history |
 | Right-click | Return to Select; cancel active drawing |
 
-Save As opens a centered file chooser. Saving from the editor with Save, Save As,
-or Copy + Save closes it and shows an unpinned preview in the lower-right stack,
-replacing an originating preview or pin. The preview has the usual 7-second idle
-timeout; its folder and Copy path buttons refer to the exact PNG you saved.
-Cancel or a failed save keeps the editor open. Recent captures retain the editable
-layers and undo history.
+Save As opens a centered file chooser and remembers the last folder you saved to
+across captures, falling back to the configured screenshots directory if that
+folder is no longer available. Regular Save, Copy + Save, quick `--save`, and
+autosave continue to use the configured screenshots directory. Saving from the
+editor with Save, Save As, or Copy + Save closes it and shows an unpinned preview
+in the lower-right stack, replacing an originating preview or pin. The preview has
+the usual 7-second idle timeout; its folder and Copy path buttons refer to the
+exact PNG you saved. Cancel or a failed save keeps the editor open. Recent captures
+retain the editable layers and undo history.
 
 ### Capture previews and pins
 
