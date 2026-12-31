@@ -220,12 +220,23 @@ void drawStatusPill(QPainter &painter, const QRect &bounds,
 
   const QFont font = chromeFont(13);
   painter.setFont(font);
-  const int width = painter.fontMetrics().horizontalAdvance(text) + 28;
-  const QRectF pill((bounds.width() - width) / 2.0, bounds.height() - 42.0,
-                    width, 30);
+  int width = painter.fontMetrics().horizontalAdvance(text) + 28;
+  int height = 30;
+  int flags = Qt::AlignCenter;
+  if (width > bounds.width() - 16) {
+    // Too long for a narrow screen: wrap it, growing upward.
+    width = std::max(29, bounds.width() - 16);
+    flags |= Qt::TextWordWrap;
+    height = 12 + painter.fontMetrics()
+                      .boundingRect(QRect(0, 0, width - 28, 1000), flags, text)
+                      .height();
+  }
+  const QRectF pill((bounds.width() - width) / 2.0,
+                    bounds.height() - 12.0 - height, width, height);
   painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
   painter.setBrush(chromeTheme().surface);
   painter.drawRoundedRect(pill, 10, 10);
   painter.setPen(chromeTheme().foreground);
-  painter.drawText(pill, Qt::AlignCenter, text);
+  painter.drawText(pill.adjusted(14, 0, -14, 0), flags | Qt::TextDontClip,
+                   text);
 }

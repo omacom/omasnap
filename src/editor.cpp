@@ -163,6 +163,11 @@ namespace {
 constexpr std::array<qreal, 3> kTextSizes{2.0, 5.0, 9.0};
 constexpr std::array<const char *, 3> kTextSizeNames{"S", "M", "L"};
 constexpr qreal kToolbarWidth = 840;
+/// Below this editor width one row's buttons get too small to hit, so the
+/// toolbar takes two rows, kStackedToolbarWidth wide at full size.
+constexpr qreal kStackToolbarBelow = 540;
+constexpr qreal kStackedToolbarWidth = 435;
+constexpr qreal kToolbarButtonGap = 2.5;
 // Toolbar row to the top of the image below it.
 constexpr qreal kToolbarImageGap = 18.0;
 // Preserve the editor's established top inset without capture-mode chrome.
@@ -301,11 +306,25 @@ constexpr qreal kRecentCardHeight = 84.0;
 constexpr qreal kRecentCardGap = 10.0;
 constexpr qreal kRecentEdgeMargin = 18.0;
 
+bool toolbarStacked(qreal availableWidth) {
+  return availableWidth < kStackToolbarBelow;
+}
+
+qreal toolbarWidth(qreal availableWidth) {
+  return toolbarStacked(availableWidth) ? kStackedToolbarWidth : kToolbarWidth;
+}
+
 qreal toolbarScale(qreal availableWidth) {
   constexpr qreal sideMargins = 16.0;
   return std::min<qreal>(
-      1.0,
-      std::max<qreal>(0.1, (availableWidth - sideMargins) / kToolbarWidth));
+      1.0, std::max<qreal>(0.1, (availableWidth - sideMargins) /
+                                    toolbarWidth(availableWidth)));
+}
+
+qreal toolbarHeight(qreal availableWidth) {
+  const qreal height =
+      toolbarStacked(availableWidth) ? 2 * 36.0 + kToolbarButtonGap : 36.0;
+  return height * toolbarScale(availableWidth);
 }
 // A spotlight at 1x is not a failed zoom, it is a plain highlight: the dimming
 // still isolates the region. Name that state so it reads as somewhere to stop
@@ -668,8 +687,18 @@ void drawInstantTooltip(QPainter &painter, const QRect &bounds,
   if (text.isEmpty())
     return;
   painter.setFont(chromeFont(12));
-  const qreal width = painter.fontMetrics().horizontalAdvance(text) + 20;
-  const qreal height = 28;
+  qreal width = painter.fontMetrics().horizontalAdvance(text) + 20;
+  qreal height = 28;
+  int flags = Qt::AlignCenter;
+  if (width > bounds.width() - 16) {
+    // Too long for a narrow window: wrap it.
+    width = std::max(21, bounds.width() - 16);
+    flags |= Qt::TextWordWrap;
+    height = 10 + painter.fontMetrics()
+                      .boundingRect(QRect(0, 0, qRound(width) - 20, 1000),
+                                    flags, text)
+                      .height();
+  }
   qreal x = std::clamp(anchor.center().x() - width / 2.0, 8.0,
                        std::max(8.0, bounds.width() - width - 8.0));
   qreal y = anchor.top() - height - 7;
@@ -680,7 +709,8 @@ void drawInstantTooltip(QPainter &painter, const QRect &bounds,
   painter.setBrush(chromeTheme().tooltipBackground);
   painter.drawRoundedRect(pill, 7, 7);
   painter.setPen(chromeTheme().tooltipText);
-  painter.drawText(pill, Qt::AlignCenter, text);
+  painter.drawText(pill.adjusted(10, 0, -10, 0), flags | Qt::TextDontClip,
+                   text);
 }
 
 /**
@@ -2045,7 +2075,23 @@ QRectF CaptureEditor::colorPaletteRect() const {
       8.0 + (static_cast<qreal>(paletteConfig_.palette.size()) + 2.0) * 28.0;
   const qreal x = std::clamp(anchor.center().x() - paletteWidth / 2.0, 8.0,
                              std::max(8.0, width() - paletteWidth - 8.0));
-  return {x, anchor.bottom() + 4, paletteWidth, 36};
+  // Under both rows of a stacked toolbar, not over the second.
+  return {x, toolbarTop() + toolbarHeight(width()) + 4, paletteWidth, 36};
+}
+
+QRectF CaptureEditor::toolbarTooltipAnchor(const QRectF &button) const {
+  if (!toolbarStacked(width()))
+    return button;
+  qreal bottom = toolbarTop() + toolbarHeight(width());
+  if (colorPaletteOpen_)
+    bottom = std::max(bottom, colorPaletteRect().bottom());
+  if (customColorPickerOpen_)
+    bottom = std::max(bottom, customColorPanelRect().bottom());
+  if (shapeMenuOpen_)
+    bottom = std::max(bottom, shapeMenuRect().bottom());
+  if (textSizeMenuOpen_)
+    bottom = std::max(bottom, textSizePanelRect().bottom());
+  return {button.left(), toolbarTop(), button.width(), bottom - toolbarTop()};
 }
 
 QRectF CaptureEditor::customColorPanelRect() const {
@@ -2062,7 +2108,7 @@ QRectF CaptureEditor::shapeMenuRect() const {
   QRectF anchor = toolbarButtonRect(QStringLiteral("tool-rectangle"));
   if (anchor.isEmpty())
     anchor = toolbarButtonRect(QStringLiteral("tool-ellipse"));
-  return {anchor.center().x() - 58, anchor.bottom() + 4, 116, 36};
+  return {std::max(8.0, anchor.center().x() - 58), anchor.bottom() + 4, 116, 36};
 }
 
 QRectF CaptureEditor::textSizePanelRect() const {
@@ -2185,8 +2231,7 @@ qreal CaptureEditor::imageTopMargin() const {
   // any window size, small ones included. Rounded to a whole pixel: a
   // fractional margin puts the image at a fractional offset even at scale 1,
   // which is needless sub-pixel blur for no visual benefit.
-  return std::round(toolbarTop() + 36.0 * toolbarScale(width()) +
-                    kToolbarImageGap);
+  return std::round(toolbarTop() + toolbarHeight(width()) + kToolbarImageGap);
 }
 
 qreal CaptureEditor::chromeAnchorTop() const {
@@ -2199,7 +2244,7 @@ qreal CaptureEditor::chromeAnchorTop() const {
 qreal CaptureEditor::contentBandTop() const {
   if (!windowedPresentation_)
     return 60;
-  return toolbarTop() + 36;
+  return toolbarTop() + std::max<qreal>(36, toolbarHeight(width()));
 }
 
 QRectF CaptureEditor::baseImageRect() const {
@@ -2664,16 +2709,17 @@ int CaptureEditor::windowInDirection(int current, int key) const {
 }
 
 QVector<CaptureEditor::ToolbarButton>
-CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
+CaptureEditor::toolbarButtons(QVector<QPointF> *groupDividers,
                               bool includeSubmenus) const {
   QVector<ToolbarButton> buttons;
   const qreal scale = toolbarScale(width());
   const qreal height = 36 * scale;
-  const qreal gap = 2.5 * scale;
+  const qreal gap = kToolbarButtonGap * scale;
   const qreal groupGap = kToolbarGroupGap * scale;
-  const qreal total = kToolbarWidth * scale;
-  qreal x = (width() - total) / 2.0;
-  const qreal y = toolbarTop();
+  const qreal total = toolbarWidth(width()) * scale;
+  const qreal left = (width() - total) / 2.0;
+  qreal x = left;
+  qreal y = toolbarTop();
   auto add = [&](qreal buttonWidth, QString action, QString label,
                  QString tooltip, QColor color = {}) {
     const qreal scaledWidth = buttonWidth * scale;
@@ -2685,7 +2731,7 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
   /// the caller wants dividers drawn, records the gap's midpoint.
   auto endGroup = [&]() {
     if (groupDividers)
-      groupDividers->push_back(x - gap + groupGap / 2.0);
+      groupDividers->push_back({x - gap + groupGap / 2.0, y});
     x += groupGap;
   };
 
@@ -2723,6 +2769,10 @@ CaptureEditor::toolbarButtons(QVector<qreal> *groupDividers,
   add(36, QStringLiteral("tool-marker"), {},
       QStringLiteral("Number marker · C · Size %1 · Wheel")
           .arg(qRound(annotationSize_)));
+  if (toolbarStacked(width())) {
+    x = left;
+    y += height + gap;
+  }
   const QString fillHint = fillShapes_ ? QStringLiteral("filled") : QString();
   const bool ellipseSelected = tool_ == Tool::Ellipse;
   add(36, ellipseSelected ? QStringLiteral("tool-ellipse")
@@ -5220,8 +5270,9 @@ QRegion CaptureEditor::pointerMotionRegion(const QPointF &point,
 
   for (const ToolbarButton &button : toolbarButtons()) {
     if (button.rect.contains(point)) {
-      // Includes the hover button and its longest tooltip above/below it.
-      add(button.rect.adjusted(-260, -45, 260, 75));
+      // A wrapped tool hint can span both edges even when hovering an end button.
+      const qreal reach = toolbarStacked(width()) ? width() : 260;
+      add(toolbarTooltipAnchor(button.rect).adjusted(-reach, -75, reach, 75));
       break;
     }
   }
@@ -7979,16 +8030,15 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   const QString currentTool = toolAction(tool_);
   const QFont buttonFont = chromeFont(11, true);
   painter.setFont(buttonFont);
-  QVector<qreal> toolbarDividers;
+  QVector<QPointF> toolbarDividers;
   const QVector<ToolbarButton> buttons = toolbarButtons(&toolbarDividers);
   if (!toolbarDividers.isEmpty()) {
     const qreal scale = toolbarScale(width());
     const qreal barHeight = 36 * scale;
-    const qreal barY = toolbarTop();
     painter.setPen(QPen(chromeAlpha(chromeTheme().foreground, 30), 1));
-    for (const qreal dividerX : std::as_const(toolbarDividers))
-      painter.drawLine(QPointF(dividerX, barY + 6),
-                       QPointF(dividerX, barY + barHeight - 6));
+    for (const QPointF &divider : std::as_const(toolbarDividers))
+      painter.drawLine(divider + QPointF(0, 6),
+                       divider + QPointF(0, barHeight - 6));
   }
   const ToolbarButton *hoveredButton = nullptr;
   for (const ToolbarButton &button : buttons) {
@@ -8089,7 +8139,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                              legendAnchor);
   }
   if (hoveredButton) {
-    drawInstantTooltip(painter, rect(), hoveredButton->rect,
+    drawInstantTooltip(painter, rect(), toolbarTooltipAnchor(hoveredButton->rect),
                        hoveredButton->tooltip);
   } else if (tool_ == Tool::Arrow || tool_ == Tool::Line ||
              tool_ == Tool::Freehand || tool_ == Tool::Highlighter ||
@@ -8135,7 +8185,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
           tooltip = QStringLiteral("Size %1 · Scroll wheel")
                         .arg(qRound(annotationSize_));
         }
-        drawInstantTooltip(painter, rect(), button.rect, tooltip);
+        drawInstantTooltip(painter, rect(), toolbarTooltipAnchor(button.rect),
+                           tooltip);
         break;
       }
     }

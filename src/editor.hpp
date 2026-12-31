@@ -554,12 +554,15 @@ private:
   [[nodiscard]] int windowInDirection(int current, int key) const;
   /// Toolbar buttons laid out left to right in their logical groups
   /// (history, style, tools, actions). When `groupDividers` is non-null, the
-  /// midpoint x of each gap between groups is appended to it, in widget
+  /// midpoint x and row top of each gap between groups is appended, in widget
   /// space, for the divider lines drawn between clusters.
   [[nodiscard]] QVector<ToolbarButton>
-  toolbarButtons(QVector<qreal> *groupDividers = nullptr,
+  toolbarButtons(QVector<QPointF> *groupDividers = nullptr,
                  bool includeSubmenus = true) const;
   [[nodiscard]] QRectF toolbarButtonRect(const QString &action) const;
+  /// What a button's tooltip goes next to: the button, or when the rows are
+  /// stacked, both rows and any open menu, so the tooltip covers none of them.
+  [[nodiscard]] QRectF toolbarTooltipAnchor(const QRectF &button) const;
   [[nodiscard]] QColor annotationColor() const;
   [[nodiscard]] QLineF creationSpan(const QPointF &rawEnd) const;
   [[nodiscard]] QPointF
