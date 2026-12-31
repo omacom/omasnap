@@ -229,3 +229,30 @@ void drawStatusPill(QPainter &painter, const QRect &bounds,
   painter.setPen(chromeTheme().foreground);
   painter.drawText(pill, Qt::AlignCenter, text);
 }
+
+void drawMeasureBadge(QPainter &painter, const QRect &bounds,
+                      const QPointF &cursor, const QString &text) {
+  if (text.isEmpty())
+    return;
+  painter.setFont(chromeMonoFont(12, true));
+  const qreal width = painter.fontMetrics().horizontalAdvance(text) + 16;
+  constexpr qreal height = 22;
+  constexpr qreal gap = 15;
+  constexpr qreal margin = 6;
+  qreal x = cursor.x() + gap;
+  if (x + width > bounds.width() - margin)
+    x = cursor.x() - gap - width;
+  qreal y = cursor.y() + gap;
+  if (y + height > bounds.height() - margin)
+    y = cursor.y() - gap - height;
+  const QRectF pill(
+      std::clamp(x, margin, std::max(margin, bounds.width() - width - margin)),
+      std::clamp(y, margin,
+                 std::max(margin, bounds.height() - height - margin)),
+      width, height);
+  painter.setPen(QPen(chromeTheme().panelBorder.brush(pill), 1));
+  painter.setBrush(chromeTheme().surface);
+  painter.drawRoundedRect(pill, 6, 6);
+  painter.setPen(chromeTheme().foreground);
+  painter.drawText(pill, Qt::AlignCenter, text);
+}

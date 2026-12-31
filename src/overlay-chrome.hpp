@@ -62,3 +62,9 @@ void drawAnchoredHotkeyLegend(QPainter &painter, const QRect &bounds,
 /// The instruction line along the bottom.
 void drawStatusPill(QPainter &painter, const QRect &bounds,
                     const QString &text);
+
+/// Draws the measurement readout below-right of `cursor`, flipping to the
+/// opposite side instead of clipping at an overlay edge. Shared by the
+/// selection overlay and sibling monitor veils during cross-monitor drags.
+void drawMeasureBadge(QPainter &painter, const QRect &bounds,
+                      const QPointF &cursor, const QString &text);
