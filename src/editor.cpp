@@ -236,39 +236,39 @@ QString storedCaptureRegionPath() {
 }
 
 QString formatStoredRegion(const QString &monitor, const QSize &surface,
-                           const QRect &region) {
+                           const QRectF &region) {
   return QStringLiteral("%1 %2 %3 %4 %5 %6 %7")
       .arg(monitor.isEmpty() ? QStringLiteral("?") : monitor)
       .arg(surface.width())
       .arg(surface.height())
-      .arg(region.x())
-      .arg(region.y())
-      .arg(region.width())
-      .arg(region.height());
+      .arg(region.x(), 0, 'g', 17)
+      .arg(region.y(), 0, 'g', 17)
+      .arg(region.width(), 0, 'g', 17)
+      .arg(region.height(), 0, 'g', 17);
 }
 
 /// The region in `line`, or a null rect when it was written for a different
 /// monitor or surface size, does not fit, or is not what we wrote. Anything
 /// unreadable is simply not offered; there is nothing to migrate.
-QRect parseStoredRegion(const QString &line, const QString &monitor,
-                        const QSize &surface) {
+QRectF parseStoredRegion(const QString &line, const QString &monitor,
+                         const QSize &surface) {
   const QStringList fields = line.trimmed().split(QLatin1Char(' '));
   if (fields.size() != 7)
     return {};
   if (fields.at(0) != (monitor.isEmpty() ? QStringLiteral("?") : monitor))
     return {};
   bool ok = true;
-  int values[6] = {};
+  qreal values[6] = {};
   for (int index = 0; index < 6; ++index) {
     bool field = false;
-    values[index] = fields.at(index + 1).toInt(&field);
-    ok = ok && field;
+    values[index] = fields.at(index + 1).toDouble(&field);
+    ok = ok && field && std::isfinite(values[index]);
   }
-  if (!ok || QSize(values[0], values[1]) != surface)
+  if (!ok || values[0] != surface.width() || values[1] != surface.height())
     return {};
-  const QRect region(values[2], values[3], values[4], values[5]);
+  const QRectF region(values[2], values[3], values[4], values[5]);
   if (region.width() < 32 || region.height() < 32 ||
-      !QRect(QPoint(), surface).contains(region))
+      !QRectF(QPointF(), surface).contains(region))
     return {};
   return region;
 }
@@ -2226,12 +2226,14 @@ QRectF CaptureEditor::baseImageRect() const {
   const qreal scale =
       std::min<qreal>({1.0, available.width() / framedSize.width(),
                        available.height() / framedSize.height()});
-  const QSizeF shown = canvasRect_.size() * scale;
-  // Snapped to the pixel grid: centering can land the origin on a half
-  // pixel, which is needless blur at scale 1 (the common case, an
-  // unscaled or lightly cropped capture) for no visual benefit.
-  return {std::round(available.center().x() - shown.width() / 2.0),
-          std::round(available.center().y() - shown.height() / 2.0),
+  const QSizeF shown = (canvasRect_.size() * scale).boundedTo(available.size());
+  // Center native previews on device pixels, including at fractional DPI.
+  // Keep a height-fitted frame flush with the viewport so rounding cannot
+  // push a crop handle outside the visible image.
+  const qreal dpr =
+      shown.height() + 1 <= available.height() ? devicePixelRatioF() : 1.0;
+  return {std::round((available.center().x() - shown.width() / 2.0) * dpr) / dpr,
+          std::round((available.center().y() - shown.height() / 2.0) * dpr) / dpr,
           shown.width(), shown.height()};
 }
 
@@ -2420,10 +2422,31 @@ QRectF CaptureEditor::sourceFrameWidgetRect() const {
   const QRectF canvas = editImageRect();
   if (canvas.isEmpty() || canvasRect_.isEmpty())
     return {};
+  // Recomputing the height from the fitted width can put the bottom edge
+  // a rounding error outside the viewport and hide its crop handles.
+  if (canvasRect_ == QRectF(QPointF(), selection_.size()))
+    return canvas;
   const qreal scale = std::max<qreal>(editScale(), 0.001);
   return {canvas.left() - canvasRect_.left() * scale,
           canvas.top() - canvasRect_.top() * scale,
           selection_.width() * scale, selection_.height() * scale};
+}
+
+QRectF CaptureEditor::paintedSourceRect() const {
+  QRectF sourceImage = sourceFrameWidgetRect();
+  // Paint and sample the same native pixels even when the monitor's
+  // logical dimensions round the display cache off by a pixel.
+  const qreal dpr = devicePixelRatioF();
+  if (qFuzzyCompare(editScale(), 1.0) &&
+      qFuzzyCompare(dpr, capture_.monitor.scale) &&
+      selection_ == alignedCaptureRegion(capture_, selection_)) {
+    const QSize native = sourceRect(selection_).size().toSize();
+    const QSize displayed = (sourceImage.size() * dpr).toSize();
+    if (qAbs(native.width() - displayed.width()) <= 1 &&
+        qAbs(native.height() - displayed.height()) <= 1)
+      sourceImage.setSize(QSizeF(native) / dpr);
+  }
+  return sourceImage;
 }
 
 QPointF CaptureEditor::toAnnotationPoint(const QPointF &position) const {
@@ -2600,12 +2623,17 @@ QString CaptureEditor::measurementText() const {
       if (hoveredWindow_ < 0 || hoveredWindow_ >= capture_.windows.size())
         return {};
       return formatPixelSize(
-          sourceRect(capture_.windows.at(hoveredWindow_).rect).size());
+          sourceRect(alignedCaptureWindow(
+              capture_, capture_.windows.at(hoveredWindow_).rect)).size());
     }
     // A fresh drag reads 0 × 0 rather than falling back to the pointer
     // position: the number must track the frame the moment it starts.
-    if (dragging_ || !selection_.isEmpty())
-      return formatPixelSize(sourceRect(selection_).size());
+    if (dragging_ || !selection_.isEmpty()) {
+      const QRectF region = scrollMode_ || selection_.isEmpty()
+                                ? selection_
+                                : alignedCaptureRegion(capture_, selection_);
+      return formatPixelSize(sourceRect(region).size());
+    }
     return formatPixelPoint(sourcePoint(cursor_));
   }
   if (tool_ == Tool::Select && dragging_ &&
@@ -3776,7 +3804,7 @@ void CaptureEditor::dismissEditor(bool remember) {
 void CaptureEditor::chooseWindow(int index) {
   if (index < 0 || index >= capture_.windows.size())
     return;
-  selection_ = QRectF(capture_.windows.at(index).rect);
+  selection_ = alignedCaptureWindow(capture_, capture_.windows.at(index).rect);
   redactionBaseStale_ = true;
   smartMode_ = false;
   windowMode_ = false;
@@ -4640,11 +4668,11 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
       if (!path.isEmpty()) {
         QFile file(path);
         if (file.open(QIODevice::ReadOnly)) {
-          const QRect region =
+          const QRectF region =
               parseStoredRegion(QString::fromUtf8(file.readLine(256)),
                                 capture_.monitor.name, size());
           if (!region.isEmpty()) {
-            commitRegion(QRectF(region),
+            commitRegion(region,
                          QStringLiteral("Last area restored · Select moves "
                                         "layers · Ctrl+wheel zooms · outer handles "
                                         "crop"));
@@ -5507,6 +5535,11 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
         updated.setBottom(
             std::clamp(sourceY, minBottom, previewSize.height()));
       }
+      // Preserve native alignment without snapping untouched edges of a
+      // fractional crop or pulling a zoomed handle away from the pointer.
+      if (qFuzzyCompare(editScale(), 1.0) &&
+          originalSelection_ == alignedCaptureRegion(capture_, originalSelection_))
+        updated = alignedCaptureRegion(capture_, updated);
       const QPointF annotationDelta = selection_.topLeft() - updated.topLeft();
       if (!annotationDelta.isNull()) {
         for (Annotation &annotation : annotations_)
@@ -5951,11 +5984,11 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       return;
   }
   if (tool_ == Tool::Eyedropper) {
-    if (!sourceFrameWidgetRect().contains(cursor_))
+    const QRectF frame = paintedSourceRect();
+    if (!frame.contains(cursor_))
       return;
-    customColor_ = sampleSourceColor(capture_.source, capture_.previewSize,
-                                     selection_, sourceFrameWidgetRect(),
-                                     cursor_);
+    customColor_ = sampleSourceColor(
+        capture_.source, captureSourcePixels(capture_, selection_), frame, cursor_);
     usingCustomColor_ = true;
     if (customColor_.hsvHueF() >= 0)
       customHue_ = customColor_.hsvHueF();
@@ -6218,8 +6251,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       if (!path.isEmpty()) {
         QFile file(path);
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-          file.write(formatStoredRegion(capture_.monitor.name, size(),
-                                        selection_.toRect())
+          file.write(formatStoredRegion(capture_.monitor.name, size(), selection_)
                          .toUtf8());
       }
       commitRegion(selection_,
@@ -6872,6 +6904,9 @@ void CaptureEditor::commitRegion(const QRectF &region,
     startScrollCapture(region.toRect());
     return;
   }
+  // Start the edit log on the same whole pixels as the exported crop. A
+  // fractional frame would resample those pixels even at native zoom.
+  selection_ = alignedCaptureRegion(capture_, region);
   editedMode_ = CaptureMode::Region;
   enterSelectedCapture(editStatus);
 }
@@ -7395,7 +7430,8 @@ void CaptureEditor::paintSelect(QPainter &painter) {
         (exporting && editedMode_ != CaptureMode::Region);
     QRectF previewHole = selection_;
     if (targetWindow)
-      previewHole = QRectF(capture_.windows.at(hoveredWindow_).rect);
+      previewHole = alignedCaptureWindow(
+          capture_, capture_.windows.at(hoveredWindow_).rect);
     else if (smartFullscreen)
       previewHole = QRectF(QPointF(), capture_.previewSize);
     else if (!previewCoordinates)
@@ -7493,7 +7529,8 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
   const QRectF image = editImageRect();
   const QRectF visibleImage = visibleEditImageRect();
-  const QRectF sourceImage = sourceFrameWidgetRect();
+  const QRectF sourceImage = paintedSourceRect();
+  const qreal dpr = devicePixelRatioF();
   const QRectF visibleSourceImage = sourceImage.intersected(visibleImage);
   const bool grown = canvasGrown();
   const BackgroundStyle background = effectiveBackgroundStyle();
@@ -7574,8 +7611,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
           ? kCaptureImageRadius * imageScale
           : 0.0;
   clip.addRoundedRect(sourceImage, sourceRadius, sourceRadius);
-  const QSize targetSize(qRound(sourceImage.width() * devicePixelRatioF()),
-                         qRound(sourceImage.height() * devicePixelRatioF()));
+  const QSize targetSize = (sourceImage.size() * dpr).toSize();
   // Cache the un-annotated selection at display resolution. Rebuilding it
   // from the native source every pointer move would stall large captures.
   if (redactionBaseStale_ || redactionBaseSize_ != targetSize ||
@@ -7605,7 +7641,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
         committedRedactions.isEmpty()
             ? redactionBase_
             : applyRedactionsScaled(redactionBase_, committedRedactions,
-                                    selection_, QSizeF(targetSize));
+                                    selection_, capture_);
   }
 
   QImage redactionLayer = redactionLayerCache_;
@@ -7627,15 +7663,19 @@ void CaptureEditor::paintEdit(QPainter &painter) {
                               selection_, {});
     redactionLayer = applyRedactionsScaled(redactionLayerCache_,
                                            {committedRedactions.constLast()},
-                                           selection_, QSizeF(targetSize));
+                                           selection_, capture_);
   }
 
   painter.save();
   painter.setClipPath(clip, Qt::IntersectClip);
-  if (!redactionLayer.isNull())
+  if (!redactionLayer.isNull()) {
+    // The cache is already scaled to the nearest device pixel. Filtering
+    // again blends adjacent pixels even for subpixel rounding noise.
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
     painter.drawImage(sourceImage, redactionLayer);
-  else
+  } else {
     painter.drawImage(sourceImage, capture_.source, sourceRect(selection_));
+  }
 
   painter.restore();
 

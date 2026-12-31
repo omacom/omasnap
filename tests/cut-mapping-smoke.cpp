@@ -227,7 +227,7 @@ bool checkPixelatedCut(QApplication &application, QString &error) {
     const QSize size = selection.size().toSize();
     return applyRedactionsScaled(
         renderSelectionBase(editor.captureData(), selection, size),
-        editor.currentAnnotationsForTest(), selection, size);
+        editor.currentAnnotationsForTest(), selection, editor.captureData());
   };
   const QImage displayBefore = preview();
   const QImage before = editor.renderCurrentOutput();

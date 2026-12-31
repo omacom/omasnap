@@ -27,9 +27,9 @@ preview keeps it on screen.
 - A pointer-side readout that turns any drag into a ruler: the pointer position
   while the crosshair is idle, then the frame size in native export pixels while a
   region, a hovered window, or a crop handle is being sized. Crosshair guides
-  appear without requiring an initial mouse movement.
-- Window capture is a crop of the focused-monitor frame. Overlapping windows stay
-  visible; there is no second clean-window recapture.
+  appear without requiring an initial mouse movement. The editor aligns a
+  dragged region to the whole source pixels included in the saved crop.
+- Window capture crops the focused monitor at the window’s native pixel edges, even at fractional scales. Overlapping windows stay visible.
 - Select/move/resize layers, mouse-wheel scaling, and eight external recropping handles.
 - Start arrows, shapes, strokes, markers, spotlights, or text in the unused
   fullscreen workspace around a screenshot, or resize and carry an existing
