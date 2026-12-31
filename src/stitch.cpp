@@ -119,6 +119,21 @@ MotionEstimate unmatchable() {
   return {{MotionKind::Unmatchable, 0}, kInf, 0.0};
 }
 
+// The shift within one pixel of `shift` that matches best with every line
+// compared. The searches skip lines, and content drawn in 2x2 blocks (an
+// upscaled app or picture) then scores the same one pixel off.
+SearchSample exactShift(const GrayView &prev, const GrayView &cur, Axis axis,
+                        long shift, int maxShift, int crossStep) {
+  SearchSample best{shift, kInf};
+  for (const long candidate : {shift, shift - 1, shift + 1}) {
+    const double error =
+        scoreShift(prev, cur, axis, candidate, maxShift, 1, crossStep);
+    if (error < best.error)
+      best = {candidate, error};
+  }
+  return best;
+}
+
 double edgeLineError(const GrayView &prev, const GrayView &cur, Axis axis,
                      int along) {
   const int crossLen = prev.crossLen(axis);
@@ -196,7 +211,8 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
                    });
   if (fine.empty())
     return unmatchable();
-  const SearchSample best = fine.front();
+  const SearchSample best =
+      exactShift(prev, cur, axis, fine.front().shift, maxShift, fineCross);
 
   const long runnerNeighborhood = std::clamp(axisLen / 256, 6, 16);
   double runnerError = kInf;
@@ -206,7 +222,7 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
       continue;
     runnerError = std::min(runnerError,
                            scoreShift(prev, cur, axis, sample.shift, maxShift,
-                                      fineAxis, fineCross));
+                                      1, fineCross));
     if (++taken >= 8)
       break;
   }
@@ -1029,6 +1045,7 @@ ForwardCandidateSet forwardCandidateSet(const GrayView &prev,
       if (error < best.error)
         best = {shift, error};
     }
+    best = exactShift(prev, cur, axis, best.shift, maxShift, fineCross);
     const int delta = static_cast<int>(std::abs(best.shift)) * sourceScale;
     if (delta <= kMinMotionPixels || best.error > kMaxMatchError)
       continue;

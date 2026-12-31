@@ -593,6 +593,40 @@ bool runStitchChecks() {
       return false;
   }
 
+  // Content drawn in 2x2 blocks still gives the exact shift when the search
+  // compares every second line only.
+  {
+    const QImage doc = makeTexture(64, 700).scaled(128, 1400);
+    const GrayView a = downsampleToGray(doc.copy(0, 0, 128, 900), Axis::Vertical);
+    for (const int shift : {130, 131, 240}) {
+      const GrayView b =
+          downsampleToGray(doc.copy(0, shift, 128, 900), Axis::Vertical);
+      const Motion motion = classifyMotion(a, b, Axis::Vertical).motion;
+      if (motion.kind != MotionKind::Forward || motion.delta != shift)
+        return false;
+      const ForwardCandidateSet set = forwardCandidateSet(a, b, Axis::Vertical);
+      if (set.candidates.empty() || set.candidates.front().delta != shift)
+        return false;
+    }
+  }
+
+  // At 1800 rows both searches skip even rows. Changing those by two must
+  // leave an average error of one at the corrected shift.
+  {
+    const QImage doc = makeTexture(64, 1000).scaled(128, 2000);
+    const GrayView a = downsampleToGray(doc.copy(0, 0, 128, 1800), Axis::Vertical);
+    GrayView b = downsampleToGray(doc.copy(0, 130, 128, 1800), Axis::Vertical);
+    for (int y = 0; y < b.height; y += 2)
+      for (int x = 0; x < b.width; ++x)
+        b.pixels[y * b.width + x] ^= 2;
+    const MotionEstimate est = classifyMotion(a, b, Axis::Vertical);
+    if (est.motion.kind != MotionKind::Forward || est.motion.delta != 130 || est.error != 1.0)
+      return false;
+    const ForwardCandidateSet set = forwardCandidateSet(a, b, Axis::Vertical);
+    if (set.candidates.empty() || set.candidates.front() != ForwardMatchCandidate{130, 1.0})
+      return false;
+  }
+
   // Reverse (scrolled-up) frames rebuild the document in order: windows that
   // each show content 40 px higher than the last stitch back to the span they
   // cover, top-to-bottom.
