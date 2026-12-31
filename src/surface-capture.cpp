@@ -747,6 +747,26 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
   return true;
 }
 
+QString waylandDisplayError() {
+  // A socket handed over by the compositor: probing it would consume it.
+  if (qEnvironmentVariableIsSet("WAYLAND_SOCKET"))
+    return {};
+  const QString name = qEnvironmentVariable("WAYLAND_DISPLAY", QStringLiteral("wayland-0"));
+  errno = 0;
+  wl_display *display = wl_display_connect(nullptr);
+  if (!display) {
+    const int connectError = errno;
+    QString message =
+        QStringLiteral("Could not connect to Wayland display %1").arg(name);
+    if (connectError != 0)
+      message += QStringLiteral(": %1").arg(
+          QString::fromLocal8Bit(std::strerror(connectError)));
+    return message;
+  }
+  wl_display_disconnect(display);
+  return {};
+}
+
 struct OutputCapture::State : capture_detail::CaptureState {};
 
 OutputCapture::OutputCapture() = default;
