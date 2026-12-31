@@ -2,12 +2,16 @@
 #include "transform-smoke.hpp"
 
 #include "capture.hpp"
+#include "editor.hpp"
 #include "surface-capture-smoke.hpp"
 
+#include <QApplication>
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QMouseEvent>
 #include <QTemporaryDir>
+#include <QTransform>
 #include <QVector>
 
 #include <wayland-client-protocol.h>
@@ -34,6 +38,52 @@ QImage indexedImage(const QVector<QVector<int>> &rows) {
   }
   return image;
 }
+
+/** Smart drags on an offset portrait output use upright local coordinates. */
+bool checkPortraitRegion(CaptureData capture, const QImage &upright,
+                         QString &error) {
+  // The PNG fixture bypasses the Wayland callback. Apply the buffer
+  // transform once, at the same boundary as captureOutputSurface().
+  capture.source =
+      normalizeWaylandCapture(capture.source, WL_OUTPUT_TRANSFORM_270);
+  const QRect output(2560, -226, 200, 300);
+  if (capture.monitor.geometry != output ||
+      capture.source.size() != output.size()) {
+    error = QStringLiteral("Rotated monitor geometry or orientation changed");
+    return false;
+  }
+  const QRect region(31, 43, 132, 221);
+  const QImage expected = upright.copy(region);
+  for (const bool moveFirst : {false, true}) {
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::Smart);
+    editor.setSuppressSnapshots(true);
+    editor.setGeometry(output);
+    const auto send = [&](QEvent::Type type, QPoint point,
+                          Qt::MouseButtons held) {
+      const auto button =
+          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+      QMouseEvent event(type, point, output.topLeft() + point, button, held,
+                        Qt::NoModifier);
+      QApplication::sendEvent(&editor, &event);
+    };
+    if (moveFirst)
+      send(QEvent::MouseMove, region.topLeft(), Qt::NoButton);
+    send(QEvent::MouseButtonPress, region.topLeft(), Qt::LeftButton);
+    send(QEvent::MouseMove, region.center(), Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, region.bottomRight() + QPoint(1, 1),
+         Qt::NoButton);
+    if (!editor.editingForTest() ||
+        editor.currentSelection() != QRectF(region) ||
+        editor.renderCurrentOutput().convertToFormat(QImage::Format_RGB32) !=
+            expected) {
+      error = QStringLiteral("Rotated smart drag cropped the wrong pixels "
+                             "(prior motion: %1)")
+                  .arg(moveFirst);
+      return false;
+    }
+  }
+  return true;
+}
 } // namespace
 
 bool runTransformSmoke(QString &error) {
@@ -55,18 +105,23 @@ bool runTransformSmoke(QString &error) {
       "if [[ \"${1:-}\" == \"monitors\" ]]; then\n"
       "  printf '[{\"focused\":true,\"scale\":1.0,\"width\":300,"
       "\"height\":200,\"transform\":%s,\"name\":\"TEST-ROTATED\","
-      "\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":7}}]\\n' "
+      "\"x\":2560,\"y\":-226,\"activeWorkspace\":{\"id\":7}}]\\n' "
       "\"$OMASNAP_TEST_TRANSFORM\"\n"
       "else\n"
-      "  printf '[{\"workspace\":{\"id\":7},\"at\":[0,0],\"size\":[100,100],"
+      "  printf "
+      "'[{\"workspace\":{\"id\":7},\"at\":[2560,-226],\"size\":[100,100],"
       "\"title\":\"Test window\",\"stableId\":\"w1\"}]\\n'\n"
       "fi\n");
   if (!writeExecutable(fakeHyprctl, hyprctlScript)) {
     error = QStringLiteral("Could not create transform-test commands");
     return false;
   }
-  QImage rotatedSource(300, 200, QImage::Format_RGB32);
-  rotatedSource.fill(QColor(QStringLiteral("#123456")));
+  // Encode both coordinates so neither an offset nor a rotation can hide.
+  QImage portrait(200, 300, QImage::Format_RGB32);
+  for (int y = 0; y < portrait.height(); ++y)
+    for (int x = 0; x < portrait.width(); ++x)
+      portrait.setPixel(x, y, qRgb(x, y & 255, y >> 8));
+  const QImage rotatedSource = portrait.transformed(QTransform().rotate(90));
   const QString capturePath =
       QDir(fakeCommands.path()).filePath(QStringLiteral("source.png"));
   if (!rotatedSource.save(capturePath, "PNG")) {
@@ -88,7 +143,9 @@ bool runTransformSmoke(QString &error) {
     if (!captureFocusedMonitor(rotatedCapture, true, error) ||
         rotatedCapture.monitor.geometry.size() != QSize(200, 300) ||
         rotatedCapture.previewSize != QSize(200, 300) ||
-        rotatedCapture.windows.size() != 1) {
+        rotatedCapture.windows.size() != 1 ||
+        (transform == 3 &&
+         !checkPortraitRegion(rotatedCapture, portrait, error))) {
       if (error.isEmpty())
         error = QStringLiteral("Quarter-turn monitor geometry was not swapped");
       restoreEnvironment();
