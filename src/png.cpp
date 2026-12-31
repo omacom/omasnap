@@ -82,31 +82,44 @@ bool writePng(const QImage &image, QIODevice &device) {
   if (image.isNull() || !device.isWritable())
     return false;
 
-  const bool alpha = image.hasAlphaChannel();
-  const QPixelFormat format = image.pixelFormat();
-  const qsizetype rowBytes = qsizetype(image.width()) * (alpha ? 4 : 3);
+  // A JPEG can carry an ICC profile whose header length does not match the
+  // bytes that follow. Qt then reports no usable color space, but the raw
+  // profile is still attached, and libpng refuses to write it.
+  QImage encoded = image;
+  const QByteArray icc = encoded.colorSpace().iccProfile();
+  if (!icc.isEmpty()) {
+    const bool lengthMatches =
+        icc.size() >= 4 &&
+        qFromBigEndian<quint32>(icc.constData()) == quint32(icc.size());
+    if (!lengthMatches || !encoded.colorSpace().isValid())
+      encoded.setColorSpace(QColorSpace());
+  }
+
+  const bool alpha = encoded.hasAlphaChannel();
+  const QPixelFormat format = encoded.pixelFormat();
+  const qsizetype rowBytes = qsizetype(encoded.width()) * (alpha ? 4 : 3);
   const qsizetype stride = rowBytes + 1;
-  const auto textKeys = image.textKeys();
+  const auto textKeys = encoded.textKeys();
   const bool captureSizeOnly = textKeys.size() == 1 &&
                                textKeys.first() == kLogicalSizeKey &&
-                               !pngLogicalSize(image).isEmpty();
+                               !pngLogicalSize(encoded).isEmpty();
   // libdeflate compresses a whole buffer. Keep its extra working memory
   // bounded for long scroll captures, and let Qt preserve uncommon formats
   // and metadata without maintaining a second general-purpose PNG codec.
   constexpr qsizetype maxFilteredBytes = qsizetype(128) * 1024 * 1024;
-  if (image.height() > maxFilteredBytes / stride || image.depth() > 32 ||
+  if (encoded.height() > maxFilteredBytes / stride || encoded.depth() > 32 ||
       format.redSize() > 8 || format.greenSize() > 8 ||
       format.blueSize() > 8 || format.alphaSize() > 8 ||
-      image.colorSpace().isValid() || (!textKeys.isEmpty() && !captureSizeOnly) ||
-      !image.offset().isNull()) {
+      encoded.colorSpace().isValid() || (!textKeys.isEmpty() && !captureSizeOnly) ||
+      !encoded.offset().isNull()) {
     QImageWriter writer(&device, "PNG");
     writer.setCompression(11); // Qt's 0..100 scale maps this to zlib level 1.
-    return writer.write(image);
+    return writer.write(encoded);
   }
 
   const QImage::Format targetFormat =
       alpha ? QImage::Format_RGBA8888 : QImage::Format_RGB888;
-  QByteArray filtered(stride * image.height(), Qt::Uninitialized);
+  QByteArray filtered(stride * encoded.height(), Qt::Uninitialized);
   // Convert in cache-sized strips instead of allocating a full-resolution
   // converted QImage alongside `filtered`. No row prediction: screenshots
   // compress well at level 1, and this also avoids an expensive inverse filter
