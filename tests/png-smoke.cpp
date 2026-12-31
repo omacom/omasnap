@@ -8,16 +8,64 @@
 #include <QByteArray>
 #include <QColor>
 #include <QColorSpace>
+#include <QFile>
 #include <QImage>
 #include <QIODevice>
 #include <QPoint>
 #include <QRandomGenerator>
 #include <QSize>
 #include <QString>
+#include <QTemporaryDir>
 #include <Qt>
 #include <QtTypes>
 #include <QtEndian>
 #include <QtMinMax>
+
+bool runFileExportSmoke(QString &error) {
+  const QTemporaryDir directory;
+  const QString ordinaryPath = directory.filePath(QStringLiteral("source.png"));
+  const QString highDpiPath = directory.filePath(QStringLiteral("source@2x.png"));
+  const QString exportPath = directory.filePath(QStringLiteral("export.png"));
+  QImage source(80, 48, QImage::Format_RGB32);
+  source.fill(Qt::white);
+  const QPoint landmark(60, 36);
+  source.setPixelColor(landmark, Qt::blue);
+  if (!directory.isValid() || !source.save(ordinaryPath) ||
+      !QFile::copy(ordinaryPath, highDpiPath)) {
+    error = QStringLiteral("Could not create file export fixtures");
+    return false;
+  }
+
+  Annotation line;
+  line.kind = Annotation::Kind::Line;
+  line.start = QPointF(50, 36);
+  line.end = QPointF(70, 36);
+  line.color = Qt::red;
+
+  QImage ordinaryExport;
+  for (const QString &path : {ordinaryPath, highDpiPath}) {
+    CaptureData capture;
+    describeFileCapture(capture, QImage(path), {});
+    const QImage rendered =
+        renderCapture(capture, QRectF(QPointF(), capture.previewSize), {line},
+                      BackgroundStyle::None);
+    if (!savePngFile(rendered, exportPath, error))
+      return false;
+    const QImage exported(exportPath);
+    if (exported.size() != source.size() ||
+        exported.pixelColor(landmark) != line.color ||
+        exported.pixelColor(79, 47) != QColor(Qt::white) ||
+        (!ordinaryExport.isNull() && exported != ordinaryExport)) {
+      error = QStringLiteral("%1 exported at %2x%3 with incorrect dimensions or pixels")
+                  .arg(path)
+                  .arg(exported.width())
+                  .arg(exported.height());
+      return false;
+    }
+    ordinaryExport = exported;
+  }
+  return true;
+}
 
 namespace {
 QByteArray imageData(const QByteArray &png) {

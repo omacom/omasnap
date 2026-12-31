@@ -12744,6 +12744,10 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 232;
   }
+  if (!runFileExportSmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
+  }
   if (parser.isSet(outputChecksOption)) {
     if (!runQuickOutputChecks(snapshotError) ||
         !runPostCaptureChecks(snapshotError, false) ||
