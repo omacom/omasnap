@@ -898,6 +898,8 @@ private:
   QImage redactionLayerCache_;
   // Display-resolution selection image reused across redaction drag frames.
   QImage redactionBase_;
+  /// The shape of a see-through picture, for its shadow; null for a card.
+  QImage captureShape_;
   QSize redactionBaseSize_;
   bool redactionBaseStale_ = true;
   // Select-phase capture scaled and dimmed once per source, size, DPR, and theme.
