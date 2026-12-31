@@ -514,6 +514,28 @@ bool runMeasurementReadoutCheck(QString &error) {
     windowEditor.close();
   }
 
+  // 701 logical pixels at 1.5 is 1051.5, but this window's edges round to
+  // 17 and 1068. The number has to be the exported one.
+  CaptureData fractional = capture;
+  fractional.monitor.scale = 1.5;
+  fractional.monitor.pixelSize = QSize(1200, 900);
+  fractional.source = capture.source.copy(0, 0, 1200, 900);
+  fractional.windows.first().rect = {11, 80, 701, 220};
+  CaptureEditor fractionalEditor(fractional, CaptureEditor::CaptureMode::Window);
+  fractionalEditor.setSuppressSnapshots(true);
+  fractionalEditor.resize(800, 600);
+  fractionalEditor.show();
+  QEnterEvent fractionalEnter({200, 150}, {200, 150},
+                              fractionalEditor.mapToGlobal(QPoint(200, 150)));
+  QApplication::sendEvent(&fractionalEditor, &fractionalEnter);
+  QApplication::processEvents();
+  if (fractionalEditor.measurementText() != QStringLiteral("1051 × 330")) {
+    error = QStringLiteral("Fractional window readout was \"%1\"")
+                .arg(fractionalEditor.measurementText());
+    return false;
+  }
+  fractionalEditor.close();
+
   QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(150, 120));
   QApplication::processEvents();
   if (!expect(QStringLiteral("0 × 0"), QStringLiteral("Fresh drag")))
@@ -1602,9 +1624,8 @@ bool runSecureRedactionChecks(QString &error) {
       highDpiOutput.pixelColor(61, 61) == solidColor)
     return false;
 
-  // Fractional crop rounding can force a one-pixel smooth resize. Redact the
-  // native source first so protected colors cannot bleed just outside the
-  // final mask through the resampling kernel.
+  // An edited fractional crop keeps its native pixels, so nothing can blend
+  // protected colors past the edge of the mask.
   CaptureData fractional;
   fractional.monitor.scale = 1.25;
   fractional.previewSize = QSize(100, 100);
@@ -1624,13 +1645,29 @@ bool runSecureRedactionChecks(QString &error) {
                     BackgroundStyle::None);
   const QColor outsideHorizontal = fractionalOutput.pixelColor(12, 11);
   const QColor outsideVertical = fractionalOutput.pixelColor(11, 12);
-  if (fractionalOutput.size() != QSize(101, 101) ||
+  if (fractionalOutput.size() != QSize(102, 102) ||
       outsideHorizontal.red() != outsideHorizontal.green() ||
       outsideHorizontal.green() != outsideHorizontal.blue() ||
       outsideVertical.red() != outsideVertical.green() ||
       outsideVertical.green() != outsideVertical.blue() ||
       fractionalOutput.pixelColor(12, 12) != solidColor)
     return false;
+
+  // A source at another density is still resized smoothly. Redact it first,
+  // so protected colors cannot bleed outside the final mask.
+  fractional.monitor.scale = 1.5;
+  const QImage resizedOutput =
+      renderCapture(fractional, QRectF(1, 1, 81, 81), {fractionalSolid},
+                    BackgroundStyle::None);
+  if (resizedOutput.size() != QSize(122, 122))
+    return false;
+  for (int y = 0; y < resizedOutput.height(); ++y) {
+    for (int x = 0; x < resizedOutput.width(); ++x) {
+      const QColor color = resizedOutput.pixelColor(x, y);
+      if (std::abs(color.red() - color.green()) > 2)
+        return false;
+    }
+  }
 
   CaptureData matchingFractional;
   matchingFractional.monitor.scale = 1.25;
@@ -1670,6 +1707,149 @@ bool runSecureRedactionChecks(QString &error) {
                     {sourceScaleSolid}, BackgroundStyle::None);
   if (sourceScaleOutput.pixelColor(1500, 50) != solidColor)
     return false;
+  return true;
+}
+
+// A window's edges land between native pixels on a fractional monitor, and
+// Hyprland rounds them to the nearest one. The crop must agree, or it keeps a
+// row or column of the border beside the window.
+bool runFractionalCropEdgeCheck(QString &error) {
+  const QColor outside(Qt::blue);
+  const QColor inside(Qt::black);
+  struct Case {
+    qreal scale;
+    QSize source;
+    QSize preview;
+    QRectF window;
+    QRect native;
+  };
+  const Case cases[] = {
+      {1.6, {3840, 2160}, {2400, 1350}, {12, 38, 1181, 1300}, {19, 61, 1890, 2080}},
+      {1.6, {3840, 2160}, {2400, 1350}, {1207, 38, 1181, 1300}, {1931, 61, 1890, 2080}},
+      {1.25, {2560, 1440}, {2048, 1152}, {13, 27, 801, 601}, {16, 34, 1002, 751}},
+      {1.5, {3840, 2160}, {2560, 1440}, {11, 37, 1000, 801}, {17, 56, 1500, 1201}},
+      {2.0, {3840, 2160}, {1920, 1080}, {12, 38, 501, 301}, {24, 76, 1002, 602}},
+      // Thinner than a native pixel: still one pixel, never empty.
+      {1.6, {3840, 2160}, {2400, 1350}, {10, 10, 0.2, 0.2}, {16, 16, 1, 1}},
+  };
+  for (const Case &item : cases) {
+    CaptureData capture;
+    capture.monitor.scale = item.scale;
+    capture.monitor.pixelSize = item.source;
+    capture.previewSize = item.preview;
+    capture.source = QImage(item.source, QImage::Format_RGB32);
+    capture.source.fill(outside);
+    QPainter painter(&capture.source);
+    painter.fillRect(item.native, inside);
+    painter.end();
+    const QImage output =
+        renderCapture(capture, item.window, {}, BackgroundStyle::None);
+    QImage expected(item.native.size(), output.format());
+    expected.fill(inside);
+    if (output != expected) {
+      error = QStringLiteral("Crop at scale %1 is %2x%3, or includes pixels "
+                             "outside the window; expected %4x%5")
+                  .arg(item.scale)
+                  .arg(output.width())
+                  .arg(output.height())
+                  .arg(item.native.width())
+                  .arg(item.native.height());
+      return false;
+    }
+    const QRectF display(0, 0, 100, 100);
+    for (const QPointF point : {QPointF(0, 0), QPointF(100, 100)}) {
+      if (sampleSourceColor(capture.source,
+                            captureSourcePixels(capture, item.window), display,
+                            point) != inside) {
+        error = QStringLiteral("Eyedropper sampled outside the crop at scale %1")
+                    .arg(item.scale);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The export, the editor preview and the eyedropper must agree on which native
+// pixel is where, at every crop offset a fractional scale can produce.
+bool runCropMappingCheck(QString &error) {
+  const auto fixture = [](int width, qreal scale) {
+    CaptureData capture;
+    capture.monitor.scale = scale;
+    capture.source = QImage(width, qRound(20 * scale), QImage::Format_RGB32);
+    capture.monitor.pixelSize = capture.source.size();
+    capture.previewSize = {qRound(width / scale), 20};
+    // Every column has its own color, so a shifted or blended one shows.
+    for (int y = 0; y < capture.source.height(); ++y)
+      for (int x = 0; x < width; ++x)
+        capture.source.setPixel(x, y, qRgb(x >> 8, x & 255, 200));
+    return capture;
+  };
+
+  // 2560 / 1.5 rounds to 1707. The window still ends at 111 * 1.5 = 166.5.
+  const CaptureData rounded = fixture(2560, 1.5);
+  const QRect window = captureSourcePixels(rounded, QRectF(11, 0, 100, 20));
+  const QRect whole = captureSourcePixels(rounded, QRectF(0, 0, 1707, 20));
+  if (window != QRect(17, 0, 150, 30) || whole != rounded.source.rect()) {
+    error = QStringLiteral("Rounded monitor size moved the crop: %1+%2, %3+%4")
+                .arg(window.x()).arg(window.width())
+                .arg(whole.x()).arg(whole.width());
+    return false;
+  }
+
+  // Both edges round to 11, but the selection lies within column 10.
+  const QRect tiny = captureSourcePixels(
+      fixture(2400, 1.6), QRectF(10.6 / 1.6, 0, 0.2 / 1.6, 20));
+  if (tiny.x() != 10 || tiny.width() != 1) {
+    error = QStringLiteral("Tiny crop took column %1").arg(tiny.x());
+    return false;
+  }
+
+  const std::pair<int, qreal> monitors[] = {
+      {1280, 1.25}, {1280, 1.5}, {1920, 1.5}, {1920, 1.6}, {1280, 2.0}};
+  for (const auto &[width, scale] : monitors) {
+    const CaptureData capture = fixture(width, scale);
+    for (int left = 1; left < 60; left += 3) {
+      for (int extent = 80; extent < 92; ++extent) {
+        const QRectF selection(left, 0, extent, 20);
+        const QRect pixels = captureSourcePixels(capture, selection);
+        const QImage native = capture.source.copy(pixels).convertToFormat(
+            QImage::Format_ARGB32_Premultiplied);
+        const QImage base =
+            renderSelectionBase(capture, selection, pixels.size());
+        const auto fail = [&](const QString &what) {
+          error = QStringLiteral("%1 at scale %2, crop %3+%4")
+                      .arg(what).arg(scale).arg(left).arg(extent);
+          return false;
+        };
+        for (const RedactionStyle style :
+             {RedactionStyle::Solid, RedactionStyle::Pixelate}) {
+          Annotation mask;
+          mask.kind = Annotation::Kind::Redaction;
+          mask.redactionStyle = style;
+          mask.start = {3, 0};
+          mask.end = {24, 20};
+          const QImage exported =
+              renderCapture(capture, selection, {mask}, BackgroundStyle::None);
+          if (exported.size() != native.size())
+            return fail(QStringLiteral("Edited export was resized"));
+          if (exported != applyRedactionsScaled(base, {mask}, capture, selection))
+            return fail(QStringLiteral("Preview and export masks differ"));
+          const int clear = static_cast<int>(std::ceil(25 * scale));
+          const QRect rest(clear, 0, native.width() - clear, native.height());
+          if (exported.copy(rest) != native.copy(rest))
+            return fail(QStringLiteral("Edited export changed native pixels"));
+        }
+        const QRectF display(7, 9, pixels.width(), pixels.height());
+        for (int x = 0; x < pixels.width(); ++x) {
+          if (sampleSourceColor(capture.source, pixels, display,
+                                {display.left() + x + 0.5, 12}) !=
+              base.pixelColor(x, 3))
+            return fail(QStringLiteral("Eyedropper missed the shown pixel"));
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -3536,13 +3716,13 @@ bool runSpotlightAndSampleChecks(QString &error) {
   checker.setPixelColor(0, 0, QColor(0, 255, 0));
   checker.setPixelColor(7, 0, QColor(0, 0, 255));
   checker.setPixelColor(3, 1, QColor(10, 20, 30, 80));
-  const QColor mid = sampleSourceColor(checker, QSizeF(8, 4), QRectF(0, 0, 8, 4),
+  const QColor mid = sampleSourceColor(checker, QRect(0, 0, 8, 4),
                                        QRectF(0, 0, 80, 40), QPointF(35, 15));
   const QColor right =
-      sampleSourceColor(checker, QSizeF(8, 4), QRectF(1.5, 0, 5, 4),
+      sampleSourceColor(checker, QRect(2, 0, 5, 4),
                         QRectF(0, 0, 80, 40), QPointF(79, 5));
   const QColor faded =
-      sampleSourceColor(checker, QSizeF(8, 4), QRectF(0, 0, 8, 4),
+      sampleSourceColor(checker, QRect(0, 0, 8, 4),
                         QRectF(0, 0, 80, 40), QPointF(35, 15));
   if (!mid.isValid() || right == QColor(0, 0, 255) || faded.alpha() != 255) {
     error = QStringLiteral("Eyedropper sampled outside the crop or kept alpha");
@@ -5178,8 +5358,7 @@ bool runAnnotationLayerChecks(QApplication &application, QString &error) {
   }
 
   // Selection-relative redactions must stay put when the crop is not at the
-  // origin. The old applyRedactionsScaled offset subtracted selection.topLeft()
-  // and slid the block off the secret.
+  // origin, instead of sliding by selection.topLeft() off the secret.
   QImage scaledBase(100, 80, QImage::Format_ARGB32_Premultiplied);
   scaledBase.fill(secret);
   Annotation scaledRedaction;
@@ -5187,8 +5366,12 @@ bool runAnnotationLayerChecks(QApplication &application, QString &error) {
   scaledRedaction.start = {10, 10};
   scaledRedaction.end = {40, 40};
   scaledRedaction.redactionStyle = RedactionStyle::Solid;
-  const QImage scaled = applyRedactionsScaled(
-      scaledBase, {scaledRedaction}, QRectF(200, 150, 100, 80), QSizeF(100, 80));
+  CaptureData scaledCapture;
+  scaledCapture.source = QImage(400, 300, QImage::Format_RGB32);
+  scaledCapture.previewSize = scaledCapture.source.size();
+  const QImage scaled =
+      applyRedactionsScaled(scaledBase, {scaledRedaction}, scaledCapture,
+                            QRectF(200, 150, 100, 80));
   if (scaled.pixelColor(20, 20) != solid ||
       scaled.pixelColor(2, 2) != secret) {
     error = QStringLiteral(
@@ -12593,7 +12776,7 @@ bool runNativeExportCheck(QString &error) {
     QRect pixels;
     QSize logical;
   } cases[] = {
-      {&fractional, QRectF(1, 1, 81, 81), QRect(1, 1, 109, 109), {82, 82}},
+      {&fractional, QRectF(1, 1, 81, 81), QRect(1, 1, 108, 108), {81, 81}},
       {&fractional, QRectF(3, 6, 300, 150), QRect(4, 8, 400, 200), {300, 150}},
       {&fractional, QRectF(0, 0, 1440, 900), QRect(0, 0, 1920, 1200),
        {1440, 900}},
@@ -12807,6 +12990,14 @@ int main(int argc, char **argv) {
   if (!runSelectUndimHoleCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 96;
+  }
+  if (!runFractionalCropEdgeCheck(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 227;
+  }
+  if (!runCropMappingCheck(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return 228;
   }
   if (!runCreationConstraintCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;

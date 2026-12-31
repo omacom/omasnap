@@ -926,18 +926,22 @@ quint32 nextRedactionRandom(quint32 &state) {
   return state;
 }
 
+// Moving an edge by a whole native band and back leaves a tiny error, which
+// must not decide how an edge exactly on a boundary rounds.
+constexpr qreal kPixelEpsilon = 1e-6;
+
 QRect redactionPixelRect(const Annotation &annotation, qreal scaleX,
                          qreal scaleY, const QPointF &originOffset) {
   const QRectF logical(annotation.start, annotation.end);
   const QRectF normalized = logical.normalized();
   const int left = static_cast<int>(
-      std::floor(normalized.left() * scaleX + originOffset.x()));
+      std::floor(normalized.left() * scaleX + originOffset.x() + kPixelEpsilon));
   const int top = static_cast<int>(
-      std::floor(normalized.top() * scaleY + originOffset.y()));
+      std::floor(normalized.top() * scaleY + originOffset.y() + kPixelEpsilon));
   const int right = static_cast<int>(
-      std::ceil(normalized.right() * scaleX + originOffset.x()));
+      std::ceil(normalized.right() * scaleX + originOffset.x() - kPixelEpsilon));
   const int bottom = static_cast<int>(
-      std::ceil(normalized.bottom() * scaleY + originOffset.y()));
+      std::ceil(normalized.bottom() * scaleY + originOffset.y() - kPixelEpsilon));
   return QRect(left, top, std::max(0, right - left), std::max(0, bottom - top));
 }
 
@@ -1099,32 +1103,50 @@ void applyRedactions(QImage &image, const QVector<Annotation> &annotations,
 QSizeF captureOutputScale(const CaptureData &capture) {
   if (capture.monitor.scale > 1.0 && !capture.preserveSourceResolution)
     return {capture.monitor.scale, capture.monitor.scale};
-  return {capture.source.width() / static_cast<qreal>(capture.previewSize.width()),
-          capture.source.height() / static_cast<qreal>(capture.previewSize.height())};
+  return captureSourceScale(capture);
 }
 
-QRect pixelSelection(QSize source, QSize preview, const QRectF &selection) {
-  const QRectF bounded = selection.normalized().intersected(
-      QRectF(QPointF(), preview));
-  const qreal scaleX = source.width() / static_cast<qreal>(preview.width());
-  const qreal scaleY = source.height() / static_cast<qreal>(preview.height());
-  const int left =
-      std::clamp(static_cast<int>(std::floor(bounded.left() * scaleX)), 0,
-                 source.width());
-  const int top =
-      std::clamp(static_cast<int>(std::floor(bounded.top() * scaleY)), 0,
-                 source.height());
-  const int right =
-      std::clamp(static_cast<int>(std::ceil(bounded.right() * scaleX)), left,
-                 source.width());
-  const int bottom =
-      std::clamp(static_cast<int>(std::ceil(bounded.bottom() * scaleY)), top,
-                 source.height());
-  return QRect(QPoint(left, top), QPoint(right - 1, bottom - 1));
+// One axis of a crop, as native [first, last) edges.
+std::pair<int, int> pixelSpan(qreal low, qreal high, int logical, int native,
+                              qreal scale) {
+  // Round each edge to its nearest native pixel, as Hyprland does when it
+  // places a window. Growing outward instead takes in a row or column of
+  // whatever lies beside the selection at fractional scales.
+  const auto edge = [&](qreal value) {
+    return std::clamp(qRound(value * scale + kPixelEpsilon), 0, native);
+  };
+  int first = edge(low);
+  // The logical size may be rounded, so its end is always the last pixel.
+  int last = high == logical ? native : edge(high);
+  if (last <= first) {
+    // Thinner than a native pixel: keep the one under its center.
+    first = std::clamp(static_cast<int>(std::floor((low + high) / 2 * scale)),
+                       0, native - 1);
+    last = first + 1;
+  }
+  return {first, last};
 }
 
-QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
-  return pixelSelection(capture.source.size(), capture.previewSize, selection);
+QRect pixelSelection(QSize source, QSize preview, const QSizeF &scale,
+                     const QRectF &selection) {
+  if (source.isEmpty() || scale.isEmpty())
+    return {};
+  // A crop resized by a cut can end past the rounded logical size, but never
+  // past the pixels themselves.
+  const QSizeF limit =
+      QSizeF(preview).expandedTo({source.width() / scale.width(),
+                                  source.height() / scale.height()});
+  const QRectF bounded =
+      selection.normalized().intersected(QRectF(QPointF(), limit));
+  if (bounded.isEmpty())
+    return {};
+  const auto [left, right] =
+      pixelSpan(bounded.left(), bounded.right(), preview.width(),
+                source.width(), scale.width());
+  const auto [top, bottom] =
+      pixelSpan(bounded.top(), bounded.bottom(), preview.height(),
+                source.height(), scale.height());
+  return QRect(left, top, right - left, bottom - top);
 }
 
 // Replay only needs the bounded palette samples, not another full-size
@@ -1153,15 +1175,43 @@ int mosaicCell(const QVector<int> &ends, int position) {
 
 } // namespace
 
+QSizeF captureSourceScale(const CaptureData &capture) {
+  if (!capture.sourceScale.isEmpty())
+    return capture.sourceScale;
+  // The logical size of a monitor is rounded, so dividing by it drifts by up
+  // to half a pixel across the screen. Hyprland places windows at the exact
+  // scale.
+  const QSize monitor = capture.monitor.pixelSize;
+  const qreal scale = capture.monitor.scale;
+  const auto axis = [&](int native, int logical) {
+    const bool wholeMonitor =
+        native == monitor.width() || native == monitor.height();
+    return scale > 1.0 && !capture.preserveSourceResolution && wholeMonitor &&
+                   qRound(native / scale) == logical
+               ? scale
+               : native / static_cast<qreal>(logical);
+  };
+  return {axis(capture.source.width(), capture.previewSize.width()),
+          axis(capture.source.height(), capture.previewSize.height())};
+}
+
+QRect captureSourcePixels(const CaptureData &capture, const QRectF &selection) {
+  if (capture.source.isNull() || capture.previewSize.isEmpty())
+    return {};
+  return pixelSelection(capture.source.size(), capture.previewSize,
+                        captureSourceScale(capture), selection);
+}
+
 void prepareRedactionMosaics(QVector<Annotation> &annotations,
                              const QImage &pristine, QSize sourceSize,
-                             QSize logicalSize, const QRectF &selection,
+                             QSize logicalSize, const QSizeF &scale,
+                             const QRectF &selection,
                              const QVector<CutOp> &previous, const CutOp *cut) {
   if (annotations.isEmpty() || sourceSize.isEmpty() || logicalSize.isEmpty())
     return;
-  const QRect crop = pixelSelection(sourceSize, logicalSize, selection);
-  const qreal sx = static_cast<qreal>(sourceSize.width()) / logicalSize.width();
-  const qreal sy = static_cast<qreal>(sourceSize.height()) / logicalSize.height();
+  const QRect crop = pixelSelection(sourceSize, logicalSize, scale, selection);
+  const qreal sx = scale.width();
+  const qreal sy = scale.height();
   const QPointF offset(selection.left() * sx - crop.left(),
                        selection.top() * sy - crop.top());
   struct Mask {
@@ -1757,16 +1807,15 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      BackgroundStyle backgroundStyle, bool imageShadow,
                      CanvasBoundaryMode boundaryMode,
                      const QImage &customBackdrop) {
-  const QRect pixels = pixelSelection(capture, selection);
+  const QRect pixels = captureSourcePixels(capture, selection);
   if (pixels.isEmpty())
     return {};
 
   QImage cropped = capture.source.copy(pixels).convertToFormat(
       QImage::Format_ARGB32_Premultiplied);
-  const qreal sourceScaleX =
-      capture.source.width() / static_cast<qreal>(capture.previewSize.width());
-  const qreal sourceScaleY =
-      capture.source.height() / static_cast<qreal>(capture.previewSize.height());
+  const QSizeF sourceScale = captureSourceScale(capture);
+  const qreal sourceScaleX = sourceScale.width();
+  const qreal sourceScaleY = sourceScale.height();
   // Loaded documents keep their own density; fresh buffers may differ by
   // one pixel because the monitor's logical dimensions are rounded.
   const bool highDpi =
@@ -1778,8 +1827,8 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       !highDpi ||
       (std::abs(capture.source.width() - nativeSize.width()) <= 1 &&
        std::abs(capture.source.height() - nativeSize.height()) <= 1);
-  // Keep an unedited native crop intact instead of resampling its rounded
-  // edges. Other source densities retain the existing normalization path.
+  // Keep a native crop intact, edited or not, instead of resampling its
+  // rounded edges. Other source densities retain the existing normalization path.
   if (nativeDensity && annotations.isEmpty() &&
       (backgroundStyle == BackgroundStyle::None ||
        backgroundStyle == BackgroundStyle::Off)) {
@@ -1794,7 +1843,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       selection.left() * sourceScaleX - pixels.left(),
       selection.top() * sourceScaleY - pixels.top());
   bool resized = false;
-  if (highDpi) {
+  if (!nativeDensity) {
     const QSize impliedSize(std::max(1, qRound(selection.width() * scaleX)),
                             std::max(1, qRound(selection.height() * scaleY)));
     if (cropped.size() != impliedSize) {
@@ -1872,14 +1921,18 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
     // full grown image for the common case where annotations only paint over
     // it, and never copy an image while a painter is active on that device.
     const QImage layerSource = hasSpotlight ? output.copy() : cropped;
-    const QRectF layerBounds = hasSpotlight ? canvas : sourceFrame;
+    // Whole native pixels can end a fraction past the logical canvas.
+    const QRectF outputBounds(-growLeft / scaleX, -growTop / scaleY,
+                              output.width() / scaleX,
+                              output.height() / scaleY);
+    const QRectF layerBounds = hasSpotlight ? outputBounds : sourceFrame;
     QPainter layerPainter(&output);
     layerPainter.setRenderHints(QPainter::Antialiasing |
                                 QPainter::SmoothPixmapTransform |
                                 QPainter::TextAntialiasing);
     layerPainter.translate(growLeft, growTop);
     layerPainter.scale(scaleX, scaleY);
-    layerPainter.setClipRect(canvas);
+    layerPainter.setClipRect(outputBounds);
     paintDefaultLayer(layerPainter, layerSource, layerBounds, annotations);
     layerPainter.end();
     setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
@@ -1924,16 +1977,18 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
   painter.save();
   painter.translate(marginX, marginY);
   painter.scale(scaleX, scaleY);
+  // Whole native pixels can end a fraction past the logical selection.
+  const QRectF croppedBounds(0, 0, cropped.width() / scaleX,
+                             cropped.height() / scaleY);
   if (framedBackground) {
     QPainterPath cardClip;
-    cardClip.addRoundedRect(QRectF(QPointF(), selection.size()),
+    cardClip.addRoundedRect(croppedBounds,
                             kCaptureImageRadius, kCaptureImageRadius);
     painter.setClipPath(cardClip);
   } else {
-    painter.setClipRect(QRectF(QPointF(), selection.size()));
+    painter.setClipRect(croppedBounds);
   }
-  paintDefaultLayer(painter, cropped, QRectF(QPointF(), selection.size()),
-                    annotations);
+  paintDefaultLayer(painter, cropped, croppedBounds, annotations);
   painter.restore();
   painter.end();
   setPngLogicalSize(output, renderedCaptureLogicalSize(capture, output.size()));
@@ -1952,7 +2007,7 @@ QSize renderedCaptureLogicalSize(const CaptureData &capture,
 
 QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
                            const QSize &targetSize) {
-  const QRect pixels = pixelSelection(capture, selection);
+  const QRect pixels = captureSourcePixels(capture, selection);
   if (pixels.isEmpty() || targetSize.isEmpty())
     return {};
   QImage cropped = capture.source.copy(pixels).convertToFormat(
@@ -1964,15 +2019,21 @@ QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
 }
 
 QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions,
-                             const QRectF &selection, const QSizeF &targetSize) {
-  if (image.isNull() || redactions.isEmpty() || selection.isEmpty() ||
-      targetSize.isEmpty())
+                             const CaptureData &capture,
+                             const QRectF &selection) {
+  const QRect pixels = captureSourcePixels(capture, selection);
+  if (image.isNull() || redactions.isEmpty() || pixels.isEmpty())
     return image;
-  const qreal scaleX = targetSize.width() / selection.width();
-  const qreal scaleY = targetSize.height() / selection.height();
-  // The image already starts at the selection origin and redactions are
-  // selection-relative, so scaling alone maps them onto the layer.
-  applyRedactions(image, redactions, scaleX, scaleY);
+  // Map through the native crop, as renderCapture does. The crop starts on a
+  // whole pixel, so a mask placed from the selection could cover a column
+  // here that the export leaves visible.
+  const QSizeF source = captureSourceScale(capture);
+  const qreal zoomX = image.width() / static_cast<qreal>(pixels.width());
+  const qreal zoomY = image.height() / static_cast<qreal>(pixels.height());
+  applyRedactions(
+      image, redactions, source.width() * zoomX, source.height() * zoomY,
+      {(selection.left() * source.width() - pixels.left()) * zoomX,
+       (selection.top() * source.height() - pixels.top()) * zoomY});
   return image;
 }
 
@@ -2927,6 +2988,10 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
     root.insert(QStringLiteral("previewWidth"), log.previewSize.width());
     root.insert(QStringLiteral("previewHeight"), log.previewSize.height());
   }
+  if (!log.sourceScale.isEmpty()) {
+    root.insert(QStringLiteral("sourceScaleX"), log.sourceScale.width());
+    root.insert(QStringLiteral("sourceScaleY"), log.sourceScale.height());
+  }
   root.insert(QStringLiteral("ops"), ops);
 
   QSaveFile file(path);
@@ -2994,6 +3059,11 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
             root.value(QStringLiteral("previewHeight")).toInt());
   if (loaded.previewSize.isEmpty())
     loaded.previewSize = QSize();
+  loaded.sourceScale =
+      QSizeF(root.value(QStringLiteral("sourceScaleX")).toDouble(),
+             root.value(QStringLiteral("sourceScaleY")).toDouble());
+  if (loaded.sourceScale.isEmpty())
+    loaded.sourceScale = QSizeF();
   if (loaded.nextId == 0)
     loaded.nextId = 1;
   if (loaded.nextMarker < 1)
@@ -3197,6 +3267,14 @@ void describeFileCapture(CaptureData &capture, QImage image,
   if (log.previewSize.isValid() &&
       logicalScaleAllowed(image.size(), log.previewSize)) {
     logicalSize = log.previewSize;
+    // The saved size is rounded. Trust the exact scale only if it explains it.
+    const auto fits = [](int native, int logical, qreal scale) {
+      return displayScaleAllowed(scale) &&
+             std::abs(native / scale - logical) <= 1.0;
+    };
+    if (fits(image.width(), logicalSize.width(), log.sourceScale.width()) &&
+        fits(image.height(), logicalSize.height(), log.sourceScale.height()))
+      capture.sourceScale = log.sourceScale;
   }
   if (!logicalSize.isEmpty()) {
     capture.previewSize = logicalSize;
