@@ -623,6 +623,57 @@ bool runStitchChecks() {
     if (rebuilt.convertToFormat(QImage::Format_RGBA8888) != expected)
       return false;
   }
+  // Chrome fixed to the edge being scrolled toward appears once, however much
+  // of the scored quarter it fills: 45 of 200 px here.
+  for (const Axis axis : {Axis::Vertical, Axis::Horizontal}) {
+    for (const bool reverse : {false, true}) {
+      const bool vertical = axis == Axis::Vertical;
+      const auto span = [&](int start, int length) {
+        return vertical ? QRect(0, start, 64, length)
+                        : QRect(start, 0, length, 64);
+      };
+      const auto withBar = [&](QImage image, int start) {
+        QPainter painter(&image);
+        painter.fillRect(span(start, 45), QColor(200, 30, 30));
+        painter.end();
+        return image.convertToFormat(QImage::Format_RGBA8888);
+      };
+      // The texture only varies downwards, so a wide document is its transpose.
+      const QImage tall = makeTexture(64, 400);
+      const QImage doc =
+          vertical ? tall : tall.transformed(QTransform(0, 1, 1, 0, 0, 0));
+      ManualCapture session(axis);
+      for (const int step : {0, 50, 100, 150}) {
+        const int top = reverse ? 150 - step : step;
+        static_cast<void>(
+            session.feed(withBar(doc.copy(span(top, 200)), reverse ? 0 : 155)));
+      }
+      QString error;
+      const QImage expected =
+          withBar(doc.copy(span(0, 350)), reverse ? 0 : 305);
+      if (session.finish(error) != expected)
+        return false;
+    }
+  }
+  // A footer tinted for one frame, like a button under the pointer, is still
+  // one footer by the end.
+  {
+    const QImage doc = makeTexture(64, 400);
+    const auto withBar = [&](int top, int tint, int height = 200) {
+      QImage image = doc.copy(0, top, 64, height);
+      QPainter painter(&image);
+      painter.fillRect(0, height - 45, 64, 45, QColor(200, 30 + tint, 30 - tint));
+      painter.end();
+      return image.convertToFormat(QImage::Format_RGBA8888);
+    };
+    bool ok = false;
+    QString error;
+    StitchAccumulator stitch(withBar(0, 0), Axis::Vertical, ok, error);
+    for (int frame = 1; ok && frame <= 4; ++frame)
+      ok = stitch.pushForward(withBar(frame * 50, frame == 1 ? 3 : 0), 50, error);
+    if (!ok || stitch.finish(error) != withBar(0, 0, 400))
+      return false;
+  }
   // ---- ManualCapture: the live-loop semantics ------------------------------
   {
     using Event = ManualCapture::Event;

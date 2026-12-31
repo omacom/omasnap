@@ -455,7 +455,10 @@ StitchAccumulator::StitchAccumulator(const QImage &first, Axis axis, bool &ok,
   height_ = frame.height;
   axisLen_ = axis == Axis::Vertical ? height_ : width_;
   crossLen_ = axis == Axis::Vertical ? width_ : height_;
-  maxEdge_ = std::min(axisLen_ / 8, kMaxStationaryEdge);
+  // As deep as the matcher looks for fixed chrome: a footer it scores around
+  // but this misses would be repeated in every band.
+  maxEdge_ = axisLen_ / kMaxStationaryScoringEdgeDen;
+  retainedEdge_ = maxEdge_;
   firstRgba_ = copyFrameTight(frame);
   edgeSums_.assign(maxEdge_, 0);
   edgeCounts_.assign(maxEdge_, 0);
@@ -532,9 +535,34 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
   }
 
   // Compute everything before mutating so a bad frame leaves no partial state.
-  const int retainedExtent = delta + maxEdge_;
-  const int sourceAxisStart = std::max(0, axisLen_ - retainedExtent);
   const int crossStep = std::max(1, crossLen_ / 512);
+
+  // Edge observation: trailing depth vs the SAME position in the first frame.
+  auto edgeSums = edgeSums_;
+  auto edgeCounts = edgeCounts_;
+  for (int depth = 0; depth < maxEdge_; ++depth) {
+    const int position = axisLen_ - depth - 1;
+    for (int cross = 0; cross < crossLen_; cross += crossStep) {
+      const int x = axis_ == Axis::Vertical ? cross : position;
+      const int y = axis_ == Axis::Vertical ? position : cross;
+      const std::size_t firstOff = (static_cast<std::size_t>(y) * width_ + x) * 4;
+      const std::size_t otherOff = static_cast<std::size_t>(y) * frame.stride + x * 4;
+      for (int c = 0; c < 3; ++c) {
+        edgeSums[depth] += static_cast<std::uint64_t>(
+            std::abs(static_cast<int>(firstRgba_[firstOff + c]) -
+                     static_cast<int>(frame.bits[otherOff + c])));
+        ++edgeCounts[depth];
+      }
+    }
+  }
+
+  // Keep the rows of the strip seen so far, plus some slack for a shadow above
+  // it. Keeping maxEdge_ rows in every band would multiply the memory of a
+  // capture made in small steps.
+  const int bandEdge =
+      std::min(maxEdge_, stationaryStrip(edgeSums, edgeCounts, kRetainedEdgeError) +
+                             std::min(axisLen_ / 8, kStationaryEdgeSlack));
+  const int sourceAxisStart = std::max(0, axisLen_ - delta - bandEdge);
 
   // Retained tail band.
   TailBand band;
@@ -553,24 +581,6 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
       const std::uint8_t *rowStart =
           frame.bits + static_cast<std::size_t>(y) * frame.stride + sourceAxisStart * 4;
       band.rgba.insert(band.rgba.end(), rowStart, rowStart + bandWidth * 4);
-    }
-  }
-
-  // Edge observation: trailing depth vs the SAME position in the first frame.
-  std::vector<std::uint64_t> edgeSums(maxEdge_, 0), edgeCounts(maxEdge_, 0);
-  for (int depth = 0; depth < maxEdge_; ++depth) {
-    const int position = axisLen_ - depth - 1;
-    for (int cross = 0; cross < crossLen_; cross += crossStep) {
-      const int x = axis_ == Axis::Vertical ? cross : position;
-      const int y = axis_ == Axis::Vertical ? position : cross;
-      const std::size_t firstOff = (static_cast<std::size_t>(y) * width_ + x) * 4;
-      const std::size_t otherOff = static_cast<std::size_t>(y) * frame.stride + x * 4;
-      for (int c = 0; c < 3; ++c) {
-        edgeSums[depth] += static_cast<std::uint64_t>(
-            std::abs(static_cast<int>(firstRgba_[firstOff + c]) -
-                     static_cast<int>(frame.bits[otherOff + c])));
-        ++edgeCounts[depth];
-      }
     }
   }
 
@@ -609,9 +619,10 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
   }
 
   // Commit.
+  edgeSums_ = std::move(edgeSums);
+  edgeCounts_ = std::move(edgeCounts);
+  retainedEdge_ = std::min(retainedEdge_, bandEdge);
   for (int depth = 0; depth < maxEdge_; ++depth) {
-    edgeSums_[depth] += edgeSums[depth];
-    edgeCounts_[depth] += edgeCounts[depth];
     alignedSums_[depth] += alignedSums[depth];
     alignedCounts_[depth] += alignedCounts[depth];
   }
@@ -620,15 +631,15 @@ bool StitchAccumulator::pushOriented(const QImage &image, int delta,
   return true;
 }
 
-int StitchAccumulator::stationaryTrailingStrip() const {
-  if (bands_.empty())
-    return 0;
+int StitchAccumulator::stationaryStrip(
+    const std::vector<std::uint64_t> &sums,
+    const std::vector<std::uint64_t> &counts, double tolerance) {
   int strip = 0;
-  for (int depth = 0; depth < maxEdge_; ++depth) {
-    const double error = edgeCounts_[depth] == 0
+  for (std::size_t depth = 0; depth < sums.size(); ++depth) {
+    const double error = counts[depth] == 0
                              ? kInf
-                             : static_cast<double>(edgeSums_[depth]) / edgeCounts_[depth];
-    if (error > kStationaryEdgeError)
+                             : static_cast<double>(sums[depth]) / counts[depth];
+    if (error > tolerance)
       break;
     ++strip;
   }
@@ -677,7 +688,8 @@ QImage StitchAccumulator::finish(QString &error) {
     return {};
   }
   const int strip = stationaryTrailingStrip();
-  const int trailing = strip + nearStationaryTrailingZone(strip);
+  const int trailing =
+      std::min(retainedEdge_, strip + nearStationaryTrailingZone(strip));
   const int contentExtent = std::max(0, axisLen_ - trailing);
   if (contentExtent == 0) {
     error = QStringLiteral("stationary trailing edge covers the entire capture");

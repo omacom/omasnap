@@ -49,8 +49,11 @@ inline constexpr double kMinConfidence = 1.10;
 inline constexpr double kMinErrorMargin = 0.75;
 inline constexpr int kMaxForwardCandidates = 64;
 inline constexpr int kPathDeltaTolerance = 2;
-inline constexpr int kMaxStationaryEdge = 128;       // accumulator
+inline constexpr int kStationaryEdgeSlack = 128;     // accumulator
 inline constexpr double kStationaryEdgeError = 1.0;
+// Looser, for the rows a band keeps: a footer that changes for a moment can
+// still average out to a fixed one by the end.
+inline constexpr double kRetainedEdgeError = 4.0;
 inline constexpr int kMaxStationaryScoringEdgeDen = 4;
 inline constexpr double kNearStationaryError = 1.0;  // accumulator
 
@@ -282,7 +285,15 @@ private:
     int sourceAxisStart = 0;
     std::vector<std::uint8_t> rgba; // tight RGBA
   };
-  [[nodiscard]] int stationaryTrailingStrip() const;
+  [[nodiscard]] int stationaryTrailingStrip() const {
+    return stationaryStrip(edgeSums_, edgeCounts_, kStationaryEdgeError);
+  }
+  /// Trailing depths whose mean difference from the first frame is within
+  /// the tolerance.
+  [[nodiscard]] static int
+  stationaryStrip(const std::vector<std::uint64_t> &sums,
+                  const std::vector<std::uint64_t> &counts,
+                  double tolerance);
   [[nodiscard]] int nearStationaryTrailingZone(int strip) const;
   [[nodiscard]] bool pushOriented(const QImage &frame, int delta, QString &error);
 
@@ -292,6 +303,8 @@ private:
   Axis axis_;
   bool valid_ = false;
   int width_ = 0, height_ = 0, axisLen_ = 0, crossLen_ = 0, maxEdge_ = 0;
+  /// Deepest trailing strip every retained band still has the rows for.
+  int retainedEdge_ = 0;
   std::vector<std::uint8_t> firstRgba_;
   std::vector<TailBand> bands_;
   int totalDelta_ = 0;
