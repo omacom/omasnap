@@ -434,6 +434,67 @@ bool checkSubpixelCut(QString &error) {
                   QStringLiteral("near-full HiDPI cut"), error);
 }
 
+// At this scale ceil(311 * (467.0 / 311)) is 468. The raster only has
+// 467 pixels. A phantom extra pixel moves a redaction beside the seam.
+bool checkEdgeInsertion(QApplication &application, QString &error) {
+  QImage source(467, 467, QImage::Format_RGB32);
+  source.fill(Qt::yellow);
+  CaptureData capture = fixtureCapture(source);
+  capture.previewSize = {311, 311};
+  capture.monitor.geometry = {0, 0, 311, 311};
+  capture.monitor.pixelSize = source.size();
+  capture.monitor.scale = 467.0 / 311;
+  Annotation mask;
+  mask.id = 1;
+  mask.kind = Annotation::Kind::Redaction;
+  mask.redactionStyle = RedactionStyle::Solid;
+  mask.start = {281, 281};
+  mask.end = {304, 304};
+  Operation annotate;
+  annotate.annotations = {mask};
+  OperationLog log;
+  log.previewSize = capture.previewSize;
+  log.ops = {annotate};
+  log.index = 1;
+  for (const auto axis : {Qt::Vertical, Qt::Horizontal}) {
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+    editor.resize(800, 600);
+    editor.show();
+    application.processEvents();
+    const QImage before = editor.renderCurrentOutput();
+    QTest::keyClick(&editor, Qt::Key_X, Qt::ControlModifier);
+    const auto point = [&](int position) {
+      return axis == Qt::Vertical ? screenOf(editor, position, 100)
+                                  : screenOf(editor, 100, position);
+    };
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::ControlModifier, point(260));
+    QTest::mouseMove(&editor, point(315), 10);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::ControlModifier, point(315));
+    const Operation &op = editor.operationLog().last();
+    if (op.type != Operation::Type::Cut || !op.cut.insert || op.cut.orientation != axis) {
+      error = QStringLiteral("Edge drag did not insert a band");
+      return false;
+    }
+    const QImage expected = insertBand(before, axis, op.cut.sourceStart, 467);
+    if (!checkCut(editor, expected, QStringLiteral("edge insertion"), error))
+      return false;
+    if (op.cut.sourceEnd != 467) {
+      error = QStringLiteral("Edge insertion recorded an extra native pixel");
+      return false;
+    }
+    OperationLog saved = log;
+    saved.ops << op;
+    saved.ops.last().cut.sourceEnd = 468;
+    saved.index = saved.ops.size();
+    CaptureEditor restored(capture, CaptureEditor::CaptureMode::File,
+                           QuickOutputMode::None, saved);
+    if (!checkCut(restored, expected, QStringLiteral("replayed edge insertion"), error))
+      return false;
+  }
+  return true;
+}
+
 } // namespace
 
 bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
@@ -447,7 +508,7 @@ bool runCutMappingSmoke(QApplication &application, const QString &outputRoot,
       !checkPixelatedCut(application, error) ||
       !checkNativeMosaic(application, error) ||
       !checkOverlappingPixelatedCut(error) ||
-      !checkSubpixelCut(error))
+      !checkSubpixelCut(error) || !checkEdgeInsertion(application, error))
     return false;
   if (!saveBmp(source, outputRoot + QStringLiteral("-cut-source.bmp"), error))
     return false;
