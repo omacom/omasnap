@@ -402,6 +402,16 @@ void translateAnnotation(Annotation &annotation, const QPointF &delta) {
   }
 }
 
+QSize foldedSourceSize(QSize size, const QVector<CutOp> &cuts) {
+  for (const CutOp &cut : cuts) {
+    int &extent = cut.orientation == Qt::Horizontal ? size.rheight() : size.rwidth();
+    const int band = cut.sourceEnd - cut.sourceStart;
+    if (band > 0 && (cut.insert || band < extent))
+      extent += cut.insert ? band : -band;
+  }
+  return size;
+}
+
 /// A redaction's mosaic seed; zero is reserved for "not yet seeded".
 quint32 freshRedactionSeed() {
   const quint32 seed = QRandomGenerator::system()->generate();
@@ -840,7 +850,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
       return image;
     }));
   }
-  if (!log.ops.isEmpty()) {
+  if (!log.ops.isEmpty() || log.base.has_value()) {
+    opBase_ = std::move(log.base);
     ops_ = std::move(log.ops);
     opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
     nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
@@ -1040,7 +1051,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     setStatus(QStringLiteral("Capturing screen…"));
   } else if (mode == CaptureMode::Fullscreen || mode == CaptureMode::File) {
     editedMode_ = CaptureMode::Fullscreen;
-    if (ops_.isEmpty())
+    if (ops_.isEmpty() && !opBase_.has_value())
       selection_ = QRectF(QPointF(), capture_.previewSize);
     else
       replayLog();
@@ -2927,6 +2938,7 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  log.base = opBase_;
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -2947,6 +2959,7 @@ bool CaptureEditor::restoreOperationLog(const QString &path, QString &error) {
     return false;
   if (!log.recentId.isEmpty())
     recentId_ = log.recentId;
+  opBase_ = std::move(log.base);
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
   nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
@@ -2957,22 +2970,171 @@ bool CaptureEditor::restoreOperationLog(const QString &path, QString &error) {
   return true;
 }
 
+void CaptureEditor::applyOperation(OperationBase &state, const Operation &op,
+                                   QSize &sourceSize, QSize &logicalSize) const {
+  switch (op.type) {
+  case Operation::Type::Crop: {
+    // Annotation coordinates are relative to the source frame. Preserve
+    // their absolute capture position when a later crop moves that frame,
+    // matching the live crop-handle preview and making undo/reload stable.
+    const QPointF delta = state.selection.topLeft() - op.crop.topLeft();
+    if (!delta.isNull()) {
+      for (Annotation &annotation : state.annotations)
+        translateAnnotation(annotation, delta);
+    }
+    state.selection = op.crop;
+    break;
+  }
+  case Operation::Type::Background:
+    state.background = op.background;
+    state.imageShadow = op.imageShadow;
+    break;
+  case Operation::Type::CanvasBoundary:
+    state.canvasBoundary = op.canvasBoundary;
+    break;
+  case Operation::Type::Annotate:
+    for (const Annotation &annotation : op.annotations)
+      state.annotations.push_back(annotation);
+    break;
+  case Operation::Type::Patch:
+    // A patch is a pick-up: the layer you just changed comes to the top,
+    // same as raiseAnnotation(), so a click-to-raise survives replay.
+    for (const Annotation &annotation : op.annotations) {
+      const auto match = std::ranges::find_if(
+          state.annotations, [&](const Annotation &current) {
+            return current.id != 0 && current.id == annotation.id;
+          });
+      if (match != state.annotations.end()) {
+        Annotation updated = annotation;
+        if (updated.start == match->start && updated.end == match->end &&
+            updated.redactionSeed == match->redactionSeed)
+          updated.redactionMosaic = match->redactionMosaic;
+        state.annotations.erase(match);
+        state.annotations.push_back(std::move(updated));
+      }
+    }
+    break;
+  case Operation::Type::Delete:
+    state.annotations.erase(
+        std::remove_if(state.annotations.begin(), state.annotations.end(),
+                       [&](const Annotation &annotation) {
+                         return op.ids.contains(annotation.id);
+                       }),
+        state.annotations.end());
+    break;
+  case Operation::Type::Cut: {
+    const bool horizontal = op.cut.orientation == Qt::Horizontal;
+    int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
+    int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
+    const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
+    const int band = op.cut.logicalEnd - op.cut.logicalStart;
+    if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
+      break;
+
+    prepareRedactionMosaics(state.annotations, pristineSource_, sourceSize, logicalSize,
+                            state.selection, state.cuts, &op.cut);
+    // The drag rounds outwards independently in native and logical pixels.
+    // Follow the exact source pixels so a fractional cut cannot discard a
+    // redaction that still covers a surviving column or row.
+    const qreal oldScale = static_cast<qreal>(pixels) / logical;
+    // A near-full HiDPI cut can round out to the entire logical extent.
+    // Keep one logical pixel for the surviving native rows or columns.
+    const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
+    pixels += op.cut.insert ? pixelBand : -pixelBand;
+    logical += delta;
+    const qreal newScale = static_cast<qreal>(pixels) / logical;
+    const qreal origin = horizontal ? state.selection.top() : state.selection.left();
+    if (!op.cut.insert) {
+      // Cuts address the whole capture. Layers are relative to this crop.
+      const qreal lo = op.cut.sourceStart / oldScale - origin;
+      const qreal hi = op.cut.sourceEnd / oldScale - origin;
+      // Discard fully removed layers before clamping survivors to the seam.
+      // A label or counter follows its single anchor point.
+      state.annotations.removeIf([&](const Annotation &annotation) {
+        if (annotation.kind == Annotation::Kind::Text ||
+            annotation.kind == Annotation::Kind::Marker) {
+          const qreal anchor = horizontal ? annotation.start.y()
+                                          : annotation.start.x();
+          return anchor >= lo && anchor < hi;
+        }
+        const QRectF bounds = annotationBounds(annotation);
+        const qreal first = horizontal ? bounds.top() : bounds.left();
+        const qreal last = horizontal ? bounds.bottom() : bounds.right();
+        return first >= lo && first < hi && last <= hi;
+      });
+    }
+    const auto shift = [&](QPointF &point) {
+      qreal &value = horizontal ? point.ry() : point.rx();
+      const qreal pixel = (value + origin) * oldScale;
+      const qreal shifted =
+          op.cut.insert
+              ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
+              : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
+      if (shifted != pixel || oldScale != newScale)
+        value = shifted / newScale - origin;
+    };
+    for (Annotation &annotation : state.annotations) {
+      shift(annotation.start);
+      shift(annotation.end);
+      if (annotation.curveControl)
+        shift(*annotation.curveControl);
+      for (QPointF &point : annotation.points)
+        shift(point);
+      for (QPointF &point : annotation.rawPoints)
+        shift(point);
+    }
+    if (horizontal)
+      state.selection.setHeight(std::max<qreal>(1.0, state.selection.height() + delta));
+    else
+      state.selection.setWidth(std::max<qreal>(1.0, state.selection.width() + delta));
+    CutOp applied = op.cut;
+    applied.logicalEnd = applied.logicalStart + std::abs(delta);
+    state.cuts.push_back(applied);
+    break;
+  }
+  }
+}
+
 void CaptureEditor::commitOp(Operation op) {
   if (opIndex_ < ops_.size())
     ops_.resize(opIndex_);
   ops_.push_back(std::move(op));
   constexpr qsizetype maximumOps = 100;
-  while (ops_.size() > maximumOps) {
-    // Replay starts at the full monitor; the first Crop is the selected
-    // region/window. Dropping it leaves annotations in cropped space.
-    if (ops_.constFirst().type == Operation::Type::Crop)
-      ops_.removeAt(1);
-    else
-      ops_.removeFirst();
-    if (opIndex_ > 0)
-      --opIndex_;
+  if (ops_.size() > maximumOps) {
+    // Cap undo depth without losing earlier layers, crops, cuts, or styling:
+    // fold the trimmed prefix into opBase_ so replay starts from that state.
+    const qsizetype overflow = ops_.size() - maximumOps;
+    if (!opBase_)
+      opBase_.emplace();
+    const QSize startSize =
+        pristineLogicalSize_.isEmpty() ? capture_.previewSize
+                                       : pristineLogicalSize_;
+    OperationBase &base = *opBase_;
+    if (base.selection.isEmpty())
+      base.selection = QRectF(QPointF(), QSizeF(startSize));
+    QSize sourceSize = foldedSourceSize(pristineSource_.size(), base.cuts);
+    QSize logicalSize = composedLogicalSize(startSize, base.cuts);
+    for (qsizetype index = 0; index < overflow; ++index) {
+      const Operation &step = ops_.at(index);
+      // A clipped mosaic depends on the pixels before the cut. Keep the
+      // operations needed to rebuild it outside the undo window, never the
+      // sampled grid itself. Backdrop and boundary changes are independent.
+      if (step.type != Operation::Type::Background &&
+          step.type != Operation::Type::CanvasBoundary &&
+          (!base.replay.isEmpty() ||
+           (step.type == Operation::Type::Cut &&
+            std::ranges::any_of(base.annotations, [](const Annotation &layer) {
+              return layer.kind == Annotation::Kind::Redaction &&
+                     layer.redactionStyle == RedactionStyle::Pixelate;
+            })))) {
+        base.replay.push_back(step);
+      } else {
+        applyOperation(base, step, sourceSize, logicalSize);
+      }
+    }
+    ops_.remove(0, overflow);
   }
-  opIndex_ = ops_.size();
+  opIndex_ = static_cast<int>(ops_.size());
   replayLog();
   scheduleSnapshot();
 }
@@ -3135,6 +3297,15 @@ void CaptureEditor::cycleBackground() {
 void CaptureEditor::seedConfiguredBackground(BackgroundStyle style) {
   if (style == BackgroundStyle::None)
     return;
+  if (opBase_) {
+    // A delayed default precedes any backdrop choice already folded.
+    if (!opBase_->background) {
+      opBase_->background = style;
+      replayLog();
+      scheduleSnapshot();
+    }
+    return;
+  }
   Operation op;
   op.type = Operation::Type::Background;
   op.background = style;
@@ -3176,157 +3347,38 @@ void CaptureEditor::replayLog() {
   const QSize startSize =
       pristineLogicalSize_.isEmpty() ? capture_.previewSize
                                      : pristineLogicalSize_;
-  QSize logicalSize = startSize;
-  QSize sourceSize = pristineSource_.size();
-  QRectF selection{QPointF(), QSizeF(startSize)};
-  BackgroundStyle background = BackgroundStyle::None;
-  bool imageShadow = true;
-  CanvasBoundaryMode canvasBoundary = CanvasBoundaryMode::Framed;
-  QVector<Annotation> annotations;
-  QVector<CutOp> cuts;
-  int nextMarker = 1;
-  for (int index = 0; index < opIndex_ && index < ops_.size(); ++index) {
-    const Operation &op = ops_.at(index);
-    switch (op.type) {
-    case Operation::Type::Crop: {
-      // Annotation coordinates are relative to the source frame. Preserve
-      // their absolute capture position when a later crop moves that frame,
-      // matching the live crop-handle preview and making undo/reload stable.
-      const QPointF delta = selection.topLeft() - op.crop.topLeft();
-      if (!delta.isNull()) {
-        for (Annotation &annotation : annotations)
-          translateAnnotation(annotation, delta);
-
-      }
-      selection = op.crop;
-      break;
-    }
-    case Operation::Type::Background:
-      background = op.background;
-      imageShadow = op.imageShadow;
-      break;
-    case Operation::Type::CanvasBoundary:
-      canvasBoundary = op.canvasBoundary;
-      break;
-    case Operation::Type::Annotate:
-      for (const Annotation &annotation : op.annotations)
-        annotations.push_back(annotation);
-      break;
-    case Operation::Type::Patch:
-      // A patch is a pick-up: the layer you just changed comes to the top,
-      // same as raiseAnnotation(), so a click-to-raise survives replay.
-      for (const Annotation &annotation : op.annotations) {
-        const auto match = std::ranges::find_if(
-            annotations, [&](const Annotation &current) {
-              return current.id != 0 && current.id == annotation.id;
-            });
-        if (match != annotations.end()) {
-          Annotation updated = annotation;
-          // Raising a layer or toggling its style keeps the clipped tiles.
-          // Moving or resizing it samples the newly covered area instead.
-          if (updated.start == match->start && updated.end == match->end &&
-              updated.redactionSeed == match->redactionSeed)
-            updated.redactionMosaic = match->redactionMosaic;
-          annotations.erase(match);
-          annotations.push_back(std::move(updated));
-        }
-      }
-      break;
-    case Operation::Type::Delete:
-      annotations.erase(std::remove_if(annotations.begin(), annotations.end(),
-                                       [&](const Annotation &annotation) {
-                                         return op.ids.contains(annotation.id);
-                                       }),
-                        annotations.end());
-      break;
-    case Operation::Type::Cut: {
-      const bool horizontal = op.cut.orientation == Qt::Horizontal;
-      int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
-      int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
-      const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
-      const int band = op.cut.logicalEnd - op.cut.logicalStart;
-      if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
-        break;
-
-      prepareRedactionMosaics(annotations, pristineSource_, sourceSize, logicalSize,
-                              selection, cuts, &op.cut);
-      // The drag rounds outwards independently in native and logical pixels.
-      // Follow the exact source pixels so a fractional cut cannot discard a
-      // redaction that still covers a surviving column or row.
-      const qreal oldScale = static_cast<qreal>(pixels) / logical;
-      // A near-full HiDPI cut can round out to the entire logical extent.
-      // Keep one logical pixel for the surviving native rows or columns.
-      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
-      pixels += op.cut.insert ? pixelBand : -pixelBand;
-      logical += delta;
-      const qreal newScale = static_cast<qreal>(pixels) / logical;
-      const qreal origin = horizontal ? selection.top() : selection.left();
-      if (!op.cut.insert) {
-        // Cuts address the whole capture. Layers are relative to this crop.
-        const qreal lo = op.cut.sourceStart / oldScale - origin;
-        const qreal hi = op.cut.sourceEnd / oldScale - origin;
-        // Discard fully removed layers before clamping survivors to the seam.
-        // A label or counter follows its single anchor point.
-        annotations.removeIf([&](const Annotation &annotation) {
-          if (annotation.kind == Annotation::Kind::Text ||
-              annotation.kind == Annotation::Kind::Marker) {
-            const qreal anchor = horizontal ? annotation.start.y()
-                                            : annotation.start.x();
-            return anchor >= lo && anchor < hi;
-          }
-          const QRectF bounds = annotationBounds(annotation);
-          const qreal first = horizontal ? bounds.top() : bounds.left();
-          const qreal last = horizontal ? bounds.bottom() : bounds.right();
-          return first >= lo && first < hi && last <= hi;
-        });
-      }
-      const auto shift = [&](QPointF &point) {
-        qreal &value = horizontal ? point.ry() : point.rx();
-        const qreal pixel = (value + origin) * oldScale;
-        const qreal shifted =
-            op.cut.insert
-                ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
-                : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
-        if (shifted != pixel || oldScale != newScale)
-          value = shifted / newScale - origin;
-      };
-      for (Annotation &annotation : annotations) {
-        shift(annotation.start);
-        shift(annotation.end);
-        if (annotation.curveControl)
-          shift(*annotation.curveControl);
-        for (QPointF &point : annotation.points)
-          shift(point);
-        for (QPointF &point : annotation.rawPoints)
-          shift(point);
-      }
-      if (horizontal)
-        selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
-      else
-        selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
-      CutOp applied = op.cut;
-      applied.logicalEnd = applied.logicalStart + std::abs(delta);
-      cuts.push_back(applied);
-      break;
-    }
-    }
+  OperationBase state = opBase_.value_or(OperationBase{});
+  if (state.selection.isEmpty())
+    state.selection = QRectF(QPointF(), QSizeF(startSize));
+  QSize sourceSize = foldedSourceSize(pristineSource_.size(), state.cuts);
+  QSize logicalSize = composedLogicalSize(startSize, state.cuts);
+  for (const Operation &step : std::as_const(state.replay))
+    applyOperation(state, step, sourceSize, logicalSize);
+  // Once the last clipped grid disappears, the prefix can be flattened again.
+  if (!state.replay.isEmpty() &&
+      std::ranges::none_of(state.annotations, [](const Annotation &layer) {
+        return !layer.redactionMosaic.colors.isEmpty();
+      })) {
+    state.replay.clear();
+    opBase_ = state;
   }
+  for (int index = 0; index < opIndex_ && index < ops_.size(); ++index)
+    applyOperation(state, ops_.at(index), sourceSize, logicalSize);
 
-  annotations_ = std::move(annotations);
-  backgroundStyle_ = background;
-  imageShadow_ = imageShadow;
-  canvasBoundaryMode_ = canvasBoundary;
-  if (cuts != cuts_) {
-    cuts_ = std::move(cuts);
+  annotations_ = std::move(state.annotations);
+  backgroundStyle_ = state.background.value_or(BackgroundStyle::None);
+  imageShadow_ = state.imageShadow;
+  canvasBoundaryMode_ = state.canvasBoundary;
+  if (state.cuts != cuts_) {
+    cuts_ = std::move(state.cuts);
     refreshComposedCapture();
   }
-  // Use the same native palette before the first cut as during cut replay.
   prepareRedactionMosaics(annotations_, capture_.source, sourceSize, logicalSize,
-                          selection, {});
-  if (!selection.isEmpty())
-    selection_ = selection;
+                          state.selection, {});
+  if (!state.selection.isEmpty())
+    selection_ = state.selection;
   refreshCanvasRect();
-  nextMarker = 1;
+  int nextMarker = 1;
   for (const Annotation &annotation : annotations_) {
     if (annotation.kind == Annotation::Kind::Marker)
       nextMarker = std::max(nextMarker, annotation.number + 1);
@@ -3602,10 +3654,12 @@ void CaptureEditor::enterEdit(QString status) {
   setStatus(std::move(status));
   updatePointerCursor();
   const QRectF full(QPointF(), capture_.previewSize);
-  const bool hasCrop = std::any_of(
-      ops_.cbegin(),
-      ops_.cbegin() + std::min(opIndex_, static_cast<int>(ops_.size())),
-      [](const Operation &op) { return op.type == Operation::Type::Crop; });
+  const bool hasCrop =
+      opBase_.has_value() ||
+      std::any_of(
+          ops_.cbegin(),
+          ops_.cbegin() + std::min(opIndex_, static_cast<int>(ops_.size())),
+          [](const Operation &op) { return op.type == Operation::Type::Crop; });
   if (!hasCrop && !selection_.isEmpty() && selection_ != full)
     commitCrop(selection_);
   else
@@ -6970,6 +7024,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   pristineSource_ = capture_.source;
   pristineLogicalSize_ = capture_.previewSize;
   cuts_.clear();
+  opBase_ = std::move(log.base);
   ops_ = std::move(log.ops);
   opIndex_ = std::clamp(log.index, 0, static_cast<int>(ops_.size()));
   nextAnnotationId_ = std::max<quint64>(log.nextId, 1);
@@ -6984,7 +7039,7 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   editedMode_ = kind;
   selectedAnnotation_ = -1;
   selectedAnnotations_.clear();
-  if (ops_.isEmpty())
+  if (ops_.isEmpty() && !opBase_.has_value())
     selection_ = QRectF(QPointF(), capture_.previewSize);
   else
     replayLog();
@@ -7015,6 +7070,7 @@ void CaptureEditor::returnToSelect() {
   dismissOcrOverlay();
   // Everything edited derives from the op log; an empty log is the untouched
   // screen again.
+  opBase_.reset();
   ops_.clear();
   opIndex_ = 0;
   replayLog();
