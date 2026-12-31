@@ -10330,6 +10330,77 @@ bool runGrownCanvasSelectAllChromeSmoke(QApplication &application,
   return true;
 }
 
+bool checkDuplicateSelection(const CaptureData &capture, QString &error) {
+  OperationLog log;
+  const auto add = [&](Annotation::Kind kind, QPoint start, QPoint end,
+                       int number = 0) {
+    Annotation layer;
+    layer.kind = kind;
+    layer.start = start;
+    layer.end = end;
+    layer.color = Qt::red;
+    layer.number = number;
+    layer.id = log.nextId++;
+    Operation op;
+    op.annotations = {layer};
+    log.ops.push_back(op);
+  };
+  add(Annotation::Kind::Rectangle, {20, 90}, {110, 140});
+  add(Annotation::Kind::Marker, {200, 120}, {}, 1);
+  add(Annotation::Kind::Line, {270, 40}, {320, 80}); // Not selected.
+  add(Annotation::Kind::Marker, {350, 120}, {}, 2);
+  add(Annotation::Kind::Redaction, {420, 90}, {520, 150});
+  log.index = log.ops.size();
+  CaptureEditor editor(capture, CaptureEditor::CaptureMode::File,
+                       QuickOutputMode::None, log);
+  editor.resize(1000, 800);
+  editor.show();
+  QApplication::processEvents();
+  const QImage before = editor.renderCurrentOutput();
+  QTest::keyClick(&editor, Qt::Key_V);
+  // Select in reverse paint order. Only the rectangle needs to flip right.
+  for (QPoint point : {QPoint(460, 120), QPoint(350, 120), QPoint(200, 120),
+                       QPoint(70, 90)})
+    QTest::mouseClick(&editor, Qt::LeftButton, Qt::ControlModifier,
+                      editor.annotationPointToWidgetForTest(point).toPoint());
+  if (editor.selectedCountForTest() != 4) {
+    error = QStringLiteral("Could not select four layers for Alt+D");
+    return false;
+  }
+  QTest::keyClick(&editor, Qt::Key_D, Qt::AltModifier);
+  const auto &layers = editor.currentAnnotationsForTest();
+  if (editor.selectedCountForTest() != 4 || editor.operationIndex() != 6 ||
+      layers.size() != 9 || layers.at(5).start != QPointF(120, 190) ||
+      layers.at(6).start != QPointF(300, 220) || layers.at(6).number != 3 ||
+      layers.at(7).start != QPointF(450, 220) || layers.at(7).number != 4 ||
+      layers.at(8).start != QPointF(520, 190) || layers.at(8).redactionSeed == 0) {
+    error = QStringLiteral("Alt+D lost the selection, relative layout or marker order");
+    return false;
+  }
+  const QImage after = editor.renderCurrentOutput();
+  if (!editor.waitForSnapshot() || !loadOperationLog(editor.workingLogPath(), log, error))
+    return false;
+  CaptureEditor reopened(capture, CaptureEditor::CaptureMode::File,
+                         QuickOutputMode::None, log);
+  reopened.setSuppressSnapshots(true);
+  if (reopened.renderCurrentOutput() != after) {
+    error = QStringLiteral("Reopening lost duplicated layers");
+    return false;
+  }
+  QTest::keyClick(&reopened, Qt::Key_Z, Qt::ControlModifier);
+  QTest::keyClick(&editor, Qt::Key_Delete);
+  if (reopened.renderCurrentOutput() != before || editor.renderCurrentOutput() != before) {
+    error = QStringLiteral("Undo or Delete did not remove just the copies");
+    return false;
+  }
+  QTest::keyClick(&reopened, Qt::Key_Y, Qt::ControlModifier);
+  if (reopened.renderCurrentOutput() != after) {
+    error = QStringLiteral("Redo lost duplicated layers");
+    return false;
+  }
+  return true;
+}
+
 /** Runs the interaction and rendering smoke checks. */
 bool runDuplicateLayerSmoke(QApplication &application, QString &error) {
   CaptureData capture;
@@ -10472,7 +10543,7 @@ bool runDuplicateLayerSmoke(QApplication &application, QString &error) {
 
   editor.close();
   QFile::remove(snapshotPath);
-  return true;
+  return checkDuplicateSelection(capture, error);
 }
 
 /** Runs the interaction and rendering smoke checks. */
