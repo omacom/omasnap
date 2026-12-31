@@ -12,9 +12,9 @@ From `CMakeLists.txt`, this is the entire list:
 |---|---|
 | **Qt6** (Concurrent, Core, Gui, Test, Widgets) 6.8+ | Everything: windowing, painting, the editor UI, the worker-pool threading model ([threading.md](threading.md)), the test harness |
 | **LayerShellQt** | Layer-shell surfaces (the capture overlay and editor) |
-| **wayland-client** (pkg-config) | Raw protocol client code (`ext-image-copy-capture`, `zwlr_virtual_pointer_v1`) that LayerShellQt/QtWayland don't expose |
+| **wayland-client** (pkg-config) | Raw protocol client code (`ext-image-copy-capture`, `ext-data-control-v1`, `zwlr_virtual_pointer_v1`) that LayerShellQt/QtWayland don't expose |
 | **libdeflate** (pkg-config) | Fast lossless PNG compression and CRCs for 8-bit screenshots; avoids seconds of Qt/zlib encoding before a 6K preview can appear |
-| **wayland-scanner** + protocol XML | Generates the C bindings for the above at build time; not a runtime dependency |
+| **wayland-scanner** + protocol XML (`wayland-protocols` ≥ 1.39) | Generates the C bindings for the above at build time; not a runtime dependency |
 
 That's it. No JSON library (Qt's `QJsonDocument` handles `hyprctl -j`
 output), no HTTP,
@@ -48,7 +48,7 @@ no user-visible benefit.
 | Process | Used for | Required? |
 |---|---|---|
 | `hyprctl` | Monitor/window discovery (`-j` JSON), floating pin placement, natural-scroll policy query | Yes — see [platform-scope.md](platform-scope.md) |
-| `wl-copy` / `wl-paste` | Writing PNG/text to the Wayland clipboard, and verifying the write | Yes |
+| `wl-copy` / `wl-paste` | Writing text (and single-type PNG fallback) to the Wayland clipboard, verifying image copies, and reading `--clipboard` | Yes |
 | `xdg-open` | Opening a screenshot's containing folder in the default file browser | For Show in folder |
 | `xdg-mime` / `busctl` | Resolve the default folder application and ask it to select the screenshot with `FileManager1.ShowItems` | Optional — falls back to `xdg-open` |
 | `tesseract` | OCR text recognition | Only if OCR is used; missing tesseract fails just that action |
