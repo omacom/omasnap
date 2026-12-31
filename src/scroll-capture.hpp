@@ -36,6 +36,7 @@
 #include <utility>
 #include <optional>
 
+class QApplication;
 class QWindow;
 
 namespace LayerShellQt {
@@ -68,11 +69,39 @@ class Window;
   int x = region.center().x() - totalW / 2;
   x = std::clamp(x, 12, std::max(12, surface.width() - totalW - 12));
   int y = region.bottom() + 18;
-  if (y + pillHeight > surface.height() - 12)
+  // The status pill rides below the row (12 gap + 30 tall), so the row only
+  // settles below when that column fits too; otherwise the whole chrome
+  // moves above the region.
+  if (y + pillHeight + 42 > surface.height() - 12)
     y = region.top() - pillHeight - 18;
   if (y < 12)
     y = 12;
   return QRect(x + index * (pillWidth + gap), y, pillWidth, pillHeight);
+}
+
+/// The status pill sits next to the button row when there is room for it.
+[[nodiscard]] inline QRect statusPillSlot(const QRect &surface,
+                                          const QRect &region,
+                                          const QRect &buttonRow,
+                                          const QSize &pillSize) {
+  constexpr int kGap = 12;
+  constexpr int kMargin = 12;
+  const int height = pillSize.height();
+  int x = buttonRow.center().x() - pillSize.width() / 2;
+  x = std::clamp(x, kMargin,
+                 std::max(kMargin, surface.width() - pillSize.width() -
+                                       kMargin));
+  const auto fits = [&](int y) {
+    const QRect candidate(x, y, pillSize.width(), height);
+    return y >= kMargin && y + height <= surface.height() - kMargin &&
+           !candidate.intersects(region) && !candidate.intersects(buttonRow);
+  };
+  int y = buttonRow.bottom() + kGap;
+  if (!fits(y))
+    y = buttonRow.top() - kGap - height;
+  if (!fits(y))
+    return {};
+  return QRect(x, y, pillSize.width(), height);
 }
 
 /// The scroll-capture state of the capture overlay, hosted inside the editor
@@ -136,6 +165,7 @@ private:
   struct Worker;
 
   friend bool runScrollStartupSmoke(QString &error);
+  friend bool runStatusPillSmoke(QApplication &application, QString &error);
   void startCapture(Mode mode, stitch::Axis axis);
   void startManualCapture();
   void startInjector(bool continuing);
