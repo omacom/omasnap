@@ -48,6 +48,13 @@ stack. Its private metadata points to the saved PNG for Reveal and Copy path;
 expiry removes only the runtime copy. An originating preview or pin closes once
 its replacement is ready. Cancelling the chooser or failing to save keeps editing open.
 
+With `[output] logical_size = true`, the output worker downsamples the
+completed raster after redaction and annotation. Copy, Save and Save As
+share the flattened image's existing logical dimensions.
+The PNG then opens at 1×, so exporting it again leaves the pixels alone.
+The editable source, OCR input, previews and pins retain
+native resolution. Native output remains the default.
+
 Every completed capture also keeps a private source, operation log, and rendered
 thumbnail in the five-entry recents shelf, including untouched timed previews,
 quick output, explicit pins, and editors dismissed with `Esc`. Preview expiry
@@ -64,6 +71,11 @@ dismisses the annotator, and updates the pin's rendered preview. Reopening reads
 the source and log, so undo still works. Copying, dragging, or revealing the pin
 shares only the rendered preview. The pin handoff never overwrites the original user file,
 and the last pin/editor owner removes the private source, log, and preview together.
+
+Editable screenshots record the monitor scale alongside the rounded logical
+canvas size. Logical exports use that scale on reopen so a fractional crop
+keeps its original output dimensions. Native exports still use the loaded
+source resolution.
 
 Scrolling captures retain the monitor's scale when they become editable
 documents. Their native pixels stay intact; only the logical presentation size

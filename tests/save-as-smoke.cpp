@@ -2,6 +2,9 @@
 #include "save-as-smoke.hpp"
 #include "capture.hpp"
 #include "editor.hpp"
+#include "output-config.hpp"
+#include "png.hpp"
+#include <QDir>
 #include "recent-snaps.hpp"
 #include "pin-file.hpp"
 
@@ -435,6 +438,35 @@ bool runSaveAsSmoke(QString &error) {
     editor.reset();
     if (QImage(output).isNull()) {
       error = QStringLiteral("Destroying editor interrupted accepted Save As output");
+      return false;
+    }
+  }
+  {
+    const QByteArray previousConfig = qgetenv("XDG_CONFIG_HOME");
+    const auto restoreConfig = qScopeGuard([&] {
+      if (previousConfig.isNull())
+        qunsetenv("XDG_CONFIG_HOME");
+      else
+        qputenv("XDG_CONFIG_HOME", previousConfig);
+    });
+    qputenv("XDG_CONFIG_HOME", directory.path().toUtf8());
+    QDir().mkpath(directory.filePath(QStringLiteral("omasnap")));
+    QFile config(defaultConfigPath());
+    if (!config.open(QIODevice::WriteOnly) ||
+        config.write("[output]\nlogical_size=true\n") < 0)
+      return false;
+    config.close();
+    const QString output = directory.filePath(QStringLiteral("logical.png"));
+    CaptureEditor editor(capture, CaptureEditor::CaptureMode::File);
+    preparePreview(editor);
+    const QImage native = editor.renderCurrentOutput();
+    editor.saveAsToPath(output);
+    editor.saveAsFuture_.waitForFinished();
+    const QImage saved(output);
+    if (saved.size() != pngLogicalSize(native) || saved.size() == native.size() ||
+        pngLogicalSize(saved) != saved.size() || previews.isEmpty() ||
+        QImage(previews.last()).size() != native.size()) {
+      error = QStringLiteral("Logical Save As changed the native preview or exported size");
       return false;
     }
   }

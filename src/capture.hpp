@@ -46,6 +46,8 @@ struct CaptureData {
   QVector<WindowTarget> windows;
   /** Loaded documents retain their exact pixel dimensions during rendering. */
   bool preserveSourceResolution = false;
+  /// Exact display scale from a reopened editable screenshot, if known.
+  qreal originalScale = 0.0;
 };
 
 enum class BackgroundStyle {
@@ -160,6 +162,8 @@ struct OperationLog {
   /// Durable PNG represented by a rendered preview. A returned pin document
   /// sets this only after its replacement saved preview has been launched.
   QString savedPath = {};
+  /// The rounded preview dimensions alone cannot recover fractional scale.
+  qreal captureScale = 0.0;
 
   bool operator==(const OperationLog &) const = default;
 };

@@ -357,6 +357,8 @@ directory = ~/Pictures/Captures
 # Filename pattern, without extension (.png is appended).
 # Default: screenshot-{date}_{time}-{app}
 filename = screenshot-{date}_{time}-{app}
+# Optional: Copy/Save at logical size on scaled monitors. Default: false.
+logical_size = false
 
 [colors]
 # Up to eight preset colors for the palette, and the initial custom color.
@@ -374,6 +376,14 @@ image = ~/Pictures/backdrops/desk.jpg
 # effect once `image` above loads successfully.
 default = custom
 ```
+
+Set `logical_size = true` under `[output]` to export at the size shown on
+screen. A 600-pixel-wide capture at 2× becomes 300 pixels wide. Copy, Save,
+Save As and quick output use the same dimensions, including
+annotations and backdrops. Omasnap rounds fractional dimensions to the nearest
+pixel. Editing, OCR, previews, pins and the recents shelf keep the native
+source. An ordinary image without Omasnap's logical size tag keeps its pixel
+dimensions, regardless of print DPI.
 
 Filename tokens:
 

@@ -10,6 +10,7 @@
 #include "icons.hpp"
 #include "eyedropper.hpp"
 #include "output-config.hpp"
+#include "output-image.hpp"
 #include "overlay-chrome.hpp"
 #include "palette-config.hpp"
 #include "recent-snaps.hpp"
@@ -2927,6 +2928,10 @@ QString CaptureEditor::workingLogPath() const {
 OperationLog CaptureEditor::currentOperationLog() const {
   OperationLog log{ops_, opIndex_, nextAnnotationId_, nextMarker_,
                    pristineLogicalSize_, recentId_};
+  if (capture_.preserveSourceResolution)
+    log.captureScale = capture_.originalScale;
+  else if (capture_.monitor.scale > 1.0)
+    log.captureScale = capture_.monitor.scale;
   // Quick capture skips enterEdit(), where the initial crop is normally
   // committed. Retain that selection so the shelf reopens the captured area.
   if (phase_ == Phase::Export && !selection_.isEmpty() &&
@@ -4276,13 +4281,17 @@ void CaptureEditor::finish(OutputMode mode) {
       if (!workingSource.isEmpty())
         QFile::remove(workingSource);
     };
-    const QImage image = renderCapture(captureCopy, selection, annotations,
-                                       background, imageShadow,
-                                       canvasBoundary, backdrop);
+    const OutputConfig config = loadOutputConfig(defaultConfigPath());
+    const CaptureData output = captureForOutput(captureCopy, config.logicalSize);
+    const QImage native = renderCapture(output, selection, annotations,
+                                        background, imageShadow,
+                                        canvasBoundary, backdrop);
+    const QSize logicalSize = renderedCaptureLogicalSize(output, native.size());
+    const QImage image = prepareOutputImage(native, logicalSize, config.logicalSize);
     const auto retainAfterOutput = qScopeGuard([&] {
       startupTimingMark("capture output ready");
       completion.addResult(result);
-      const bool remembered = rememberCapture(recent, source, log, image, previous);
+      const bool remembered = rememberCapture(recent, source, log, native, previous);
       // An unsuccessful shelf write must not delete the recovery document.
       if (remembered && result.error.isEmpty()) {
         cleanWorkingDocument();
@@ -4295,13 +4304,17 @@ void CaptureEditor::finish(OutputMode mode) {
           qWarning().noquote() << recoveryError;
       }
     });
-    const bool autosave = mode == OutputMode::CopyAndPreview &&
-                          loadOutputConfig(defaultConfigPath()).autosave;
+    const bool autosave = mode == OutputMode::CopyAndPreview && config.autosave;
     if (mode == OutputMode::CopyAndPreview && !autosave) {
       pendingClipboardCopy.waitForFinished();
-      static_cast<void>(launchPinnedCapture(
-          image, renderedCaptureLogicalSize(captureCopy, image.size()),
-          true, PinLifetime::Timed, result.error, launcher, log.recentId));
+      const bool resized = image.size() != native.size();
+      if (resized && !copyImageToClipboard(image, result.error))
+        return;
+      const QString pin = launchPinnedCapture(
+          native, logicalSize, !resized, PinLifetime::Timed,
+          result.error, launcher, log.recentId);
+      if (pin.isEmpty() && resized)
+        result.error.prepend(QStringLiteral("Screenshot copied, but "));
       return;
     }
     const QString exportPath = temporaryExportPath();
@@ -4333,7 +4346,7 @@ void CaptureEditor::finish(OutputMode mode) {
       const bool preview = (savedPreview || autosave) && !notifySavedCaptures();
       if (preview) {
         const QString pin = launchPinnedCapture(
-            image, renderedCaptureLogicalSize(captureCopy, image.size()), false,
+            native, logicalSize, false,
             PinLifetime::Timed, result.error, launcher, log.recentId, result.saved);
         if (pin.isEmpty()) {
           result.error = QStringLiteral("Saved to %1, but could not show its preview: %2")
