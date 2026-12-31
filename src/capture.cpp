@@ -2180,7 +2180,7 @@ QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
     QFile::remove(sourcePath);
     return targetPath;
   }
-  error = QStringLiteral("Could not move screenshot snapshot to: %1")
+  error = QStringLiteral("Could not save screenshot to: %1")
               .arg(targetPath);
   return {};
 }

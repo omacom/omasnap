@@ -414,6 +414,8 @@ int main(int argc, char **argv) {
                                               BackgroundStyle::None);
     if (!quickOutput(output, quickOutputMode, outputError, capture.previewSize)) {
       qCritical().noquote() << outputError;
+      sendCaptureNotification(
+          QStringLiteral("Screenshot failed: %1").arg(outputError));
       return 1;
     }
     return 0;
