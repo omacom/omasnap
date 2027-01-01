@@ -840,18 +840,44 @@ QSize orientedSize(QSize size, const QTransform &orientation) {
   return orientation.m11() == 0 ? size.transposed() : size;
 }
 
-void applyCutToPixelCrop(QRect &crop, QSize size, const CutOp &cut) {
+// Advance the sizes used to normalize the next cut. The raster worker and
+// editor replay must apply the same cuts to those sizes in the same order.
+bool normalizeCut(CutOp &cut, QSize &sourceSize, QSize &logicalSize) {
   const bool horizontal = cut.orientation == Qt::Horizontal;
-  const int extent = horizontal ? size.height() : size.width();
-  const int start = std::clamp(cut.sourceStart, 0, extent);
-  const int end = std::clamp(cut.sourceEnd, start, extent);
-  const int band = end - start;
-  // Match the native raster's clamping and its empty/full removal guards.
-  if (band == 0 || (!cut.insert && band == extent))
-    return;
+  int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
+  int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
+  if (pixels <= 0 || logical <= 0)
+    return false;
+  cut.sourceStart = std::clamp(cut.sourceStart, 0, pixels);
+  cut.sourceEnd = std::clamp(cut.sourceEnd, cut.sourceStart, pixels);
+  const int pixelBand = cut.sourceEnd - cut.sourceStart;
+  const qint64 logicalBand = static_cast<qint64>(cut.logicalEnd) - cut.logicalStart;
+  if (pixelBand == 0 || logicalBand <= 0 || (!cut.insert && pixelBand == pixels))
+    return false;
+  if (cut.insert) {
+    if (pixelBand > std::numeric_limits<int>::max() - pixels ||
+        logicalBand > std::numeric_limits<int>::max() - logical)
+      return false;
+    pixels += pixelBand;
+    logical += static_cast<int>(logicalBand);
+  } else {
+    // Outward logical rounding can cover the entire axis while native
+    // pixels still survive. Keep at least one logical pixel for them.
+    const int band = static_cast<int>(std::min<qint64>(logicalBand, logical - 1));
+    cut.logicalEnd = cut.logicalStart + band;
+    pixels -= pixelBand;
+    logical -= band;
+  }
+  return true;
+}
+
+void applyCutToPixelCrop(QRect &crop, const CutOp &cut) {
   if (crop.isEmpty())
     return;
 
+  const bool horizontal = cut.orientation == Qt::Horizontal;
+  const int start = cut.sourceStart;
+  const int band = cut.sourceEnd - start;
   int first = horizontal ? crop.y() : crop.x();
   int last = first + (horizontal ? crop.height() : crop.width());
   if (cut.insert) {
@@ -3159,10 +3185,16 @@ void CaptureEditor::requestRotationReplay(OperationLog log, QString status,
 void CaptureEditor::startRotationRaster() {
   const OperationLog &log = rotationReplay_->log;
   const QTransform orientation = orientationAt(log.ops, log.index);
+  QSize sourceSize = orientedSize(pristineSource_.size(), orientation);
+  QSize logicalSize = orientedSize(pristineLogicalSize_, orientation);
   QVector<CutOp> cuts;
   for (int i = 0; i < log.index; ++i) {
-    if (log.ops.at(i).type == Operation::Type::Cut)
-      cuts.push_back(log.ops.at(i).cut);
+    const Operation &op = log.ops.at(i);
+    if (op.type != Operation::Type::Cut)
+      continue;
+    CutOp cut = op.cut;
+    if (normalizeCut(cut, sourceSize, logicalSize))
+      cuts.push_back(cut);
   }
   const QImage original = pristineSource_;
   rotationWatcher_.setFuture(QtConcurrent::run([original, orientation, cuts] {
@@ -3519,37 +3551,35 @@ void CaptureEditor::replayLog() {
       break;
     case Operation::Type::Cut: {
       const bool horizontal = op.cut.orientation == Qt::Horizontal;
-      int &pixels = horizontal ? sourceSize.rheight() : sourceSize.rwidth();
-      int &logical = horizontal ? logicalSize.rheight() : logicalSize.rwidth();
-      const int pixelBand = op.cut.sourceEnd - op.cut.sourceStart;
-      const int band = op.cut.logicalEnd - op.cut.logicalStart;
-      if (pixelBand <= 0 || band <= 0 || (!op.cut.insert && pixelBand >= pixels))
+      const QSize beforeSource = sourceSize;
+      const QSize beforeLogical = logicalSize;
+      CutOp cut = op.cut;
+      if (!normalizeCut(cut, sourceSize, logicalSize))
         break;
 
       // Cut coordinates and mosaic samples refer to the already oriented raster.
       const QImage &base = orientation_.isIdentity() ? pristineSource_ : rotatedSource_;
       const QRect bounds = !cropOrientation.isIdentity()
                                ? pixelCrop
-                               : capturePixelSelection(logicalSize, sourceSize, selection);
-      prepareRedactionMosaics(annotations, base, sourceSize, logicalSize,
-                              selection, bounds, cuts, &op.cut);
+                               : capturePixelSelection(beforeLogical, beforeSource, selection);
+      prepareRedactionMosaics(annotations, base, beforeSource, beforeLogical,
+                              selection, bounds, cuts, &cut);
       if (!cropOrientation.isIdentity())
-        applyCutToPixelCrop(pixelCrop, sourceSize, op.cut);
+        applyCutToPixelCrop(pixelCrop, cut);
       // The drag rounds outwards independently in native and logical pixels.
       // Follow the exact source pixels so a fractional cut cannot discard a
       // redaction that still covers a surviving column or row.
-      const qreal oldScale = static_cast<qreal>(pixels) / logical;
-      // A near-full HiDPI cut can round out to the entire logical extent.
-      // Keep one logical pixel for the surviving native rows or columns.
-      const int delta = op.cut.insert ? band : -std::min(band, logical - 1);
-      pixels += op.cut.insert ? pixelBand : -pixelBand;
-      logical += delta;
+      const int oldPixels = horizontal ? beforeSource.height() : beforeSource.width();
+      const int oldLogical = horizontal ? beforeLogical.height() : beforeLogical.width();
+      const int pixels = horizontal ? sourceSize.height() : sourceSize.width();
+      const int logical = horizontal ? logicalSize.height() : logicalSize.width();
+      const qreal oldScale = static_cast<qreal>(oldPixels) / oldLogical;
       const qreal newScale = static_cast<qreal>(pixels) / logical;
       const qreal origin = horizontal ? selection.top() : selection.left();
-      if (!op.cut.insert) {
+      if (!cut.insert) {
         // Cuts address the whole capture. Layers are relative to this crop.
-        const qreal lo = op.cut.sourceStart / oldScale - origin;
-        const qreal hi = op.cut.sourceEnd / oldScale - origin;
+        const qreal lo = cut.sourceStart / oldScale - origin;
+        const qreal hi = cut.sourceEnd / oldScale - origin;
         // Discard fully removed layers before clamping survivors to the seam.
         // A label or counter follows its single anchor point.
         annotations.removeIf([&](const Annotation &annotation) {
@@ -3565,13 +3595,14 @@ void CaptureEditor::replayLog() {
           return first >= lo && first < hi && last <= hi;
         });
       }
+      const int pixelBand = cut.sourceEnd - cut.sourceStart;
       const auto shift = [&](QPointF &point) {
         qreal &value = horizontal ? point.ry() : point.rx();
         const qreal pixel = (value + origin) * oldScale;
         const qreal shifted =
-            op.cut.insert
-                ? shiftForInsert(pixel, op.cut.sourceStart, pixelBand)
-                : shiftForCut(pixel, op.cut.sourceStart, op.cut.sourceEnd);
+            cut.insert
+                ? shiftForInsert(pixel, cut.sourceStart, pixelBand)
+                : shiftForCut(pixel, cut.sourceStart, cut.sourceEnd);
         if (shifted != pixel || oldScale != newScale)
           value = shifted / newScale - origin;
       };
@@ -3585,13 +3616,12 @@ void CaptureEditor::replayLog() {
         for (QPointF &point : annotation.rawPoints)
           shift(point);
       }
+      const int delta = logical - oldLogical;
       if (horizontal)
         selection.setHeight(std::max<qreal>(1.0, selection.height() + delta));
       else
         selection.setWidth(std::max<qreal>(1.0, selection.width() + delta));
-      CutOp applied = op.cut;
-      applied.logicalEnd = applied.logicalStart + std::abs(delta);
-      cuts.push_back(applied);
+      cuts.push_back(cut);
       break;
     }
     }

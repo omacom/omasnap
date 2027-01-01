@@ -501,6 +501,48 @@ bool runRotationSmoke(QString &error) {
     }
   }
 
+  {
+    // At 2× scale the second cut rounds to the full remaining logical
+    // width, but leaves one native column on each side.
+    const QImage original = pattern({64, 160});
+    OperationLog log;
+    log.previewSize = {32, 80};
+    describeFileCapture(capture, original, log);
+    Operation rotate;
+    rotate.type = Operation::Type::RotateClockwise;
+    Operation cut;
+    cut.type = Operation::Type::Cut;
+    cut.cut = {Qt::Vertical, 16, 24, 8, 12};
+    log.ops = {rotate, cut};
+    cut.cut = {Qt::Vertical, 1, 151, 0, 76};
+    log.ops.push_back(cut);
+    log.index = log.ops.size();
+    const QString path = directory.filePath(QStringLiteral("near-full-cut.json"));
+    OperationLog saved;
+    if (!saveOperationLog(path, log, error) ||
+        !loadOperationLog(path, saved, error))
+      return false;
+    CaptureEditor reopened(capture, Mode::File, QuickOutputMode::None, saved);
+    reopened.setSuppressSnapshots(true);
+    if (!check(settled(reopened) && !reopened.rotationLoading_,
+               "Reopening an oriented document with near-full cut stalled"))
+      return false;
+
+    const auto raster = reopened.rotationWatcher_.future().result();
+    const QImage expected = removeBand(
+        removeBand(turned(original), Qt::Vertical, 16, 24),
+        Qt::Vertical, 1, 151);
+    // Recomposition would allocate a different QImage even with identical pixels.
+    if (!check(raster.composed.cacheKey() == reopened.capture_.source.cacheKey(),
+               "Replaying a near-full cut replaced the worker's raster") ||
+        !check(raster.cuts == reopened.cuts_ &&
+                   reopened.capture_.previewSize == QSize(1, 32) &&
+                   reopened.renderCurrentOutput() == expected &&
+                   reopened.operationLog() == log.ops,
+               "Near-full cut did not retain the pixels, logical size or saved history"))
+      return false;
+  }
+
   for (const bool nativeCapture : {false, true}) {
     const QSize logical(80, 60);
     const QImage original = pattern(nativeCapture ? QSize(120, 90) : QSize(121, 91));
