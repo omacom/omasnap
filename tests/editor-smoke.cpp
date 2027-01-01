@@ -5996,6 +5996,78 @@ bool runAsyncCaptureRegionSmoke(QApplication &application, QString &error) {
   return true;
 }
 
+/** Checks window picking from compositor metadata through the rendered crop. */
+bool runWindowVisibilitySmoke(QString &error) {
+  QImage source(800, 600, QImage::Format_RGB32);
+  for (int y = 0; y < source.height(); ++y)
+    for (int x = 0; x < source.width(); ++x)
+      source.setPixel(x, y, qRgb(x % 255, y % 255, 0x67));
+  CaptureData capture;
+  capture.monitor.name = QStringLiteral("TEST");
+  capture.monitor.geometry = source.rect();
+  capture.monitor.pixelSize = source.size();
+  capture.previewSize = source.size();
+  capture.monitor.workspaceId = 7;
+  capture.source = source;
+
+  const QByteArray front = R"({"workspace":{"id":7},"at":[24,24],"size":[752,552],"title":"Front","visible":true,"fullscreen":1})";
+  const QByteArray covered = R"({"workspace":{"id":7},"at":[420,90],"size":[320,260],"title":"Covered","mapped":true,"hidden":false,"visible":false})";
+  const QByteArray floating = R"({"workspace":{"id":7},"at":[540,100],"size":[160,180],"title":"Floating","floating":true,"visible":true})";
+  const QByteArray unknown = R"({"workspace":{"id":7},"at":[540,100],"size":[160,180],"title":"Unspecified","floating":true})";
+  const QRect frontRect(24, 24, 752, 552);
+  const QRect floatRect(540, 100, 160, 180);
+  const struct {
+    QString name;
+    QByteArray clients;
+    QPoint click;
+    QRect expected;
+  } cases[] = {
+      {QStringLiteral("covered last"), front + ',' + covered, {480, 160},
+       frontRect},
+      {QStringLiteral("covered first"), covered + ',' + front, {480, 160},
+       frontRect},
+      {QStringLiteral("visible float"), front + ',' + floating, {600, 160},
+       floatRect},
+      {QStringLiteral("missing visibility"), front + ',' + unknown, {600, 160},
+       floatRect},
+  };
+  QStringList failures;
+  for (const auto &test : cases) {
+    capture.windows = parseWindows('[' + test.clients + ']', capture.monitor);
+    const QImage expected = source.copy(test.expected);
+    using Mode = CaptureEditor::CaptureMode;
+    for (const Mode mode : {Mode::Smart, Mode::Window}) {
+      for (const bool keyboard : {false, true}) {
+        CaptureEditor editor(capture, mode);
+        prepareSelectEditor(editor, source.size());
+        if (keyboard) {
+          QTest::mouseMove(&editor, QPoint(100, 200));
+          QTest::keyClick(&editor, Qt::Key_Right, Qt::MetaModifier);
+          QTest::keyClick(&editor, Qt::Key_Return);
+        } else {
+          QTest::mouseMove(&editor, test.click);
+          QTest::mouseClick(&editor, Qt::LeftButton, Qt::NoModifier, test.click);
+        }
+        QApplication::processEvents();
+        const QImage actual =
+            editor.renderCurrentOutput().convertToFormat(QImage::Format_RGB32);
+        if (editor.currentSelection() != QRectF(test.expected) ||
+            actual != expected)
+          failures.append(
+              QStringLiteral("%1 / %2 / %3: crop %4x%5, expected %6x%7")
+                  .arg(test.name, mode == Mode::Smart ? QStringLiteral("Smart")
+                                                     : QStringLiteral("Window"),
+                       keyboard ? QStringLiteral("keyboard")
+                                : QStringLiteral("pointer"))
+                  .arg(actual.width()).arg(actual.height())
+                  .arg(expected.width()).arg(expected.height()));
+      }
+    }
+  }
+  error = failures.join(u'\n');
+  return failures.isEmpty();
+}
+
 /** Checks that the wheel retargets the spotlight under the cursor. */
 bool runSpotlightWheelSmoke(QApplication &application, QString &error) {
   CaptureData capture;
@@ -12823,6 +12895,10 @@ int main(int argc, char **argv) {
   if (!runSmartSelectionSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 136;
+  }
+  if (!runWindowVisibilitySmoke(snapshotError)) {
+    qWarning().noquote() << snapshotError;
+    return EXIT_FAILURE;
   }
   if (!runPointerDamageRegionCheck(snapshotError)) {
     qWarning().noquote() << snapshotError;

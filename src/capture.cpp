@@ -498,6 +498,7 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
   error = QStringLiteral("Hyprland did not report a focused monitor");
   return false;
 }
+} // namespace
 
 QVector<WindowTarget> parseWindows(const QByteArray &json,
                                    const MonitorInfo &monitor) {
@@ -508,6 +509,8 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
 
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
+    if (!object.value(QStringLiteral("visible")).toBool(true))
+      continue;
     if (object.value(QStringLiteral("workspace"))
             .toObject()
             .value(QStringLiteral("id"))
@@ -721,7 +724,6 @@ QRectF strokedBounds(const QPainterPath &path, qreal width) {
   const qreal radius = width / 2.0;
   return path.boundingRect().adjusted(-radius, -radius, radius, radius);
 }
-} // namespace
 
 QRectF arrowVisualBoundsInternal(const Annotation &annotation,
                                  qreal displayScale) {

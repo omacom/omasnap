@@ -190,6 +190,8 @@ enum class AnnotationLayer { Redaction, Default };
  */
 [[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
                                        int timeoutMs = 10000);
+[[nodiscard]] QVector<WindowTarget> parseWindows(const QByteArray &json,
+                                                 const MonitorInfo &monitor);
 [[nodiscard]] bool parseNiriMonitor(const QByteArray &outputJson,
                                     const QByteArray &workspacesJson,
                                     MonitorInfo &monitor, QString &error);
