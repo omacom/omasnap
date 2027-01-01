@@ -14,6 +14,7 @@
 #include "cut-smoke.hpp"
 #include "editor.hpp"
 #include "shortcut-guide.hpp"
+#include "windowed-shortcut-guide-smoke.hpp"
 #include "selection-repaint-smoke.hpp"
 #include "overlay-chrome.hpp"
 #include "recent-snaps.hpp"
@@ -1016,9 +1017,34 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       return false;
     }
     auto *guide = editor.findChild<ShortcutGuide *>();
-    if (!guide || !guide->isVisible() || !guide->expanded()) {
-      error = QStringLiteral("Shortcut guide did not open by default");
+    if (!guide || guide->isVisible() || guide->expanded()) {
+      error = QStringLiteral("Shortcut guide opened without being asked for");
       return false;
+    }
+    const QString shownMarker =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("shortcuts-shown"));
+    QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
+    if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
+      error = QStringLiteral("Question mark did not open the shortcut card");
+      return false;
+    }
+    {
+      CaptureEditor next(capture, mode);
+      next.setSuppressSnapshots(true);
+      next.resize(1200, 800);
+      next.show();
+      if (!QTest::qWaitForWindowExposed(&next)) {
+        error = QStringLiteral("Second shortcut guide window was not exposed");
+        return false;
+      }
+      auto *nextGuide = next.findChild<ShortcutGuide *>();
+      if (!nextGuide || !nextGuide->expanded() || !nextGuide->isVisible()) {
+        error = QStringLiteral("An opened shortcut card was not remembered");
+        return false;
+      }
+      next.close();
     }
     const QPoint local(5, 18);
     const QImage card = guide->grab().toImage();
@@ -1050,32 +1076,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Hiding the shortcut card changed the toolbar");
       return false;
     }
-    const QString hiddenMarker =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
-            .filePath(QStringLiteral("shortcuts-hidden"));
-    if (!QTest::qWaitFor([&] { return QFile::exists(hiddenMarker); })) {
+    if (!QTest::qWaitFor([&] { return !QFile::exists(shownMarker); })) {
       error = QStringLiteral("Closing the shortcut card was not remembered");
       return false;
     }
-    {
-      CaptureEditor next(capture, mode);
-      next.setSuppressSnapshots(true);
-      next.resize(1200, 800);
-      next.show();
-      if (!QTest::qWaitForWindowExposed(&next)) {
-        error = QStringLiteral("Second shortcut guide window was not exposed");
-        return false;
-      }
-      auto *nextGuide = next.findChild<ShortcutGuide *>();
-      if (!nextGuide || nextGuide->expanded() || nextGuide->isVisible()) {
-        error = QStringLiteral("A closed shortcut card reopened on the next capture");
-        return false;
-      }
-      next.close();
-    }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not bring the shortcut card back");
       return false;
     }
@@ -1087,7 +1094,7 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
     }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not reopen a card closed from its header");
       return false;
     }
@@ -1126,22 +1133,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
         return false;
       }
     }
+    // Leave the card closed, as it starts, for the next mode and later tests.
+    guide->setExpanded(false);
     editor.close();
+    finishSavingStateMarkers();
   }
   return true;
 }
-
-// Canvas tests keep the reference card collapsed, as a user can, so its
-// deliberate overlap does not conceal the annotation pixels being tested.
-class CollapseShortcutGuides final : public QObject {
-  bool eventFilter(QObject *watched, QEvent *event) override {
-    if (event->type() == QEvent::Show) {
-      if (auto *guide = qobject_cast<ShortcutGuide *>(watched))
-        guide->setExpanded(false);
-    }
-    return QObject::eventFilter(watched, event);
-  }
-};
 
 bool runTextBandDetectionCheck(QString &error) {
   for (const qreal scale : {1.0, 2.0}) {
@@ -3454,22 +3452,32 @@ bool runCrashSnapshotChecks(const CaptureData &capture, QString &error) {
           "Working document did not keep the source image and op log");
       return false;
     }
-    QByteArray reference;
-    QBuffer referenceBuffer(&reference);
-    referenceBuffer.open(QIODevice::WriteOnly);
-    current.save(&referenceBuffer, "PNG");
     editor.setProcessLauncherForTest([](const QString &, const QStringList &) { return true; });
     QTest::keyClick(&editor, Qt::Key_S, Qt::ControlModifier);
     editor.waitForExport();
     const QStringList files =
         QDir(directory.path())
             .entryList({QStringLiteral("*.png")}, QDir::Files);
-    if (files.size() != 1 || QFile::exists(snapshotPath) ||
-        QFile::exists(logPath) ||
-        QFileInfo(QDir(directory.path()).filePath(files.constFirst())).size() >
-            reference.size() * 3 / 2) {
-      error = QStringLiteral(
-          "Save did not leave exactly one default-encoded screenshot");
+    if (files.size() != 1) {
+      error = QStringLiteral("Save left %1 screenshots instead of one")
+                  .arg(files.size());
+      return false;
+    }
+    if (QFile::exists(snapshotPath) || QFile::exists(logPath)) {
+      error = QStringLiteral("Save did not remove the working document");
+      return false;
+    }
+    // PNG sizes vary with the system compression library; verify the decoded
+    // output instead of comparing it with another encoder's compressed size.
+    const QImage saved(QDir(directory.path()).filePath(files.constFirst()), "PNG");
+    if (saved.isNull()) {
+      error = QStringLiteral("Saved screenshot could not be decoded as PNG");
+      return false;
+    }
+    if (saved.size() != current.size() ||
+        saved.convertToFormat(QImage::Format_ARGB32) !=
+            current.convertToFormat(QImage::Format_ARGB32)) {
+      error = QStringLiteral("Saved screenshot dimensions or pixels changed");
       return false;
     }
   }
@@ -6897,9 +6905,9 @@ bool runCropDragKeepsContentStill(QApplication &application, QString &error) {
           const QPoint panStart =
               editor.editViewportRectForTest().center().toPoint();
           QTest::mousePress(&editor, Qt::MiddleButton, Qt::NoModifier, panStart);
-          QTest::mouseMove(&editor, panStart + QPoint(0, 30), 20);
+          QTest::mouseMove(&editor, panStart - QPoint(0, 30), 20);
           QTest::mouseRelease(&editor, Qt::MiddleButton, Qt::NoModifier,
-                              panStart + QPoint(0, 30));
+                              panStart - QPoint(0, 30));
           const QRectF panned = editor.sourceFrameWidgetRectForTest();
           const qreal zoomedScale = editor.editScaleForTest();
           const QPoint zoomHandle(qRound(panned.left() - 7),
@@ -6909,7 +6917,7 @@ bool runCropDragKeepsContentStill(QApplication &application, QString &error) {
           QTest::mouseMove(&editor, zoomTarget, 20);
           const QRectF live = editor.sourceFrameWidgetRectForTest();
           if (zoomedScale <= scale ||
-              panned.center().y() - settled.center().y() < 20 ||
+              settled.center().y() - panned.center().y() < 20 ||
               !near(live.topRight(), panned.topRight()) ||
               std::abs(live.left() - zoomTarget.x()) > 0.01 ||
               std::abs(editor.editScaleForTest() - zoomedScale) > 0.0001) {
@@ -8447,7 +8455,8 @@ bool runEyedropperSmoke(QApplication &application, QString &error) {
 }
 
 /** Windowed, the color palette hangs off the pinned toolbar, not the canvas. */
-bool runWindowedPaletteAnchorCheck(QApplication &application, QString &error) {
+bool runWindowedPaletteAnchorCheck(QApplication &application, QString &error,
+                                   bool guideShown) {
   CaptureData capture;
   capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = {0, 0, 1000, 800};
@@ -8459,18 +8468,19 @@ bool runWindowedPaletteAnchorCheck(QApplication &application, QString &error) {
 
   CaptureEditor editor(capture);
   editor.setWindowedPresentation(true);
+  editor.findChild<ShortcutGuide *>()->setExpanded(guideShown);
   editor.resize(1000, 800);
   editor.show();
   application.processEvents();
-  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(100, 250));
+  QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(100, 100));
   QTest::mouseMove(&editor, QPoint(900, 780), 20);
   QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, QPoint(900, 780));
   application.processEvents();
 
   const qreal toolbarY =
       14 +
-      hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
-          .height() +
+      (guideShown ? hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
+                        .height() : 0) +
       42;
   const QRectF palette = editor.colorPaletteRectForTest();
   if (!qFuzzyCompare(palette.top(), toolbarY + 36 + 4)) {
@@ -8579,7 +8589,8 @@ bool runWindowResizeViewportCheck(QApplication &application, QString &error) {
   return true;
 }
 
-bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
+bool runWindowedZoomFramingCheck(QApplication &application, QString &error,
+                                 bool guideShown) {
   CaptureData capture;
   capture.monitor.name = QStringLiteral("TEST");
   capture.monitor.geometry = {0, 0, 1000, 800};
@@ -8592,6 +8603,7 @@ bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
   CaptureEditor editor(capture);
   editor.setWindowedPresentation(true);
   editor.setWindowedBackdropOpaque(true);
+  editor.findChild<ShortcutGuide *>()->setExpanded(guideShown);
   editor.resize(1000, 800);
   editor.show();
   application.processEvents();
@@ -8613,8 +8625,8 @@ bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
 
   const int bandTop =
       14 +
-      hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
-          .height() +
+      (guideShown ? hotkeyLegendAnchoredSize(editorHotkeyEntries(), editor.width() - 28.0)
+                        .height() : 0) +
       42 + 36;
   const int bandBottom = editor.height() - 64;
   const QImage frame = editor.grab().toImage();
@@ -8706,6 +8718,7 @@ bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
   capture.previewSize = capture.source.size();
   CaptureEditor scrolling(capture, CaptureEditor::CaptureMode::File);
   scrolling.setWindowedPresentation(true);
+  scrolling.findChild<ShortcutGuide *>()->setExpanded(guideShown);
   scrolling.resize(1000, 800);
   scrolling.show();
   application.processEvents();
@@ -8714,7 +8727,7 @@ bool runWindowedZoomFramingCheck(QApplication &application, QString &error) {
     QWheelEvent zoom(QPointF(500, 450), QPointF(500, 450), {}, {0, 30},
                      Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
     QApplication::sendEvent(&scrolling, &zoom);
-    if (scrolling.editImageRectForTest().width() > scrolling.width() - 60)
+    if (scrolling.editImageRectForTest().height() > scrolling.editViewportRectForTest().height())
       break;
   }
   const QRectF before = scrolling.editImageRectForTest();
@@ -12673,6 +12686,9 @@ int main(int argc, char **argv) {
   if (!smokeState.isValid())
     return 18;
   qputenv("XDG_STATE_HOME", smokeState.path().toUtf8());
+  // The recents shelf is opt-in; the shelf tests run with it opted into.
+  setStateMarker(QStringLiteral("recents-shown"), true);
+  finishSavingStateMarkers();
   // Outputs notify through omarchy-notification-send. Answer those with a
   // no-op so a run on a desktop does not post notifications for temporary
   // PNGs that are gone before the daemon loads them.
@@ -12738,12 +12754,11 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
-  if (!runShortcutGuideSmoke(application, snapshotError)) {
+  if (!runShortcutGuideSmoke(application, snapshotError) ||
+      !runWindowedShortcutGuideSmoke(application, snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 216;
   }
-  CollapseShortcutGuides collapseGuides;
-  application.installEventFilter(&collapseGuides);
   if (!runScrollFocusSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 224;
@@ -13008,7 +13023,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 6;
   }
-  if (!runWindowedPaletteAnchorCheck(application, snapshotError)) {
+  if (!runWindowedPaletteAnchorCheck(application, snapshotError, true) ||
+      !runWindowedPaletteAnchorCheck(application, snapshotError, false)) {
     qWarning().noquote() << snapshotError;
     return 125;
   }
@@ -13028,7 +13044,8 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 204;
   }
-  if (!runWindowedZoomFramingCheck(application, snapshotError)) {
+  if (!runWindowedZoomFramingCheck(application, snapshotError, true) ||
+      !runWindowedZoomFramingCheck(application, snapshotError, false)) {
     qWarning().noquote() << snapshotError;
     return 200;
   }
