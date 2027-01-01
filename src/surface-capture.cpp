@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
@@ -53,7 +54,6 @@ struct CaptureState {
   std::vector<uint32_t> shmFormats;
   uint32_t width = 0;
   uint32_t height = 0;
-  uint32_t format = 0;
   /// Geometry/format the current shm buffer was actually created with. The
   /// session can re-announce width/height/formats at any dispatch (mode or
   /// scale change), even in the same batch as a frame's ready event, so
@@ -339,18 +339,27 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
   return true;
 }
 
+std::optional<uint32_t> preferredShmFormat(const std::vector<uint32_t> &offered) {
+  // Prefer native 8-bit buffers so the usual capture path needs no conversion.
+  constexpr uint32_t formats[]{
+      WL_SHM_FORMAT_ARGB8888,    WL_SHM_FORMAT_XRGB8888,
+      WL_SHM_FORMAT_ABGR8888,    WL_SHM_FORMAT_XBGR8888,
+      WL_SHM_FORMAT_ARGB2101010, WL_SHM_FORMAT_XRGB2101010,
+      WL_SHM_FORMAT_ABGR2101010, WL_SHM_FORMAT_XBGR2101010,
+  };
+  const auto format = std::ranges::find_first_of(formats, offered);
+  return format == std::end(formats) ? std::nullopt : std::optional(*format);
+}
+
 bool createShmBuffer(CaptureState &state, QString &error,
                      std::size_t requestedStride = 0) {
   StartupTimingScope timing("allocate capture shm buffer");
-  constexpr uint32_t formats[]{WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
-                               WL_SHM_FORMAT_ABGR8888, WL_SHM_FORMAT_XBGR8888};
-  const auto format = std::ranges::find_first_of(formats, state.shmFormats);
-  if (format == std::end(formats)) {
+  const auto format = preferredShmFormat(state.shmFormats);
+  if (!format) {
     error = QStringLiteral(
         "Compositor offered no supported surface capture format");
     return false;
   }
-  state.format = *format;
   if (state.width == 0 || state.height == 0 || state.width > 32768 ||
       state.height > 32768) {
     error = QStringLiteral("Compositor returned an invalid surface size");
@@ -366,7 +375,7 @@ bool createShmBuffer(CaptureState &state, QString &error,
   }
   state.bufferWidth = state.width;
   state.bufferHeight = state.height;
-  state.bufferFormat = state.format;
+  state.bufferFormat = *format;
   state.bufferStride = static_cast<uint32_t>(stride);
 
   state.memorySize = stride * state.bufferHeight;
@@ -521,8 +530,30 @@ QImage::Format capturedImageFormat(uint32_t format) {
     return QImage::Format_RGBA8888_Premultiplied;
   case WL_SHM_FORMAT_XBGR8888:
     return QImage::Format_RGBX8888;
+  case WL_SHM_FORMAT_ARGB2101010:
+    return QImage::Format_A2RGB30_Premultiplied;
+  case WL_SHM_FORMAT_XRGB2101010:
+    return QImage::Format_RGB30;
+  case WL_SHM_FORMAT_ABGR2101010:
+    return QImage::Format_A2BGR30_Premultiplied;
+  case WL_SHM_FORMAT_XBGR2101010:
+    return QImage::Format_BGR30;
   default:
     return QImage::Format_Invalid;
+  }
+}
+
+/** Keeps screenshots in the ordinary 8-bit formats used by the editor. */
+QImage::Format eightBitCaptureFormat(QImage::Format format) {
+  switch (format) {
+  case QImage::Format_A2RGB30_Premultiplied:
+  case QImage::Format_A2BGR30_Premultiplied:
+    return QImage::Format_ARGB32_Premultiplied;
+  case QImage::Format_RGB30:
+  case QImage::Format_BGR30:
+    return QImage::Format_RGB32;
+  default:
+    return format;
   }
 }
 
@@ -532,10 +563,12 @@ QImage copyCapturedImage(const CaptureState &state) {
   if (imageFormat == QImage::Format_Invalid)
     return {};
   const int stride = static_cast<int>(state.bufferStride);
-  return QImage(static_cast<uchar *>(state.memory),
-                static_cast<int>(state.bufferWidth),
-                static_cast<int>(state.bufferHeight), stride, imageFormat)
-      .copy();
+  const QImage image(static_cast<uchar *>(state.memory),
+                     static_cast<int>(state.bufferWidth),
+                     static_cast<int>(state.bufferHeight), stride, imageFormat);
+  const auto outputFormat = eightBitCaptureFormat(imageFormat);
+  return outputFormat == imageFormat ? image.copy()
+                                     : image.convertToFormat(outputFormat);
 }
 
 struct CapturedMapping {
@@ -553,8 +586,8 @@ void unmapCapturedImage(void *context) {
 /** Transfers a one-shot capture's mmap into QImage instead of copying the
  * entire output. Persistent OutputCapture sessions use copyCapturedImage()
  * because their Wayland buffer is reused for later frames. For an untransformed
- * output the mapping remains the image's storage until its last shallow copy is
- * dropped; transformed outputs detach while normalizing and unmap it sooner. */
+ * 8-bit output the mapping remains the image's storage until its last shallow
+ * copy is dropped. Transforming or converting the image unmaps it sooner. */
 QImage takeCapturedImage(CaptureState &state) {
   StartupTimingScope timing("take captured pixel buffer");
   const QImage::Format imageFormat = capturedImageFormat(state.bufferFormat);
@@ -582,6 +615,9 @@ QImage takeCapturedImage(CaptureState &state) {
                unmapCapturedImage, mapping);
   state.memory = MAP_FAILED;
   state.memorySize = 0;
+  if (const auto outputFormat = eightBitCaptureFormat(imageFormat);
+      outputFormat != imageFormat)
+    return image.convertToFormat(outputFormat);
   return image;
 }
 
