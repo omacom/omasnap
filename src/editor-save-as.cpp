@@ -72,8 +72,7 @@ void CaptureEditor::saveAs() {
   saveAsActive_ = true;
   const quint64 request = ++saveAsRequest_;
   setStatus(QStringLiteral("Choosing a save destination…"));
-  const QString appSlug =
-      appFilenameSlug(dominantAppClass(capture_.windows, selection_));
+  const QString appSlug = outputAppSlug();
   auto *watcher = new QFutureWatcher<QString>(this);
   connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, request] {
     const QString suggested = watcher->result();
@@ -169,7 +168,8 @@ void CaptureEditor::showSaveAsDialog(const QString &suggested) {
 }
 
 void CaptureEditor::saveAsToPath(const QString &path) {
-  if (dragging_ || panning_ || configuredCustomDefaultPending_)
+  if (dragging_ || panning_ || configuredCustomDefaultPending_ ||
+      rotationReplay_ || rotationLoading_)
     return;
   endNudgeRun();
   busy_ = true;

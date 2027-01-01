@@ -34,6 +34,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QSet>
 #include <QStandardPaths>
 #include <QtTypes>
 
@@ -1103,30 +1104,38 @@ QSizeF captureOutputScale(const CaptureData &capture) {
           capture.source.height() / static_cast<qreal>(capture.previewSize.height())};
 }
 
-QRect pixelSelection(QSize source, QSize preview, const QRectF &selection) {
+} // namespace
+
+QRect capturePixelSelection(const QSize &logicalSize, const QSize &pixelSize,
+                            const QRectF &selection) {
+  if (logicalSize.isEmpty() || pixelSize.isEmpty())
+    return {};
   const QRectF bounded = selection.normalized().intersected(
-      QRectF(QPointF(), preview));
-  const qreal scaleX = source.width() / static_cast<qreal>(preview.width());
-  const qreal scaleY = source.height() / static_cast<qreal>(preview.height());
+      QRectF(QPointF(), logicalSize));
+  const qreal scaleX = pixelSize.width() / static_cast<qreal>(logicalSize.width());
+  const qreal scaleY = pixelSize.height() / static_cast<qreal>(logicalSize.height());
   const int left =
       std::clamp(static_cast<int>(std::floor(bounded.left() * scaleX)), 0,
-                 source.width());
+                 pixelSize.width());
   const int top =
       std::clamp(static_cast<int>(std::floor(bounded.top() * scaleY)), 0,
-                 source.height());
+                 pixelSize.height());
   const int right =
       std::clamp(static_cast<int>(std::ceil(bounded.right() * scaleX)), left,
-                 source.width());
+                 pixelSize.width());
   const int bottom =
       std::clamp(static_cast<int>(std::ceil(bounded.bottom() * scaleY)), top,
-                 source.height());
+                 pixelSize.height());
   return QRect(QPoint(left, top), QPoint(right - 1, bottom - 1));
 }
 
-QRect pixelSelection(const CaptureData &capture, const QRectF &selection) {
-  return pixelSelection(capture.source.size(), capture.previewSize, selection);
+QRect capturePixelSelection(const CaptureData &capture, const QRectF &selection) {
+  if (capture.rotatedCrop && capture.rotatedCrop->selection == selection)
+    return capture.rotatedCrop->pixels;
+  return capturePixelSelection(capture.previewSize, capture.source.size(), selection);
 }
 
+namespace {
 // Replay only needs the bounded palette samples, not another full-size
 // composition of the screenshot at every intermediate cut.
 QColor sampleBeforeCut(const QImage &pristine, QPoint point,
@@ -1156,10 +1165,10 @@ int mosaicCell(const QVector<int> &ends, int position) {
 void prepareRedactionMosaics(QVector<Annotation> &annotations,
                              const QImage &pristine, QSize sourceSize,
                              QSize logicalSize, const QRectF &selection,
-                             const QVector<CutOp> &previous, const CutOp *cut) {
+                             const QRect &crop, const QVector<CutOp> &previous,
+                             const CutOp *cut) {
   if (annotations.isEmpty() || sourceSize.isEmpty() || logicalSize.isEmpty())
     return;
-  const QRect crop = pixelSelection(sourceSize, logicalSize, selection);
   const qreal sx = static_cast<qreal>(sourceSize.width()) / logicalSize.width();
   const qreal sy = static_cast<qreal>(sourceSize.height()) / logicalSize.height();
   const QPointF offset(selection.left() * sx - crop.left(),
@@ -1757,7 +1766,7 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
                      BackgroundStyle backgroundStyle, bool imageShadow,
                      CanvasBoundaryMode boundaryMode,
                      const QImage &customBackdrop) {
-  const QRect pixels = pixelSelection(capture, selection);
+  const QRect pixels = capturePixelSelection(capture, selection);
   if (pixels.isEmpty())
     return {};
 
@@ -1952,7 +1961,7 @@ QSize renderedCaptureLogicalSize(const CaptureData &capture,
 
 QImage renderSelectionBase(const CaptureData &capture, const QRectF &selection,
                            const QSize &targetSize) {
-  const QRect pixels = pixelSelection(capture, selection);
+  const QRect pixels = capturePixelSelection(capture, selection);
   if (pixels.isEmpty() || targetSize.isEmpty())
     return {};
   QImage cropped = capture.source.copy(pixels).convertToFormat(
@@ -2824,6 +2833,18 @@ QJsonObject operationToJson(const Operation &operation) {
     if (operation.cut.insert)
       object.insert(QStringLiteral("insert"), true);
     break;
+  case Operation::Type::RotateCounterclockwise:
+    object.insert(QStringLiteral("type"), QStringLiteral("rotate-counterclockwise"));
+    break;
+  case Operation::Type::FlipHorizontal:
+    object.insert(QStringLiteral("type"), QStringLiteral("flip-horizontal"));
+    break;
+  case Operation::Type::FlipVertical:
+    object.insert(QStringLiteral("type"), QStringLiteral("flip-vertical"));
+    break;
+  case Operation::Type::RotateClockwise:
+    object.insert(QStringLiteral("type"), QStringLiteral("rotate-clockwise"));
+    break;
   }
   return object;
 }
@@ -2831,6 +2852,22 @@ QJsonObject operationToJson(const Operation &operation) {
 bool operationFromJson(const QJsonObject &object, Operation &operation,
                        QString &error) {
   const QString type = object.value(QStringLiteral("type")).toString();
+  if (type == QStringLiteral("rotate-counterclockwise")) {
+    operation.type = Operation::Type::RotateCounterclockwise;
+    return true;
+  }
+  if (type == QStringLiteral("flip-horizontal")) {
+    operation.type = Operation::Type::FlipHorizontal;
+    return true;
+  }
+  if (type == QStringLiteral("flip-vertical")) {
+    operation.type = Operation::Type::FlipVertical;
+    return true;
+  }
+  if (type == QStringLiteral("rotate-clockwise")) {
+    operation.type = Operation::Type::RotateClockwise;
+    return true;
+  }
   if (type == QStringLiteral("crop")) {
     operation.type = Operation::Type::Crop;
     operation.crop = rectFromArray(object.value(QStringLiteral("rect")));
@@ -2905,6 +2942,32 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
 
 } // namespace
 
+bool validRotationHistory(const QVector<Operation> &ops) {
+  const auto lastRotation = std::find_if(
+      ops.crbegin(), ops.crend(), [](const Operation &op) {
+        return op.changesOrientation();
+      });
+  if (lastRotation == ops.crend())
+    return true;
+  QSet<quint64> active;
+  bool hasCut = false;
+  for (auto it = ops.cbegin(); it != lastRotation.base(); ++it) {
+    const Operation &op = *it;
+    if (op.type == Operation::Type::Annotate) {
+      for (const Annotation &annotation : op.annotations)
+        active.insert(annotation.id);
+    } else if (op.type == Operation::Type::Delete) {
+      for (const quint64 id : op.ids)
+        active.remove(id);
+    } else if (op.type == Operation::Type::Cut) {
+      hasCut = true;
+    } else if (op.changesOrientation() && (hasCut || !active.isEmpty())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool saveOperationLog(const QString &path, const OperationLog &log,
                       QString &error) {
   if (path.isEmpty()) {
@@ -2917,6 +2980,8 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
   QJsonObject root;
   root.insert(QStringLiteral("version"), 1);
   root.insert(QStringLiteral("index"), log.index);
+  if (log.undoFloor > 0)
+    root.insert(QStringLiteral("undoFloor"), log.undoFloor);
   root.insert(QStringLiteral("nextId"), QString::number(log.nextId));
   root.insert(QStringLiteral("nextMarker"), log.nextMarker);
   if (!log.recentId.isEmpty())
@@ -3005,6 +3070,12 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
     loaded.ops.push_back(std::move(operation));
   }
   loaded.index = std::clamp(loaded.index, 0, static_cast<int>(loaded.ops.size()));
+  loaded.undoFloor = std::clamp(
+      root.value(QStringLiteral("undoFloor")).toInt(), 0, loaded.index);
+  if (!validRotationHistory(loaded.ops)) {
+    error = QStringLiteral("Operation log rotates an image with active annotations or cuts");
+    return false;
+  }
   log = std::move(loaded);
   return true;
 }

@@ -73,6 +73,10 @@ preview keeps it on screen.
   icon swaps to a split-plus while Ctrl is down.
   Moving or resizing an existing layer suspends the armed tool's action until
   release, then leaves the tool ready for the next canvas gesture.
+- Click the button after Cut to rotate the image and crop 90° clockwise.
+  Hold **Shift** to rotate counterclockwise, **Ctrl** to flip horizontally,
+  or **Alt** to flip vertically. Each click is undoable. These controls
+  are available before adding annotations or cuts.
 - Pin a finished capture as a bottom-right floating compositor window, launched
   from the same `omasnap` executable and visible on every workspace.
   Pins form a compact deck with the recents shelf's alternating tilt while

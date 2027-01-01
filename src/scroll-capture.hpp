@@ -136,6 +136,7 @@ private:
   struct Worker;
 
   friend bool runScrollStartupSmoke(QString &error);
+  friend bool runRotationSmoke(QString &error);
   void startCapture(Mode mode, stitch::Axis axis);
   void startManualCapture();
   void startInjector(bool continuing);
