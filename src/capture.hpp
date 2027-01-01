@@ -67,6 +67,15 @@ enum class TextBackground { Plain, Pill, Outline };
 enum class TextFont { Neucha, JetBrainsMono, InterDisplay };
 enum class ArrowStyle { Standard, Pointy, Curved, Double };
 
+/** Rebuilt from the log in native pixels. Each cell holds one synthetic,
+ *  opaque color. Duplicate edges represent removed cells. */
+struct RedactionMosaic {
+  QVector<int> columnEnds;
+  QVector<int> rowEnds;
+  QVector<QRgb> colors;
+  bool operator==(const RedactionMosaic &) const = default;
+};
+
 struct Annotation {
   enum class Kind {
     Arrow,
@@ -109,6 +118,7 @@ struct Annotation {
   QVector<QPointF> rawPoints{};
   /// Pen post-stroke smoothing level (0--6); unused by other layer kinds.
   int smoothingLevel = 0;
+  RedactionMosaic redactionMosaic{};
 
   bool operator==(const Annotation &) const = default;
 };
@@ -167,6 +177,11 @@ enum class AnnotationLayer { Redaction, Default };
 /** Bundled annotation font at Omasnap's logical text size. */
 [[nodiscard]] QFont annotationTextFont(qreal size,
                                        TextFont textFont = TextFont::Neucha);
+/** Whether Omasnap is running under a niri compositor session. */
+[[nodiscard]] inline bool isNiriSession() {
+  return !qEnvironmentVariable("NIRI_SOCKET").isEmpty();
+}
+
 /**
  * Discovers the focused monitor (name, geometry, scale). Fast: only one
  * `hyprctl monitors` call. Safe to call on the main thread to position the
@@ -177,6 +192,11 @@ enum class AnnotationLayer { Redaction, Default };
                                        int timeoutMs = 10000);
 [[nodiscard]] QVector<WindowTarget> parseWindows(const QByteArray &json,
                                                  const MonitorInfo &monitor);
+[[nodiscard]] bool parseNiriMonitor(const QByteArray &outputJson,
+                                    const QByteArray &workspacesJson,
+                                    MonitorInfo &monitor, QString &error);
+[[nodiscard]] QVector<WindowTarget> parseNiriWindows(const QByteArray &json,
+                                                     const MonitorInfo &monitor);
 /**
  * Captures the focused monitor's pixels onto the given monitor, and its window
  * list when `includeWindows` is set. Window discovery runs alongside the screen
@@ -391,6 +411,13 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
 [[nodiscard]] QImage renderSelectionBase(const CaptureData &capture,
                                          const QRectF &selection,
                                          const QSize &targetSize);
+/** Prepare native tiles for preview and export. During cut replay, clip the
+ *  cells before moving the layer bounds. */
+void prepareRedactionMosaics(QVector<Annotation> &annotations,
+                             const QImage &pristine, QSize sourceSize,
+                             QSize logicalSize, const QRectF &selection,
+                             const QVector<CutOp> &previous,
+                             const CutOp *cut = nullptr);
 /**
  * Paints redaction annotations over a display-resolution selection image. The
  * source image MUST be the exact selection region scaled to `targetSize`;

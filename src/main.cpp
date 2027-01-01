@@ -143,15 +143,8 @@ int main(int argc, char **argv) {
   // Window::get below gives only the capture surface a layer-shell role.
   // Dialogs and pinned windows keep Qt's normal xdg-shell integration.
   qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
-  // Omarchy exports QT_QPA_PLATFORMTHEME=gtk3 session-wide. Honouring it
-  // loads the qgtk3 plugin, which initialises GTK inside this process
-  // (measured 81-112 ms of QApplication construction, plus ~20-24 MiB of
-  // RSS) for hand-painted chrome and Qt's own file chooser.
-  // Qt's built-in generic theme is all it needs, so select it by name
-  // (an empty value would let Qt pick a theme from XDG_CURRENT_DESKTOP
-  // instead). The chrome font is pinned in chromeFont() rather than taken
-  // from the theme. `-platformtheme gtk3` on the command line still
-  // overrides this for debugging.
+  // Omasnap sets its own fonts and colors; the session's platform theme
+  // (qtengine on Omarchy) would load Qt Quick and KF6 for nothing.
   qputenv("QT_QPA_PLATFORMTHEME", "generic");
   QGuiApplication::setDesktopFileName(QStringLiteral("omasnap"));
   QApplication application(argc, argv);
@@ -471,9 +464,7 @@ int main(int argc, char **argv) {
     // The guide band's height depends on how wide the card may be, so
     // measure it at the width this window will have.
     const int legendHeight =
-        hotkeyLegendAnchoredSize(editorHotkeyEntries(),
-                                 std::max(392, hugged.width() + 100))
-            .height();
+        editor.windowLegendHeight(std::max(420, hugged.width() + 128));
     const QSize naturalSize =
         editorWindowSize(hugged, targetScreen->availableGeometry().size(),
                          legendHeight);
@@ -486,70 +477,75 @@ int main(int argc, char **argv) {
     // floats, centers, and keeps it opaque from the first frame instead of
     // tiling briefly and popping out.
     const bool floatingWindow = loadEditorWindowFloating(defaultConfigPath());
-    auto *rules = new QFutureWatcher<void>(&editor);
-    QObject::connect(rules, &QFutureWatcher<void>::finished, &editor,
-                     [&editor, rules, floatingWindow, naturalSize] {
-      rules->deleteLater();
+    if (isNiriSession()) {
       editor.show();
       editor.setFocus(Qt::ActiveWindowFocusReason);
-      if (!floatingWindow)
-        return;
-      auto *settle = new QTimer(&editor);
-      settle->setInterval(50);
-      settle->setSingleShot(true);
-      auto *probe = new QFutureWatcher<bool>(&editor);
-      QObject::connect(probe, &QFutureWatcher<bool>::finished, &editor,
-                       [probe, settle, attempts = 0]() mutable {
-        if (!probe->result() && ++attempts < 10)
-          settle->start();
-        else {
-          settle->deleteLater();
-          probe->deleteLater();
-        }
-      });
-      const auto placementApplied = std::make_shared<bool>(false);
-      QObject::connect(settle, &QTimer::timeout, &editor, [probe, naturalSize, placementApplied] {
-        const qint64 pid = QCoreApplication::applicationPid();
-        probe->setFuture(QtConcurrent::run([pid, naturalSize, placementApplied] {
-          const QJsonArray clients = QJsonDocument::fromJson(
-              hyprctlOutput({QStringLiteral("-j"), QStringLiteral("clients")})).array();
-          for (const QJsonValue &value : clients) {
-            const QJsonObject client = value.toObject();
-            if (client.value(QStringLiteral("pid")).toInteger() != pid)
-              continue;
-            const bool floating = client.value(QStringLiteral("floating")).toBool();
-            const QJsonArray size = client.value(QStringLiteral("size")).toArray();
-            const bool sized = size.size() == 2 &&
-                std::abs(size.at(0).toInt() - naturalSize.width()) <= 1 &&
-                std::abs(size.at(1).toInt() - naturalSize.height()) <= 1;
-            if (*placementApplied && floating && sized)
-              return true;
-            const QString selector = QStringLiteral("window = \"pid:%1\"").arg(pid);
-            const auto dispatch = [](const QString &command) {
-              return hyprctlOutput({QStringLiteral("dispatch"), command}).trimmed() == "ok";
-            };
-            if (!floating && !dispatch(QStringLiteral("hl.dsp.window.float({ %1 })").arg(selector)))
-              return false;
-            if (!dispatch(QStringLiteral("hl.dsp.window.resize({ x = %1, y = %2, relative = false, %3 })")
-                              .arg(naturalSize.width()).arg(naturalSize.height()).arg(selector)) ||
-                !dispatch(QStringLiteral("hl.dsp.window.center({ %1 })").arg(selector)))
-              return false;
-            *placementApplied = true;
-            // A successful command precedes the compositor's state update.
-            // Probe again rather than treating dispatch as confirmed placement.
-            return false;
+    } else {
+      auto *rules = new QFutureWatcher<void>(&editor);
+      QObject::connect(rules, &QFutureWatcher<void>::finished, &editor,
+                       [&editor, rules, floatingWindow, naturalSize] {
+        rules->deleteLater();
+        editor.show();
+        editor.setFocus(Qt::ActiveWindowFocusReason);
+        if (!floatingWindow)
+          return;
+        auto *settle = new QTimer(&editor);
+        settle->setInterval(50);
+        settle->setSingleShot(true);
+        auto *probe = new QFutureWatcher<bool>(&editor);
+        QObject::connect(probe, &QFutureWatcher<bool>::finished, &editor,
+                         [probe, settle, attempts = 0]() mutable {
+          if (!probe->result() && ++attempts < 10)
+            settle->start();
+          else {
+            settle->deleteLater();
+            probe->deleteLater();
           }
-          return false;
-        }));
+        });
+        const auto placementApplied = std::make_shared<bool>(false);
+        QObject::connect(settle, &QTimer::timeout, &editor, [probe, naturalSize, placementApplied] {
+          const qint64 pid = QCoreApplication::applicationPid();
+          probe->setFuture(QtConcurrent::run([pid, naturalSize, placementApplied] {
+            const QJsonArray clients = QJsonDocument::fromJson(
+                hyprctlOutput({QStringLiteral("-j"), QStringLiteral("clients")})).array();
+            for (const QJsonValue &value : clients) {
+              const QJsonObject client = value.toObject();
+              if (client.value(QStringLiteral("pid")).toInteger() != pid)
+                continue;
+              const bool floating = client.value(QStringLiteral("floating")).toBool();
+              const QJsonArray size = client.value(QStringLiteral("size")).toArray();
+              const bool sized = size.size() == 2 &&
+                  std::abs(size.at(0).toInt() - naturalSize.width()) <= 1 &&
+                  std::abs(size.at(1).toInt() - naturalSize.height()) <= 1;
+              if (*placementApplied && floating && sized)
+                return true;
+              const QString selector = QStringLiteral("window = \"pid:%1\"").arg(pid);
+              const auto dispatch = [](const QString &command) {
+                return hyprctlOutput({QStringLiteral("dispatch"), command}).trimmed() == "ok";
+              };
+              if (!floating && !dispatch(QStringLiteral("hl.dsp.window.float({ %1 })").arg(selector)))
+                return false;
+              if (!dispatch(QStringLiteral("hl.dsp.window.resize({ x = %1, y = %2, relative = false, %3 })")
+                                .arg(naturalSize.width()).arg(naturalSize.height()).arg(selector)) ||
+                  !dispatch(QStringLiteral("hl.dsp.window.center({ %1 })").arg(selector)))
+                return false;
+              *placementApplied = true;
+              // A successful command precedes the compositor's state update.
+              // Probe again rather than treating dispatch as confirmed placement.
+              return false;
+            }
+            return false;
+          }));
+        });
+        settle->start();
       });
-      settle->start();
-    });
-    rules->setFuture(QtConcurrent::run([floatingWindow] {
-      hyprctlOutput({QStringLiteral("eval"), editorFloatRuleScript(floatingWindow)});
-      hyprctlOutput({QStringLiteral("eval"),
-                     QStringLiteral("hl.window_rule({ name = \"omasnap-editor-opaque\", "
-                                    "match = { class = \"^omasnap$\", title = \"^Screenshot( .+)?$\" }, opacity = 1 })")});
-    }));
+      rules->setFuture(QtConcurrent::run([floatingWindow] {
+        hyprctlOutput({QStringLiteral("eval"), editorFloatRuleScript(floatingWindow)});
+        hyprctlOutput({QStringLiteral("eval"),
+                       QStringLiteral("hl.window_rule({ name = \"omasnap-editor-opaque\", "
+                                      "match = { class = \"^omasnap$\", title = \"^Screenshot( .+)?$\" }, opacity = 1 })")});
+      }));
+    }
     const int result = application.exec();
     // The closed editor may still be retaining its recent document. A fresh
     // capture must not mistake that background save for an active overlay.
