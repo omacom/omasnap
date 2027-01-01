@@ -25,6 +25,8 @@
 
 namespace {
 void prepareSaveAsWindow() {
+  if (isNiriSession())
+    return;
   // The overlay has no xdg-shell parent for its chooser. Without a rule,
   // Hyprland tiles the independent dialog and rearranges the user's windows.
   // Register before mapping, on the same worker that prepares the filename.
