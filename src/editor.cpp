@@ -6649,30 +6649,22 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
       update();
       return;
     }
-    const qreal lo = cutBandLo_;
-    const qreal hi = cutBandHi_;
+    cutDragActive_ = false;
+    // The logical crop can round to different native edges after a cut.
+    // Use the same pixel bounds as preview and export.
+    const QRect crop = capturePixelSelection(capture_, selection_);
     const bool horizontal = liveCut_.orientation == Qt::Horizontal;
-    const qreal band = hi - lo;
-    const qreal extent =
-        horizontal ? selection_.height() : selection_.width();
+    const int first = horizontal ? crop.y() : crop.x();
+    const int last = first + (horizontal ? crop.height() : crop.width());
     const bool coversSelection =
-        liveCut_.sourceStart <= std::floor(cutDragOriginOffset_ * cutDragRatio_) &&
-        liveCut_.sourceEnd >=
-            std::ceil((cutDragOriginOffset_ + extent) * cutDragRatio_);
-    if (band <= 0.0 || (!liveCut_.insert && (band >= extent || coversSelection))) {
-      // Full-extent (or empty) remove is a no-op in removeBand(), so
-      // applying it would still shrink composedLogicalSize/selection_
-      // while the pixels stay put. Insert may grow past the current
-      // extent. Empty always bails.
-      cutDragActive_ = false;
-      refreshComposedCapture();
+        liveCut_.sourceStart <= first && liveCut_.sourceEnd >= last;
+    if (cutBandHi_ <= cutBandLo_ || (!liveCut_.insert && coversSelection)) {
       setStatus(liveCut_.insert ? QStringLiteral("Insert too small")
                                 : QStringLiteral("Cut too large — nothing left"));
       updatePointerCursor();
       update();
       return;
     }
-    cutDragActive_ = false;
     commitCut(liveCut_);
     setStatus(liveCut_.insert
                   ? QStringLiteral("Band inserted · Ctrl+Z to undo")

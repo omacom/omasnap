@@ -689,6 +689,101 @@ bool runRotationSmoke(QString &error) {
   }
 
   {
+    // At fractional scale the first cut leaves nine native pixels in the
+    // exact crop, while rounding the new logical crop would count ten.
+    struct Fixture {
+      Qt::KeyboardModifier modifier;
+      QSize logicalSize;
+      QRectF crop;
+      Qt::Orientation cutAxis;
+    };
+    const std::array<Fixture, 4> fixtures{{
+        {Qt::NoModifier, {28, 26}, {4, 13, 20, 12}, Qt::Vertical},
+        {Qt::ShiftModifier, {26, 28}, {13, 4, 12, 20}, Qt::Horizontal},
+        {Qt::ControlModifier, {26, 28}, {13, 4, 12, 20}, Qt::Vertical},
+        {Qt::AltModifier, {28, 26}, {4, 13, 20, 12}, Qt::Horizontal},
+    }};
+    for (const Fixture &fixture : fixtures) {
+      OperationLog initial;
+      initial.previewSize = fixture.logicalSize;
+      const QSize nativeSize = fixture.logicalSize.width() == 26
+                                   ? QSize(39, 36) : QSize(36, 39);
+      describeFileCapture(capture, pattern(nativeSize), initial);
+      CaptureEditor editor(capture, Mode::File);
+      editor.setSuppressSnapshots(true);
+      editor.setWindowedPresentation(true);
+      showEditor(editor);
+      editor.commitCrop(fixture.crop);
+      QTest::mouseClick(&editor, Qt::LeftButton, fixture.modifier,
+                        editor.toolbarButtonCenterForTest(kRotate));
+      if (!check(settled(editor) && editor.operationIndex() == 2,
+                 "Cut guard fixture did not change orientation"))
+        return false;
+
+      const bool rows = fixture.cutAxis == Qt::Horizontal;
+      const auto drag = [&](qreal from, qreal to, int start, int end) {
+        QTest::keyClick(&editor, Qt::Key_X);
+        const auto send = [&](QEvent::Type type, qreal coordinate,
+                              Qt::MouseButton button, Qt::MouseButtons buttons) {
+          const QRectF selection = editor.currentSelection();
+          const QPointF point = rows
+              ? QPointF(selection.width() / 2, coordinate - selection.top())
+              : QPointF(coordinate - selection.left(), selection.height() / 2);
+          const QPointF position = editor.annotationPointToWidgetForTest(point);
+          QMouseEvent event(type, position, editor.mapToGlobal(position), button,
+                            buttons, Qt::NoModifier);
+          QCoreApplication::sendEvent(&editor, &event);
+        };
+        send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+        const bool gotBand = editor.cutDragActive_ &&
+                             editor.liveCut_.orientation == fixture.cutAxis &&
+                             editor.liveCut_.sourceStart == start &&
+                             editor.liveCut_.sourceEnd == end;
+        send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+        return check(gotBand, "Cut guard fixture did not drag the expected native band");
+      };
+      const QImage originalCrop = editor.renderCurrentOutput();
+      const QImage first = removeBand(originalCrop, fixture.cutAxis, 3, 13);
+      if (!drag(3.1, 8.75, 4, 14) ||
+          !check(editor.operationIndex() == 3 && editor.renderCurrentOutput() == first,
+                 "First cut did not retain the expected native crop"))
+        return false;
+
+      // [1, 10) erases the exact crop. [1, 8) leaves two native pixels.
+      const QImage second = removeBand(first, fixture.cutAxis, 0, 7);
+      if (!drag(1.25, 6.75, 1, 10) ||
+          !check(editor.operationIndex() == 3 && editor.renderCurrentOutput() == first,
+                 "Second cut was allowed to erase the exact native crop") ||
+          !drag(1.25, 5.25, 1, 8) ||
+          !check(editor.operationIndex() == 4 && editor.renderCurrentOutput() == second,
+                 "A second cut with surviving native pixels did not commit"))
+        return false;
+
+      editor.undoEdit();
+      const OperationLog undone = editor.currentOperationLog();
+      if (!drag(1.25, 6.75, 1, 10) ||
+          !check(editor.currentOperationLog() == undone &&
+                     editor.renderCurrentOutput() == first,
+                 "Rejecting a cut changed the crop or discarded redo history"))
+        return false;
+      editor.redoEdit();
+      const QString path = directory.filePath(QStringLiteral("cut-guard.json"));
+      OperationLog saved;
+      if (!check(editor.renderCurrentOutput() == second,
+                 "Redo did not retain the second valid cut") ||
+          !saveOperationLog(path, editor.currentOperationLog(), error) ||
+          !loadOperationLog(path, saved, error))
+        return false;
+      CaptureEditor reopened(capture, Mode::File, QuickOutputMode::None, saved);
+      reopened.setSuppressSnapshots(true);
+      if (!check(settled(reopened) && reopened.renderCurrentOutput() == second,
+                 "Reopening after two cuts did not retain the exact native crop"))
+        return false;
+    }
+  }
+
+  {
     // The mask crosses both cuts and extends below the unrotated source.
     // Sampling the original axes would pick different colors or read past it.
     const QImage original = pattern({210, 120});
